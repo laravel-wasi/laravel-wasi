@@ -3,7 +3,6 @@ use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::rt::JoinHandle;
 use jiff::ZonedDateTimeArithmetic;
 use tracing::Instrument;
 
@@ -12,6 +11,7 @@ use crate::container::{self, BoxedCall, Callback, CallbackResult, Requirement};
 use crate::context::{App, Context, Internals};
 use crate::errors::panic;
 use crate::foundation::Host;
+use crate::rt::JoinHandle;
 use crate::time::ExactDuration;
 
 /// The ticks that the application runs in its long-lived processes.
