@@ -26,6 +26,11 @@ jobs:
         with:
           submodules: true
 
+      - name: The framework submodule is pinned to a commit on the fork's wasi branch
+        run: |
+          git -C framework fetch --quiet origin wasi
+          git -C framework merge-base --is-ancestor HEAD FETCH_HEAD
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
