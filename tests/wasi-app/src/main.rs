@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
-use laravel::http::{Request, Streamed};
+use laravel::http::middleware::LimitBody;
+use laravel::http::sse::{Event, EventStream};
+use laravel::http::{Request, Streamed, UploadedFile};
 use laravel::routing::Router;
+use laravel::validation::{Valid, Validate};
 
 /// How many times the application was configured in this instance.
 static BOOTS: AtomicUsize = AtomicUsize::new(0);
@@ -103,8 +106,48 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     Ok(())
                 })
             });
+            // An upload is held in memory where there's no directory for a temporary file.
+            route.post("/upload", upload);
+            route
+                .post(
+                    "/small",
+                    |body: String| async move { body.len().to_string() },
+                )
+                .middleware(LimitBody::bytes(1024));
+            // The second event comes after a keep-alive comment: the stream is idle for longer than
+            // its keep-alive interval.
+            route.get("/events", || async {
+                EventStream::channel(async |sse| {
+                    sse.send("first").await?;
+                    laravel::task::sleep(Duration::from_millis(700)).await;
+                    sse.send(Event::new("done", "second")).await?;
+                    Ok(())
+                })
+                .keep_alive(Duration::from_millis(250))
+            });
         });
     }
+}
+
+async fn upload(form: Valid<Upload>) -> laravel::Result<String> {
+    let contents = form.file.bytes().await?;
+    Ok(format!(
+        "name={} size={} type={} first={} note={}",
+        form.file.client_name(),
+        form.file.size(),
+        form.file.content_type().unwrap_or("unknown"),
+        contents.first().copied().unwrap_or_default(),
+        form.note,
+    ))
+}
+
+#[derive(serde::Deserialize, Validate)]
+#[validate(anyone)]
+struct Upload {
+    #[validate(required)]
+    file: UploadedFile,
+    #[validate(required)]
+    note: String,
 }
 
 /// Writes to a KV namespace and reads it back. A call to a binding is a JavaScript promise, which

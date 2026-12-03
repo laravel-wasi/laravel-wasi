@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "inertia", "minijinja"] }
+serde = { version = "1", features = ["derive"] }
 worker = "0.9"
 
 [workspace]

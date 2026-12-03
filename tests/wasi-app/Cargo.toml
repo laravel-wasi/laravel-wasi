@@ -7,5 +7,6 @@ publish = false
 
 [dependencies]
 laravel = { package = "laravel-rust", path = "../../framework" }
+serde = { version = "1", features = ["derive"] }
 
 [workspace]
