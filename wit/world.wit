@@ -1,0 +1,23 @@
+package laravel-wasi:app@0.1.0;
+
+/// Core WASI 0.2 application world for `laravel-wasi`.
+///
+/// Designed so one `.wasm` component runs unchanged on both the `laravel-wasi`
+/// Wasmtime host and Spin (decision D-3).
+///
+/// Notes:
+/// - Standard WASI 0.2 CLI/clocks/random/sockets/filesystem imports are provided
+///   by `wasi:cli/imports@0.2.0` (used by Tokio's `wasm32-wasip2` backend for
+///   Postgres over `wasi:sockets` and outbound HTTPS over hyper+rustls).
+/// - `fermyon:spin/{sqlite,key-value,variables}@2.0.0` provide host SQLite, KV,
+///   and secret/config variables without requiring a custom WIT schema.
+/// - Per the one-executor rule (PLAN.md V6c), app code never awaits `wasi:http`
+///   outbound futures inside the per-request Tokio runtime; `wasi:http/incoming-handler`
+///   is used only at the entry edge.
+world http-app {
+  import fermyon:spin/sqlite@2.0.0;
+  import fermyon:spin/key-value@2.0.0;
+  import fermyon:spin/variables@2.0.0;
+
+  export wasi:http/incoming-handler@0.2.0;
+}
