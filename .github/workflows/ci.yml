@@ -78,6 +78,7 @@ jobs:
             framework/crates/rt/tests/workerd -> target
             framework/crates/rt/tests/wasi-http -> target
             crates/platform/tests/spin -> target
+            tests/wasi-app -> target
             crates/platform/tests/workerd -> target
 
       - name: laravel_rt suite under Wasmtime
@@ -102,6 +103,23 @@ jobs:
           CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
           AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
         run: |
+          cargo fmt -- --check
+          cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
+
+      - name: The framework's HTTP suite under Wasmtime
+        run: ./scripts/test-http-suite-wasi.sh
+
+      - name: An application behind laravel::main! under wasmtime serve and Spin
+        run: ./scripts/test-wasi-app.sh
+
+      - name: Lint the entry and the application behind it
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+          CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
+          AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
+        run: |
+          (cd framework && cargo clippy --locked -p laravel-rust -p laravel-wasi-entry --target wasm32-wasip2 -- -D warnings)
+          cd tests/wasi-app
           cargo fmt -- --check
           cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
 
