@@ -55,7 +55,7 @@ These ran as throwaway spikes before any framework code was written. Details and
 
 - `framework/`: the imported Laravel for Rust framework (0.1.5), which still builds and passes its tests natively.
 - `framework/crates/rt`: `laravel_rt`, one API for tasks, timers and clocks. The same test suite passes natively, under Wasmtime and inside workerd on every CI run.
-- `framework/crates/platform`: `laravel_platform`, the traits for SQL, key-value, blob storage, variables and outbound HTTP that each host implements.
+- `crates/platform`: `laravel_platform`, the traits for SQL, key-value, blob storage, variables and outbound HTTP that each host implements.
 - `wit/`: the frozen WIT world (Spin 2.0 interfaces plus `wasi:http`).
 - `crates/manifest`: the `laravel.toml` schema.
 - `docs/contracts.md`: reserved routes and request signing.

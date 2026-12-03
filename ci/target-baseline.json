@@ -6,11 +6,6 @@
       "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": "pass"
     },
-    "laravel-wasi-platform": {
-      "native": "pass",
-      "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": "pass"
-    },
     "laravel-rust-core": {
       "native": "pass",
       "wasm32-wasip2": "pass",

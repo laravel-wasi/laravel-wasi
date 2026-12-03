@@ -123,7 +123,7 @@ Hard blockers and the fix for each:
 One repo, `laravel-wasi/laravel-wasi`. Every directory has exactly one owning track. A task may only edit paths it owns.
 
 ```
-framework/                 fork of laravel/rust-framework 0.1.5, lib name stays `laravel`
+framework/                 git submodule: laravel-wasi/rust-framework@wasi, the fork of laravel/rust-framework (see UPSTREAM.md)
   crates/core              track A
   crates/http              track B
   crates/database          track C
@@ -132,7 +132,7 @@ framework/                 fork of laravel/rust-framework 0.1.5, lib name stays 
   src/foundation           track B (entry points), src/db track C, rest track D
   crates/rt                NEW, track A: spawn/sleep/timeout/clock shim
   crates/sqlx-wasi         NEW, track C: sqlx Database driver over a SQL transport
-  crates/platform          NEW, track A: capability traits + per-target adapters (spin/, workers/, native/)
+crates/platform            NEW, track A: capability traits + per-target adapters (spin, workers, native)
 host/                      NEW, track E: Wasmtime host (crates: host-core, host-providers, host-triggers)
 cli/                       NEW, track E: `laravel-wasi` binary
 starter/                   NEW, track F: port of laravel/rust
@@ -197,7 +197,7 @@ Estimate: 4–6 working days. Nothing else starts before W0-3..W0-6 are merged.
 
 Each task lists its goal, the only paths it may edit, what it needs, and a check that proves it is done. Days are for one experienced Rust developer.
 
-### Track A: runtime shim and core (owner of `framework/crates/{core,rt,platform}`)
+### Track A: runtime shim and core (owner of `framework/crates/{core,rt}`, `crates/platform`)
 
 | ID | Goal | Needs | Done when | Days |
 |---|---|---|---|---|
