@@ -32,3 +32,10 @@ check-targets:
 fmt-check:
     cargo fmt --all -- --check
     cd framework && cargo fmt --all -- --check
+
+# Run the laravel_rt suite on every target: native, Wasmtime and workerd.
+test-rt:
+    cd framework && cargo test -p laravel-wasi-rt
+    ./scripts/install-wasmtime.sh
+    ./scripts/test-rt-wasmtime.sh
+    ./scripts/test-rt-workerd.sh

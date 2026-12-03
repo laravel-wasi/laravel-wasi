@@ -57,7 +57,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     ("platform", &[&["fake"]]),
     ("redis", &[&["redis"]]),
     ("reverb", &[&["reverb"]]),
-    ("rt", &[]),
+    ("rt", &[&["workers"]]),
     ("cache", &[&["cache"], &["rate_limit"]]),
     ("client", &[&["http"]]),
     ("console", &[&["console"]]),

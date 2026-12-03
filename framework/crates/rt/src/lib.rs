@@ -1,14 +1,22 @@
 //! Runtime shim for `laravel-wasi`.
 //!
-//! Freezes the async runtime surface (`spawn`, `spawn_blocking`, `sleep`, `timeout`, `interval`,
-//! and monotonic `Instant`/`now`) across the three target modes:
+//! One async runtime surface (`spawn`, `spawn_blocking`, `sleep`, `timeout`, `interval`,
+//! `yield_now` and the monotonic `Instant`/`now`) across the three target modes:
 //!
-//! - **`runtime-native`** (default): delegates directly to Tokio's multi-threaded runtime.
-//! - **`runtime-wasi`**: delegates to the per-request current-thread Tokio runtime installed by
-//!   the WASI entry point (implemented in Track A1).
-//! - **`runtime-workers`**: delegates to `wasm-bindgen-futures`, `worker::Delay`, and JS `Date`
-//!   (implemented in Track A1), because Tokio's runtime/timers and `std::time::Instant` panic on
-//!   Cloudflare Workers.
+//! - **`runtime-native`** (default): Tokio's multi-threaded runtime.
+//! - **`runtime-wasi`**: a current-thread Tokio runtime. The WASI entry point runs each request
+//!   inside [`block_on`]; calling this crate outside one panics, as Tokio does.
+//! - **`runtime-workers`**: the Workers isolate itself. Tasks go on its queue through
+//!   `wasm-bindgen-futures`, timers are `setTimeout`, and the clock is JavaScript's `Date`, because
+//!   Tokio's runtime and `std::time::Instant` both panic on Cloudflare Workers.
+//!
+//! # Differences on Cloudflare Workers
+//!
+//! - The clock has millisecond resolution and only advances across I/O (timers included), so CPU
+//!   work alone measures as zero time.
+//! - A task still running when the response has been sent is dropped, unless the entry point
+//!   hands it to `wait_until`.
+//! - A panic aborts the whole request, so a [`JoinError`] never reports one.
 //!
 //! # `Send` on every target
 //!
@@ -29,6 +37,9 @@ use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+mod workers;
 
 /// A measurement of a monotonically non-decreasing clock.
 ///
@@ -61,7 +72,9 @@ impl Instant {
         }
         #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
         {
-            unimplemented!("laravel_rt::Instant::now for runtime-workers is implemented in A1")
+            Self {
+                millis: workers::now_millis(),
+            }
         }
     }
 
@@ -238,6 +251,8 @@ pub struct JoinHandle<T> {
 enum Inner<T> {
     #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
     Task(tokio::task::JoinHandle<T>),
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    Task(workers::Task<T>),
     /// The work already ran inline: `spawn_blocking` on WebAssembly.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     Ready(Option<T>),
@@ -258,6 +273,8 @@ impl<T> JoinHandle<T> {
         match &self.inner {
             #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
             Inner::Task(task) => task.abort(),
+            #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+            Inner::Task(task) => task.abort(),
             Inner::Ready(_) => {}
         }
     }
@@ -267,6 +284,8 @@ impl<T> JoinHandle<T> {
     pub fn is_finished(&self) -> bool {
         match &self.inner {
             #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+            Inner::Task(task) => task.is_finished(),
+            #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
             Inner::Task(task) => task.is_finished(),
             Inner::Ready(_) => true,
         }
@@ -283,6 +302,14 @@ impl<T> Future for JoinHandle<T> {
         match &mut self.get_mut().inner {
             #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
             Inner::Task(task) => Pin::new(task).poll(cx).map_err(JoinError::from),
+            #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+            Inner::Task(task) => task.poll(cx).map(|output| {
+                output.ok_or_else(|| JoinError {
+                    cancelled: true,
+                    panicked: false,
+                    message: "task was cancelled".into(),
+                })
+            }),
             Inner::Ready(output) => {
                 let _ = cx;
                 Poll::Ready(Ok(output.take().expect("`JoinHandle` polled after completion")))
@@ -302,6 +329,29 @@ impl fmt::Display for Elapsed {
 }
 
 impl std::error::Error for Elapsed {}
+
+/// Runs `future` to completion on a new current-thread Tokio runtime, with timers enabled.
+///
+/// This is the per-request runtime of the WASI target: its entry point calls `block_on` once per
+/// request, and everything in this crate then works inside it. Cloudflare Workers has no
+/// equivalent, because the isolate already drives the request's future.
+///
+/// # Panics
+///
+/// Panics if the runtime cannot be built, or if called from inside another runtime.
+///
+/// ```
+/// let answer = laravel_rt::block_on(async { laravel_rt::spawn(async { 42 }).await.unwrap() });
+/// assert_eq!(answer, 42);
+/// ```
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the current-thread runtime should build")
+        .block_on(future)
+}
 
 /// Spawns a new asynchronous task, returning a [`JoinHandle`] for it.
 ///
@@ -324,8 +374,9 @@ where
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        drop(future);
-        unimplemented!("laravel_rt::spawn for runtime-workers is implemented in A1")
+        JoinHandle {
+            inner: Inner::Task(workers::spawn(future)),
+        }
     }
 }
 
@@ -360,6 +411,13 @@ where
     }
 }
 
+/// The instant `duration` from now, or the end of the clock when that overflows it, as
+/// `Duration::MAX` does.
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn workers_deadline(duration: Duration) -> Instant {
+    now().checked_add(duration).unwrap_or(Instant { millis: u64::MAX })
+}
+
 /// Waits until `duration` has elapsed.
 ///
 /// ```
@@ -377,8 +435,7 @@ pub async fn sleep(duration: Duration) {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        let _ = duration;
-        unimplemented!("laravel_rt::sleep for runtime-workers is implemented in A1")
+        sleep_until(workers_deadline(duration)).await;
     }
 }
 
@@ -399,7 +456,14 @@ pub async fn sleep_until(deadline: Instant) {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        sleep(deadline.duration_since(now())).await;
+        // One `setTimeout` cannot cover more than `i32::MAX` milliseconds, and may fire a millisecond
+        // early, so keep sleeping until the clock agrees.
+        loop {
+            workers::Sleep::new(deadline.duration_since(now())).await;
+            if now() >= deadline {
+                break;
+            }
+        }
     }
 }
 
@@ -417,7 +481,7 @@ pub async fn yield_now() {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        unimplemented!("laravel_rt::yield_now for runtime-workers is implemented in A1")
+        workers::YieldNow(false).await;
     }
 }
 
@@ -447,7 +511,15 @@ where
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        timeout(deadline.duration_since(now()), future).await
+        let mut future = std::pin::pin!(future);
+        let mut timer = std::pin::pin!(sleep_until(deadline));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(Ok(output));
+            }
+            timer.as_mut().poll(cx).map(|()| Err(Elapsed))
+        })
+        .await
     }
 }
 
@@ -481,9 +553,7 @@ where
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        drop(future);
-        let _ = duration;
-        unimplemented!("laravel_rt::timeout for runtime-workers is implemented in A1")
+        timeout_at(workers_deadline(duration), future).await
     }
 }
 
@@ -493,6 +563,8 @@ pub struct Interval {
     period: Duration,
     #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
     inner: tokio::time::Interval,
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    next: Instant,
 }
 
 impl Interval {
@@ -507,7 +579,10 @@ impl Interval {
         }
         #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
         {
-            unimplemented!("laravel_rt::Interval::tick for runtime-workers is implemented in A1")
+            let tick = self.next;
+            sleep_until(tick).await;
+            self.next = tick + self.period;
+            tick
         }
     }
 
@@ -525,7 +600,7 @@ impl Interval {
         }
         #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
         {
-            unimplemented!("laravel_rt::Interval::reset for runtime-workers is implemented in A1")
+            self.next = now() + self.period;
         }
     }
 }
@@ -558,7 +633,7 @@ pub fn interval(period: Duration) -> Interval {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        Interval { period }
+        Interval { period, next: now() }
     }
 }
 
@@ -588,7 +663,6 @@ pub fn interval_at(start: Instant, period: Duration) -> Interval {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        let _ = start;
-        Interval { period }
+        Interval { period, next: start }
     }
 }
