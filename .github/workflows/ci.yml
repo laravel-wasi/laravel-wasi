@@ -113,7 +113,7 @@ jobs:
       - name: The framework's PostgreSQL tests under Wasmtime
         run: ./scripts/test-database-suite-wasi.sh
 
-      - name: An application behind laravel::main! under wasmtime serve and Spin
+      - name: An application behind laravel::main! under wasmtime serve, Spin and the laravel-wasi host
         run: ./scripts/test-wasi-app.sh
 
       - name: Lint the entry and the application behind it

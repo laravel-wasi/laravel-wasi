@@ -1,0 +1,24 @@
+[package]
+name = "laravel-wasi-host-core"
+description = "The laravel-wasi host: a Wasmtime engine that serves a wasi:http component."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+wasmtime = { version = "51.0.0", default-features = false, features = ["component-model", "cranelift", "async", "pooling-allocator", "parallel-compilation", "cache", "runtime", "std"] }
+wasmtime-wasi = "51.0.0"
+wasmtime-wasi-http = { version = "51.0.0", features = ["component-model-async"] }

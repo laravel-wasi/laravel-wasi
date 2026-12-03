@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds `tests/wasi-app`, an application behind `laravel::main!`, as one wasi:http component, and
-# checks what it answers under `wasmtime serve` and under Spin.
+# checks what it answers under `wasmtime serve`, under Spin and under the laravel-wasi host, whose
+# limits and shutdown it checks too.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +20,10 @@ find_tool() {
 }
 wasmtime="$(find_tool wasmtime "${WASMTIME_HOME:-${ROOT_DIR}/.wasmtime}")"
 spin="$(find_tool spin "${SPIN_HOME:-${ROOT_DIR}/.spin}")"
+
+cargo build --locked --release -p laravel-wasi-host-core --manifest-path "${ROOT_DIR}/Cargo.toml"
+laravel_host="$(cargo metadata --format-version 1 --no-deps --manifest-path "${ROOT_DIR}/Cargo.toml" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release/laravel-wasi-host"
 
 cd "${ROOT_DIR}/tests/wasi-app"
 component="target/wasm32-wasip2/release/laravel-wasi-app.wasm"
@@ -140,3 +145,54 @@ plain="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c
 [[ "${plain}" == "0" ]] || { echo "FAILED: a password was stored without being hashed" >&2; exit 1; }
 echo "ok   every stored password is a bcrypt hash"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"
+
+# The laravel-wasi host reports the peer's address, in a header it names to the guest itself.
+host_arguments=(--listen "127.0.0.1:${PORT}" --network
+    --env "APP_KEY=${APP_KEY}" --env "APP_DEBUG=true" --env "SESSION_DRIVER=database"
+    --env "DATABASE_URL=${LARAVEL_TEST_POSTGRES_URL}?sslmode=require")
+run_under "the laravel-wasi host" "127.0.0.1" "" "${laravel_host}" "${component}" "${host_arguments[@]}"
+
+# Its limits: an instance lives for three requests, a request for three seconds, in 256 MiB.
+host="the laravel-wasi host, with limits"
+echo "== ${host}"
+"${laravel_host}" "${component}" "${host_arguments[@]}" --requests-per-instance 3 --request-timeout 3 \
+    --memory-limit 256 >"${log}" 2>&1 &
+server=$!
+for _ in $(seq 1 120); do
+    kill -0 "${server}" 2>/dev/null || fail "the host exited before serving"
+    curl -s -o /dev/null --max-time 20 "${BASE}/" && break
+    sleep 1
+done
+# The request that found the host ready was the instance's first.
+expect "an instance answers a second request" "boots=1 requests=1" "${BASE}/instance"
+expect "and a third, with the state the second left" "boots=1 requests=2" "${BASE}/instance"
+expect "then a new instance takes over" "boots=1 requests=1" "${BASE}/instance"
+# `status_within <what> <status> <seconds> <path>`: the limit is what ends the request, and soon after it.
+status_within() {
+    local what="$1" status="$2" limit="$3" path="$4" answer
+    answer="$(curl -s -o /dev/null --max-time 20 -w '%{http_code} %{time_total}' "${BASE}${path}")" \
+        || fail "${what}: no response"
+    [[ "${answer%% *}" == "${status}" ]] || fail "${what}: expected ${status}, got ${answer%% *}"
+    awk -v s="${answer##* }" -v limit="${limit}" 'BEGIN { exit !(s < limit) }' \
+        || fail "${what}: took ${answer##* }s"
+    echo "ok   ${what} (${answer})"
+}
+status_within "a handler that never stops computing is stopped: 504" 504 6 /burn
+expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
+status_within "a handler that never stops waiting is stopped: 504" 504 6 /wait
+expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
+status_within "a handler that takes more memory than its limit fails: 500" 500 6 /grow
+expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
+
+# A request in flight when the host is told to stop is answered, and the host exits cleanly.
+slow="$(mktemp)"
+curl -s --max-time 20 "${BASE}/slow" >"${slow}" &
+client=$!
+sleep 0.5
+kill -TERM "${server}"
+wait "${client}" || fail "the request in flight at shutdown got no response"
+[[ "$(cat "${slow}")" == "slow" ]] || fail "the request in flight at shutdown: got \`$(cat "${slow}")\`"
+rm -f "${slow}"
+wait "${server}" || fail "the host exited with $? after a graceful shutdown"
+curl -s -o /dev/null --max-time 5 "${BASE}/" && fail "the host still answers after shutdown"
+echo "ok   a request in flight at shutdown is answered, and the host exits with 0"
