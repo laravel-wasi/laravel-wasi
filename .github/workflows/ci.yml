@@ -65,6 +65,8 @@ jobs:
             framework -> target
             framework/crates/rt/tests/workerd -> target
             framework/crates/rt/tests/wasi-http -> target
+            framework/crates/platform/tests/spin -> target
+            framework/crates/platform/tests/workerd -> target
 
       - name: laravel_rt suite under Wasmtime
         run: |
@@ -91,12 +93,28 @@ jobs:
           cargo fmt -- --check
           cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
 
-      - name: Lint the workerd test crate
-        working-directory: framework/crates/rt/tests/workerd
+      - name: Platform adapter contract suite under Spin
+        run: ./scripts/test-platform-spin.sh
+
+      - name: Lint the Spin adapter and its test crate
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+          CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
+          AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
+        run: |
+          (cd framework && cargo clippy --locked -p laravel-wasi-platform --target wasm32-wasip2 --no-default-features --features runtime-wasi -- -D warnings)
+          cd framework/crates/platform/tests/spin
+          cargo fmt -- --check
+          cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
+
+      - name: Lint the workerd test crates and the Workers adapter
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo fmt -- --check
-          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+          for crate in rt platform; do
+            (cd "framework/crates/${crate}/tests/workerd" && cargo fmt -- --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings)
+          done
+          cd framework
+          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy --locked -p laravel-wasi-platform --target wasm32-unknown-unknown --no-default-features --features runtime-workers -- -D warnings
 
       - name: Suites in workerd
         env:
@@ -104,6 +122,11 @@ jobs:
         run: |
           cargo install worker-build --version 0.9.0 --locked
           ./scripts/test-rt-workerd.sh
+
+      - name: Platform adapter contract suite in workerd (D1, KV, R2)
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: ./scripts/test-rt-workerd.sh framework/crates/platform/tests/workerd
 
   framework-native:
     name: Framework (Native Tests)

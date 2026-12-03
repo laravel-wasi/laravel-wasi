@@ -35,6 +35,7 @@ Everything else under `framework/` is byte-identical to upstream, apart from the
 | `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
 | `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
 | `crates/core/tests/` (new) | Discovery suite, run natively, under Wasmtime, Spin and workerd |
+| `crates/platform/src/{spin.rs,workers.rs,system.rs}` (new), `crates/platform/tests/` (new) | The Spin and Workers adapters, and their contract suite run under Spin and workerd |
 | `Cargo.lock` | Regenerated for the above |
 | `.github/` | Removed; CI lives in the repository root |
 

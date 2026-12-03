@@ -23,6 +23,11 @@
 //! value. Counters, rate limits and locks go through [`Sql`], whose [`Sql::batch`] is atomic.
 
 pub mod fake;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", feature = "runtime-wasi"))]
+pub mod spin;
+pub mod system;
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi"), feature = "runtime-workers"))]
+pub mod workers;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

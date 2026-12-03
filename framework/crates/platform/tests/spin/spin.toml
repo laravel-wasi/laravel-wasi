@@ -1,0 +1,20 @@
+spin_manifest_version = 2
+
+[application]
+name = "laravel-wasi-platform-spin"
+version = "0.0.0"
+
+[variables]
+app_name = { default = "laravel-wasi" }
+
+[[trigger.http]]
+route = "/..."
+component = "contract"
+
+[component.contract]
+source = "target/wasm32-wasip2/release/laravel-wasi-platform-spin.wasm"
+sqlite_databases = ["default"]
+key_value_stores = ["default"]
+
+[component.contract.variables]
+app_name = "{{ app_name }}"
