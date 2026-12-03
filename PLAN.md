@@ -225,7 +225,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 | C2 | `sqlx-wasi`: `sqlx::Database` over `SqlTransport`, SQLite dialect, with its own connection handling (no `sqlx::Pool`). Added as a fourth sealed backend in `crates/database`. | W0-4 | Database suite passes against an in-memory transport on native, wasi and workers. | 9–12 |
 | C3 | Transports for C2: Cloudflare D1 (batch-based transactions, documented limits); Spin/host SQLite. | C2, A4 | Same database suite passes in workerd and on Spin; unsupported features fail with a clear error. | 3–4 |
 | C4 | Connection pooling for wasi: pooler in the laravel-wasi host (or documented PgBouncer setup), so per-request instances do not open new server connections. | C1, E1 | 200 sequential requests reuse a bounded number of server connections; p95 recorded. | 2–3 |
-| C5 | Migrations, schema builder, seeders and factories on wasm through the console bridge. | C1, E6 (D1 after C3) | `laravel-wasi migrate` and `db:seed` work against Postgres on host and Spin, then D1. | 2–3 |
+| C5 | Migrations, schema builder, seeders and factories on wasm through the console bridge. Includes the guest half of the bridge (`POST /__laravel/console`, signed); the CLI that calls it is E6. | C1 (D1 after C3) | `migrate`, `migrate:fresh`, `migrate:status`, `db:seed` and `route:list` run in the guest against Postgres under `wasmtime serve` and Spin, called by a signed request; then the host (E6) and D1 (C3). | 2–3 |
 
 ### Track D: batteries (one task per crate, no shared files)
 

@@ -24,7 +24,16 @@ static DETACHED: AtomicBool = AtomicBool::new(false);
 
 fn configure() -> ApplicationBuilder {
     BOOTS.fetch_add(1, Ordering::SeqCst);
-    Application::configure()
+    let application = Application::configure();
+    // A guest runs its migrations when its host asks it to, over the console bridge.
+    #[cfg(target_os = "wasi")]
+    let application = application
+        .with_migrations(laravel::db::migrations!("database/migrations"))
+        // This crate isn't named `app`, where seeders are looked for.
+        .with_seeders(|seeders, _| {
+            seeders.discover(env!("CARGO_CRATE_NAME"));
+        });
+    application
         // Neither a component nor a Worker is deployed with `resources` or `public`: the views and
         // Vite's manifest are compiled in, and the host serves the built files.
         .with_views(|views, _| {

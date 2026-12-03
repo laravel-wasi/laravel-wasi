@@ -61,6 +61,7 @@ Executes a registered Laravel console command (`migrate`, `db:seed`, `route:list
   {"exit_code":0}
   ```
 - **Errors:** `401 Unauthorized` (missing/invalid signature), `400 Bad Request` (malformed JSON), `404 Not Found` (if console bridge is disabled in config).
+- **As implemented (task C5):** the frames are buffered and sent when the command ends, one `stdout` frame, one `stderr` frame, then `exit_code`. A non-empty `env` or `ansi: true` is refused with `400`: a guest's environment is read once, at boot. Commands run without prompts, so one that asks for confirmation needs `--force`. `LARAVEL_WASI_CONSOLE=false` disables the bridge. The signature is checked before the body is parsed.
 
 ### 2.2 `POST /__laravel/queue/work`
 

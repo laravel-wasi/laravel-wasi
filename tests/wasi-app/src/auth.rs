@@ -2,8 +2,9 @@
 //! to itself. A Worker has no database until tasks C2 and C3.
 
 use laravel::auth::{Auth, Authenticatable, Authenticated, RememberToken};
+use laravel::db::seeder;
 use laravel::hash::{Password, PasswordHash};
-use laravel::model::{create, model};
+use laravel::model::{Faker, IntoCreate, create, factory, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 
@@ -20,6 +21,32 @@ pub struct User {
     pub remember_token: Option<RememberToken>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+#[factory(User)]
+pub struct UserFactory;
+
+impl UserFactory {
+    fn definition(fake: &mut Faker) -> impl IntoCreate<User> {
+        create!(User {
+            name: fake.name(),
+            email: fake.unique().email(),
+            email_verified_at: laravel::now(),
+            password: "password",
+        })
+    }
+}
+
+/// What `db:seed` runs: a user to log in as.
+#[seeder(default, without_events)]
+pub async fn database() -> laravel::Result<()> {
+    create!(User::factory() {
+        name: "Seeded User",
+        email: "seeded@example.com",
+    })
+    .await?;
+
+    Ok(())
 }
 
 #[laravel::input]
