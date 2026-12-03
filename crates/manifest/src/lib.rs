@@ -50,6 +50,9 @@ pub struct Manifest {
     /// Named database bindings (e.g. `[database.default]`).
     #[serde(default)]
     pub database: BTreeMap<String, DatabaseBinding>,
+    /// Named key-value stores (e.g. `[kv.default]`).
+    #[serde(default)]
+    pub kv: BTreeMap<String, KvBinding>,
     /// Cache store binding.
     #[serde(default)]
     pub cache: Option<CacheBinding>,
@@ -191,6 +194,29 @@ impl Manifest {
                 return Err(invalid(
                     &["database", name, field],
                     format!("database.{name}.url_env is required for the `postgres` driver"),
+                ));
+            }
+            if db.driver == DatabaseDriver::Sqlite
+                && db
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(invalid(
+                    &["database", name, "path"],
+                    format!("database.{name}.path must not be empty; leave it out for the default"),
+                ));
+            }
+        }
+        for (label, store) in &self.kv {
+            if store
+                .path
+                .as_deref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(invalid(
+                    &["kv", label, "path"],
+                    format!("kv.{label}.path must not be empty; leave it out for the default"),
                 ));
             }
         }
@@ -453,6 +479,27 @@ pub enum CacheDriver {
     Memory,
     /// Redis (native or host-proxied).
     Redis,
+}
+
+/// Key-value store backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum KvDriver {
+    /// A SQLite file on the host.
+    #[default]
+    Sqlite,
+}
+
+/// `[kv.<label>]` binding, opened by the guest by its label.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KvBinding {
+    /// Store backend.
+    #[serde(default)]
+    pub driver: KvDriver,
+    /// File path for `sqlite` stores, relative to the manifest.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// `[cache]` binding.
@@ -745,6 +792,9 @@ url_env = "DATABASE_URL"
 max_connections = 2
 tls = "verify-full"
 
+[kv.default]
+path = ".laravel/kv/default.sqlite"
+
 [cache]
 driver = "kv"
 store = "default"
@@ -896,6 +946,14 @@ route_prefix = ""
                 "app.name = \"demo\"\nvariables.\"été.key\" = {}\n",
                 "invalid laravel.toml: line 2, column 23: variables.été.key needs `env` or `default`",
             ),
+            (
+                "[app]\nname = \"demo\"\n[database.default]\ndriver = \"sqlite\"\npath = \"\"\n",
+                "invalid laravel.toml: line 5, column 8: database.default.path must not be empty; leave it out for the default",
+            ),
+            (
+                "[app]\nname = \"demo\"\n[kv.cache]\npath = \" \"\n",
+                "invalid laravel.toml: line 4, column 8: kv.cache.path must not be empty; leave it out for the default",
+            ),
         ] {
             assert_eq!(
                 Manifest::from_toml_str(input).unwrap_err().to_string(),
@@ -911,6 +969,14 @@ route_prefix = ""
         )
         .expect("parse");
         assert_eq!(manifest.database["default"].tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn an_empty_path_matters_only_to_sqlite() {
+        Manifest::from_toml_str(
+            "[app]\nname = \"ok\"\n[database.default]\ndriver = \"postgres\"\nurl_env = \"DATABASE_URL\"\npath = \"\"\n",
+        )
+        .expect("a PostgreSQL binding doesn't use `path`");
     }
 
     #[test]

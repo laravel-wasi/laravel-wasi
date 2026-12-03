@@ -59,6 +59,7 @@ These ran as throwaway spikes before any framework code was written. Details and
 - `wit/`: the frozen WIT world (Spin 2.0 interfaces plus `wasi:http`).
 - `crates/manifest`: the `laravel.toml` schema and source-located validation.
 - `host/core`: the Wasmtime HTTP host, with limits and manifest-driven guest settings.
+- `host/providers`: the host's SQLite, key-value and variables providers behind Spin's interfaces.
 - `docs/contracts.md`: reserved routes and request signing.
 
 ## Roadmap

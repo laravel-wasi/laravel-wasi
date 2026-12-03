@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::env::VarError;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use laravel_wasi_manifest::{DatabaseDriver, Manifest, ManifestError, VariableSpec};
 use tokio::sync::Semaphore;
 use wasmtime::error::Context as _;
 
-use crate::{Limits, Options};
+use crate::{Limits, Options, Providers};
 
 /// The settings the host can use from a `laravel.toml`.
 #[derive(Debug)]
@@ -98,6 +99,28 @@ impl ManifestConfig {
             };
             env.insert(name, value);
         }
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let mut providers = Providers::default();
+        for (name, database) in &manifest.database {
+            if database.driver == DatabaseDriver::Sqlite {
+                let file = database
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| format!(".laravel/database/{name}.sqlite"));
+                providers.sqlite(name, base.join(file)).map_err(|problem| {
+                    ManifestError::invalid_at(input, &["database", name], problem)
+                })?;
+            }
+        }
+        for (label, store) in &manifest.kv {
+            let file = store
+                .path
+                .clone()
+                .unwrap_or_else(|| format!(".laravel/kv/{label}.sqlite"));
+            providers
+                .kv(label, base.join(file))
+                .map_err(|problem| ManifestError::invalid_at(input, &["kv", label], problem))?;
+        }
         for (name, database) in manifest.database {
             if database.driver != DatabaseDriver::Postgres {
                 continue;
@@ -119,10 +142,14 @@ impl ManifestConfig {
                 entry.insert(value);
             }
         }
+        for (name, value) in &env {
+            providers.variable(name, value.clone());
+        }
         Ok(Self {
             component,
             options: Options {
                 env: env.into_iter().collect(),
+                providers: Arc::new(providers),
                 limits: Limits {
                     memory,
                     request: Duration::from_millis(manifest.limits.request_timeout_ms),
@@ -212,6 +239,42 @@ max_body_bytes = 2048
     }
 
     #[test]
+    fn sqlite_databases_and_kv_stores_are_files_beside_the_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("laravel-wasi-providers-{}", std::process::id()));
+        let source = "[app]\nname = 'test'\n[database.default]\ndriver = 'sqlite'\n[database.reports]\ndriver = 'sqlite'\npath = 'data/reports.db'\n[kv.cache]\n";
+        let config = ManifestConfig::resolve(&dir.join("laravel.toml"), source, &[], |_| {
+            Err(VarError::NotPresent)
+        })
+        .unwrap();
+        for file in [
+            ".laravel/database/default.sqlite",
+            "data/reports.db",
+            ".laravel/kv/cache.sqlite",
+        ] {
+            assert!(dir.join(file).is_file(), "{file} was not created");
+        }
+        let providers = format!("{:?}", config.options.providers);
+        assert!(
+            providers.contains("reports") && providers.contains("cache"),
+            "{providers}"
+        );
+
+        // A path that is a directory can't be a database, and the error points to its binding.
+        let source = "[app]\nname = 'test'\n[kv.cache]\npath = 'data'\n";
+        let error = ManifestConfig::resolve(&dir.join("laravel.toml"), source, &[], |_| {
+            Err(VarError::NotPresent)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("invalid laravel.toml: line 3, column 1: key-value store `cache`"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unresolved_bindings_report_their_location_without_values() {
         for (input, diagnostic) in [
             (
@@ -221,6 +284,15 @@ max_body_bytes = 2048
             (
                 "[app]\nname = 'test'\n[database.reporting]\ndriver = 'postgres'\nurl_env = 'UNSET'\n",
                 "invalid laravel.toml: line 5, column 11: database `reporting`: host environment variable `UNSET` is not set",
+            ),
+            // Beside a bare manifest name, an empty path would be SQLite's private temporary database.
+            (
+                "[app]\nname = 'test'\n[database.default]\ndriver = 'sqlite'\npath = ''\n",
+                "invalid laravel.toml: line 5, column 8: database.default.path must not be empty; leave it out for the default",
+            ),
+            (
+                "[app]\nname = 'test'\n[kv.default]\npath = ''\n",
+                "invalid laravel.toml: line 4, column 8: kv.default.path must not be empty; leave it out for the default",
             ),
         ] {
             let error = ManifestConfig::resolve(Path::new("laravel.toml"), input, &[], |_| {
