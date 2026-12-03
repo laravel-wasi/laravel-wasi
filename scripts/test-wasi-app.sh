@@ -114,4 +114,7 @@ run_under "wasmtime serve" "0.0.0.0" "" "${wasmtime}" serve --addr "127.0.0.1:${
 sessions="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c 'SELECT COUNT(*) FROM sessions')"
 [[ "${sessions}" -gt 0 ]] || { echo "FAILED: no session was stored in PostgreSQL" >&2; exit 1; }
 echo "ok   ${sessions} sessions were stored in PostgreSQL"
+plain="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c "SELECT COUNT(*) FROM users WHERE password NOT LIKE '\$2%'")"
+[[ "${plain}" == "0" ]] || { echo "FAILED: a password was stored without being hashed" >&2; exit 1; }
+echo "ok   every stored password is a bcrypt hash"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"
