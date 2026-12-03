@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 tokio = { version = "1", features = ["rt"] }
 wasmtime = { version = "51.0.0", default-features = false, features = ["component-model", "async", "runtime", "std"] }
 

@@ -196,6 +196,28 @@ impl Manifest {
                     format!("database.{name}.url_env is required for the `postgres` driver"),
                 ));
             }
+            if db
+                .path
+                .as_deref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(invalid(
+                    &["database", name, "path"],
+                    format!("database.{name}.path must not be empty; leave it out for the default"),
+                ));
+            }
+        }
+        for (label, store) in &self.kv {
+            if store
+                .path
+                .as_deref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(invalid(
+                    &["kv", label, "path"],
+                    format!("kv.{label}.path must not be empty; leave it out for the default"),
+                ));
+            }
         }
         if let Some(cache) = &self.cache
             && cache.driver == CacheDriver::Database
@@ -922,6 +944,14 @@ route_prefix = ""
             (
                 "app.name = \"demo\"\nvariables.\"été.key\" = {}\n",
                 "invalid laravel.toml: line 2, column 23: variables.été.key needs `env` or `default`",
+            ),
+            (
+                "[app]\nname = \"demo\"\n[database.default]\ndriver = \"sqlite\"\npath = \"\"\n",
+                "invalid laravel.toml: line 5, column 8: database.default.path must not be empty; leave it out for the default",
+            ),
+            (
+                "[app]\nname = \"demo\"\n[kv.cache]\npath = \" \"\n",
+                "invalid laravel.toml: line 4, column 8: kv.cache.path must not be empty; leave it out for the default",
             ),
         ] {
             assert_eq!(

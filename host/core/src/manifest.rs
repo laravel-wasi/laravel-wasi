@@ -285,6 +285,15 @@ max_body_bytes = 2048
                 "[app]\nname = 'test'\n[database.reporting]\ndriver = 'postgres'\nurl_env = 'UNSET'\n",
                 "invalid laravel.toml: line 5, column 11: database `reporting`: host environment variable `UNSET` is not set",
             ),
+            // Beside a bare manifest name, an empty path would be SQLite's private temporary database.
+            (
+                "[app]\nname = 'test'\n[database.default]\ndriver = 'sqlite'\npath = ''\n",
+                "invalid laravel.toml: line 5, column 8: database.default.path must not be empty; leave it out for the default",
+            ),
+            (
+                "[app]\nname = 'test'\n[kv.default]\npath = ''\n",
+                "invalid laravel.toml: line 4, column 8: kv.default.path must not be empty; leave it out for the default",
+            ),
         ] {
             let error = ManifestConfig::resolve(Path::new("laravel.toml"), input, &[], |_| {
                 Err(VarError::NotPresent)

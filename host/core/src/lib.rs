@@ -189,6 +189,7 @@ impl Host {
             ProvidersCtx {
                 table: &mut guest.table,
                 providers: &guest.providers,
+                deadline: guest.deadline,
             }
         })?;
         let pre = linker
@@ -452,6 +453,8 @@ fn ticks(duration: Duration) -> u64 {
 struct Guest {
     table: ResourceTable,
     providers: Arc<Providers>,
+    /// When the request the instance is answering ends, which bounds its providers' work.
+    deadline: Option<std::time::Instant>,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limits: StoreLimits,
@@ -507,6 +510,8 @@ impl HandlerState for Served {
             Guest {
                 table: ResourceTable::new(),
                 providers: Arc::clone(&self.options.providers),
+                // The instance boots inside its first request's time.
+                deadline: std::time::Instant::now().checked_add(limits.request),
                 wasi: wasi.build(),
                 http: WasiHttpCtx::new(),
                 limits: StoreLimitsBuilder::new().memory_size(limits.memory).build(),
@@ -562,6 +567,7 @@ impl WorkerState for Worker {
         deadline: tokio::time::Instant,
         _: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>> {
+        store.data_mut().deadline = Some(deadline.into_std());
         store.set_epoch_deadline(ticks(
             deadline.saturating_duration_since(tokio::time::Instant::now()),
         ));

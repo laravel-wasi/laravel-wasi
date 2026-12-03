@@ -60,7 +60,13 @@ path = "storage/kv.sqlite"   # default: .laravel/kv/<label>.sqlite
 ```
 
 - Paths are relative to the manifest. The host creates missing files and directories before
-  serving, and a file it can't open fails startup with the binding's line and column.
+  serving, and a file it can't open fails startup with the binding's line and column. An empty
+  `path` is refused; leave it out for the default.
+- A connection reaches only its own file: `ATTACH` of a file, `VACUUM INTO`, and the
+  `temp_store_directory` and `data_store_directory` pragmas are refused.
+- A call ends at its request's deadline: it stops waiting for another connection's lock, a
+  statement still running is interrupted, and a transaction not committed by then is rolled back.
+  A write the client was answered `504` for doesn't land.
 - Each guest `open` of a SQLite database is its own connection, in WAL mode with a 5 second busy
   timeout, so a transaction spans the statements of one connection. Key-value stores are one
   table, `spin_key_value`, in their file, shared by every instance.

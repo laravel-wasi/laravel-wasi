@@ -8,12 +8,18 @@
 //! | `fermyon:spin/variables` | The guest variables the host resolved, by their lowercased names. |
 //!
 //! A name the host was not given is refused: `no-such-database`, `no-such-store` or `undefined`.
+//!
+//! A connection reaches only its own file: `ATTACH` of a file, `VACUUM INTO` and the pragmas that move
+//! SQLite's files are refused. A call made while answering a request ends at the request's
+//! deadline: it stops waiting for locks, a running statement is interrupted, and a commit not
+//! decided by then rolls back.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable};
 
@@ -126,6 +132,9 @@ impl Providers {
 }
 
 fn connect(path: &Path) -> Result<rusqlite::Connection, String> {
+    if path.as_os_str().is_empty() {
+        return Err("an empty path is a private temporary database; give a file".to_owned());
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -135,8 +144,77 @@ fn connect(path: &Path) -> Result<rusqlite::Connection, String> {
     connection
         .busy_timeout(BUSY_TIMEOUT)
         .and_then(|()| connection.pragma_update(None, "journal_mode", "WAL"))
+        .and_then(|_| {
+            connection.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        })
         .map_err(|error| error.to_string())?;
+    connection.authorizer(Some(confine));
     Ok(connection)
+}
+
+/// Keeps a connection to its own file. `VACUUM INTO` is refused too, as it attaches its target.
+fn confine(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        // `VACUUM` attaches a private temporary database, named "".
+        AuthAction::Attach { filename: "" } => Authorization::Allow,
+        AuthAction::Attach { .. } => Authorization::Deny,
+        // A file name that is an expression, not a literal, reaches the authorizer as no name.
+        AuthAction::Unknown {
+            code: rusqlite::ffi::SQLITE_ATTACH,
+            ..
+        } => Authorization::Deny,
+        AuthAction::Pragma { pragma_name, .. }
+            if ["temp_store_directory", "data_store_directory"]
+                .iter()
+                .any(|name| pragma_name.eq_ignore_ascii_case(name)) =>
+        {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }
+}
+
+fn expired() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+        Some("the request's deadline passed".to_owned()),
+    )
+}
+
+/// Runs `work` on `connection` by `deadline`: lock waits end there, a statement still running is
+/// interrupted, and a commit decided after it rolls back.
+fn within<R>(
+    connection: &rusqlite::Connection,
+    deadline: Option<Instant>,
+    work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R>,
+) -> rusqlite::Result<R> {
+    let Some(deadline) = deadline else {
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.progress_handler(0, None::<fn() -> bool>);
+        connection.commit_hook(None::<fn() -> bool>);
+        return work(connection);
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(abandon(connection));
+    }
+    connection.busy_timeout(left.min(BUSY_TIMEOUT))?;
+    connection.progress_handler(1_000, Some(move || Instant::now() >= deadline));
+    connection.commit_hook(Some(move || Instant::now() >= deadline));
+    match work(connection) {
+        Err(_) if Instant::now() >= deadline => Err(abandon(connection)),
+        result => result,
+    }
+}
+
+/// Rolls back what `connection` had begun when its deadline passed.
+fn abandon(connection: &rusqlite::Connection) -> rusqlite::Error {
+    connection.progress_handler(0, None::<fn() -> bool>);
+    connection.commit_hook(None::<fn() -> bool>);
+    if !connection.is_autocommit() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    expired()
 }
 
 /// A guest's `fermyon:spin/sqlite` connection.
@@ -154,6 +232,8 @@ pub struct ProvidersCtx<'a> {
     pub table: &'a mut ResourceTable,
     /// What is provided.
     pub providers: &'a Providers,
+    /// When the request the guest is answering ends, if it is answering one.
+    pub deadline: Option<Instant>,
 }
 
 struct HasProviders;
@@ -277,8 +357,14 @@ impl sqlite::HostConnection for ProvidersCtx<'_> {
         parameters: Vec<sqlite::Value>,
     ) -> wasmtime::Result<Result<sqlite::QueryResult, sqlite::Error>> {
         let connection = Arc::clone(&self.table.get(&connection)?.0);
+        let deadline = self.deadline;
         Ok(blocking(
-            move || run(&lock(&connection), &statement, parameters).map_err(|e| sql_error(&e)),
+            move || {
+                within(&lock(&connection), deadline, |connection| {
+                    run(connection, &statement, parameters)
+                })
+                .map_err(|e| sql_error(&e))
+            },
             sqlite::Error::Io,
         )
         .await)
@@ -297,8 +383,9 @@ impl ProvidersCtx<'_> {
         work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
     ) -> wasmtime::Result<Result<R, key_value::Error>> {
         let connection = Arc::clone(&self.table.get(store)?.0);
+        let deadline = self.deadline;
         Ok(blocking(
-            move || work(&lock(&connection)).map_err(|e| kv_error(&e)),
+            move || within(&lock(&connection), deadline, work).map_err(|e| kv_error(&e)),
             key_value::Error::Other,
         )
         .await)
@@ -413,5 +500,146 @@ impl variables::Host for ProvidersCtx<'_> {
             .get(&name)
             .cloned()
             .ok_or(variables::Error::Undefined(name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-providers-{test}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_connection_reaches_only_its_own_file() {
+        let dir = scratch("confined");
+        let connection = connect(&dir.join("app.sqlite")).unwrap();
+        let other = dir.join("other.sqlite");
+        for statement in [
+            format!("ATTACH '{}' AS other", other.display()),
+            format!("ATTACH '{}' || '' AS other", other.display()),
+            format!("VACUUM INTO '{}'", other.display()),
+            format!("PRAGMA temp_store_directory = '{}'", dir.display()),
+            format!("PRAGMA data_store_directory = '{}'", dir.display()),
+        ] {
+            assert!(
+                connection.execute_batch(&statement).is_err(),
+                "{statement} was allowed"
+            );
+        }
+        assert!(!other.exists(), "a statement wrote another file");
+        connection
+            .execute_batch(
+                "CREATE TABLE t (v); INSERT INTO t VALUES (1); VACUUM; PRAGMA foreign_keys = ON",
+            )
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_path_is_refused() {
+        assert!(connect(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn a_write_waiting_for_a_lock_past_the_deadline_never_lands() {
+        let dir = scratch("locked");
+        let file = dir.join("app.sqlite");
+        let holder = connect(&file).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (v); BEGIN IMMEDIATE")
+            .unwrap();
+
+        let writer = connect(&file).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        let waiting = std::thread::spawn(move || {
+            within(&writer, Some(deadline), |c| {
+                c.execute("INSERT INTO t VALUES (1)", [])
+            })
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        holder.execute_batch("COMMIT").unwrap();
+
+        let error = waiting.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let rows: i64 = holder
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "the timed-out write landed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_commit_after_the_deadline_rolls_back() {
+        let dir = scratch("commit");
+        let connection = connect(&dir.join("app.sqlite")).unwrap();
+        connection.execute_batch("CREATE TABLE t (v)").unwrap();
+        let count = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let late = within(&connection, Some(deadline), |c| {
+            c.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+            std::thread::sleep(Duration::from_millis(200));
+            c.execute_batch("COMMIT")
+        });
+        assert!(late.is_err());
+        assert!(connection.is_autocommit());
+        assert_eq!(
+            count(&connection),
+            0,
+            "a commit decided after the deadline landed"
+        );
+
+        // A transaction left open when the deadline passes rolls back at the next call.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        within(&connection, Some(deadline), |c| {
+            c.execute_batch("BEGIN; INSERT INTO t VALUES (1)")
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(within(&connection, Some(deadline), |c| c.execute_batch("COMMIT")).is_err());
+        assert!(connection.is_autocommit());
+
+        // The next request's calls run without the last one's deadline.
+        within(&connection, None, |c| {
+            c.execute("INSERT INTO t VALUES (1)", [])
+        })
+        .unwrap();
+        assert_eq!(count(&connection), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_statement_running_at_the_deadline_is_interrupted() {
+        let dir = scratch("running");
+        let connection = connect(&dir.join("app.sqlite")).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        let result = within(&connection, Some(deadline), |c| {
+            c.query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        });
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
