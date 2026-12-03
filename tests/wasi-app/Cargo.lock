@@ -2031,6 +2031,7 @@ name = "laravel-wasi-app"
 version = "0.0.0"
 dependencies = [
  "laravel-rust",
+ "serde",
 ]
 
 [[package]]
