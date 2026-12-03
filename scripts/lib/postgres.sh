@@ -43,6 +43,11 @@ start_postgres() {
     exit 1
 }
 
+# `postgres_sql <statements>`: runs them on the server `start_postgres` started.
+postgres_sql() {
+    docker exec -i "${POSTGRES_CONTAINER}" psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres -c "$1" >/dev/null
+}
+
 stop_postgres() {
     docker rm -f "${POSTGRES_CONTAINER}" >/dev/null 2>&1 || true
 }

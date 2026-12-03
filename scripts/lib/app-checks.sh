@@ -29,6 +29,11 @@ expect_match() {
     echo "ok   ${what}"
 }
 
+# `xsrf_token <cookie jar>`: the CSRF token a browser's script would read from its cookie.
+xsrf_token() {
+    awk '$6 == "XSRF-TOKEN" { print $7 }' "$1" | python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))'
+}
+
 # `run_under <host> <client-ip> <detached> command...`: serves the application with the command and checks it.
 # `<detached>` is non-empty where a task that a handler leaves behind keeps running after the response.
 run_under() {
@@ -102,6 +107,21 @@ run_under() {
         '<script type="module" src="/build/assets/app-4f1c2a9b\.js"></script>' "${site}/"
     expect_match "an Inertia visit gets the page as JSON" '^\{"component":"Welcome","props":\{.*"laravelVersion":' \
         -H "X-Inertia: true" -H "X-Inertia-Version: 7f3d80646f24e6e0" "${site}/"
+
+    # A session kept across requests, in whichever store the host was given.
+    local jar
+    jar="$(mktemp)"
+    expect "a session starts" "visits=1" -c "${jar}" -b "${jar}" "${site}/visits"
+    expect "the session is the same on the next request" "visits=2" -c "${jar}" -b "${jar}" "${site}/visits"
+    expect "a write without the CSRF token is refused" "419" -o /dev/null -w '%{http_code}' \
+        -c "${jar}" -b "${jar}" -X POST "${site}/visits"
+    expect "a write with the token goes through" "forgotten" -c "${jar}" -b "${jar}" \
+        -H "X-XSRF-TOKEN: $(xsrf_token "${jar}")" -X POST "${site}/visits"
+    expect "and the session has changed" "visits=1" -c "${jar}" -b "${jar}" "${site}/visits"
+    rm -f "${jar}"
+
+    expect "a password is hashed and checked" "right=true wrong=false" "${BASE}/hash"
+    expect "a value is encrypted and read back" "sealed=true opened=for your eyes only" "${BASE}/crypt"
 
     if [[ -n "${detached}" ]]; then
         # The task sleeps 500 ms after its response was sent.

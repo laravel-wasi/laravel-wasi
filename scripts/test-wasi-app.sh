@@ -35,6 +35,63 @@ unset LARAVEL_TEST_POSTGRES_URL
 start_postgres
 trap 'kill "${server}" 2>/dev/null || true; rm -f "${log}"; stop_postgres' EXIT
 
+# What the starter's first migration makes: a guest runs no migrations yet.
+postgres_sql '
+    CREATE TABLE users (
+        id BIGSERIAL PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        email VARCHAR(255) NOT NULL UNIQUE,
+        email_verified_at TIMESTAMP(6) NULL,
+        password VARCHAR(255) NOT NULL,
+        remember_token VARCHAR(100) NULL,
+        created_at TIMESTAMP(6) NULL,
+        updated_at TIMESTAMP(6) NULL
+    );
+    CREATE TABLE sessions (
+        id VARCHAR(255) PRIMARY KEY,
+        user_id BIGINT NULL,
+        ip_address VARCHAR(45) NULL,
+        user_agent TEXT NULL,
+        payload TEXT NOT NULL,
+        last_activity TIMESTAMP(6) NOT NULL
+    );'
+
+# `expect_as <cookie jar> <what> <expected> curl-arguments...`: `expect`, as a JSON client that keeps its
+# cookies and sends the CSRF token.
+expect_as() {
+    local jar="$1" what="$2" expected="$3"
+    shift 3
+    expect "${what}" "${expected}" -c "${jar}" -b "${jar}" -H "Accept: application/json" \
+        -H "X-XSRF-TOKEN: $(xsrf_token "${jar}")" "$@"
+}
+
+# Registration, login and logout, with the users in PostgreSQL.
+auth_checks() {
+    local site="${BASE%/api}" jar other email
+    jar="$(mktemp)"
+    other="$(mktemp)"
+    email="taylor-${RANDOM}@example.com"
+
+    expect "a guest is told to log in" "401" -o /dev/null -w '%{http_code}' -H "Accept: application/json" "${site}/me"
+    curl -s -o /dev/null -c "${jar}" -b "${jar}" "${site}/visits"
+    expect "registering without the CSRF token is refused" "419" -o /dev/null -w '%{http_code}' \
+        -c "${jar}" -b "${jar}" -H "Accept: application/json" \
+        -d "name=Taylor" -d "email=${email}" -d "password=a-long-password" "${site}/register"
+    expect_as "${jar}" "a user registers" "registered ${email}" \
+        -d "name=Taylor" -d "email=${email}" -d "password=a-long-password" "${site}/register"
+    expect_as "${jar}" "and is logged in" "Taylor <${email}>" "${site}/me"
+    expect_as "${jar}" "logging out" "logged out" -X POST "${site}/logout"
+    expect_as "${jar}" "ends the session" "401" -o /dev/null -w '%{http_code}' "${site}/me"
+
+    curl -s -o /dev/null -c "${other}" -b "${other}" "${site}/visits"
+    expect_as "${other}" "a wrong password is a validation error" "422" -o /dev/null -w '%{http_code}' \
+        -d "email=${email}" -d "password=not-the-password" "${site}/login"
+    expect_as "${other}" "the right password logs in" "logged in ${email}" \
+        -d "email=${email}" -d "password=a-long-password" "${site}/login"
+    expect_as "${other}" "and the user is known on the next request" "Taylor <${email}>" "${site}/me"
+    rm -f "${jar}" "${other}"
+}
+
 # The guest opens the connection to PostgreSQL itself, over the sockets its host grants it.
 host_checks() {
     expect "a transaction on PostgreSQL, over TLS" "sum=42 encrypted=true" "${BASE}/db"
@@ -42,13 +99,22 @@ host_checks() {
     # The server's certificate is self-signed.
     expect_match "a certificate nothing vouches for is refused" 'invalid peer certificate' \
         -H "Accept: application/json" "${BASE}/db/verified"
+    auth_checks
 }
 
 # `wasmtime serve` reports no client address; Spin reports the peer's. A task a handler leaves behind
 # only advances while a request is being served, so when it finishes isn't checked.
 # A test key: the `web` group encrypts its cookies. Spin's is in `spin.toml`, with the same database.
+# Sessions are rows in PostgreSQL under Wasmtime, and the cookie itself under Spin.
 run_under "wasmtime serve" "0.0.0.0" "" "${wasmtime}" serve --addr "127.0.0.1:${PORT}" -Scli \
     -Sinherit-network -Sallow-ip-name-lookup \
     --env "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" --env "APP_DEBUG=true" \
+    --env "SESSION_DRIVER=database" \
     --env "DATABASE_URL=${LARAVEL_TEST_POSTGRES_URL}?sslmode=require" "${component}"
+sessions="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c 'SELECT COUNT(*) FROM sessions')"
+[[ "${sessions}" -gt 0 ]] || { echo "FAILED: no session was stored in PostgreSQL" >&2; exit 1; }
+echo "ok   ${sessions} sessions were stored in PostgreSQL"
+plain="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c "SELECT COUNT(*) FROM users WHERE password NOT LIKE '\$2%'")"
+[[ "${plain}" == "0" ]] || { echo "FAILED: a password was stored without being hashed" >&2; exit 1; }
+echo "ok   every stored password is a bcrypt hash"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"

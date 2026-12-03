@@ -1,0 +1,51 @@
+# Sessions, CSRF and authentication on WebAssembly
+
+The framework's `web` middleware group, session guard and password hashing run unchanged on the
+WebAssembly targets. This page records what is checked, where, and what password hashing costs.
+
+## What is checked
+
+`tests/wasi-app` is served by each host, and `scripts/lib/app-checks.sh` asks it the same questions.
+
+| Check | `wasmtime serve` | Spin | workerd |
+|---|---|---|---|
+| A session persists across requests | yes (rows in PostgreSQL) | yes (encrypted cookie) | yes (encrypted cookie) |
+| A write without the CSRF token gets 419; with `X-XSRF-TOKEN` it goes through | yes | yes | yes |
+| `hash::make` and `hash::check` (bcrypt) | yes | yes | yes |
+| `crypt::encrypt_string` and `decrypt_string` | yes | yes | yes |
+| Register, `/me`, logout, wrong password (422), login | yes | yes | not yet |
+
+Registration and login need a `users` table. A Worker has no database until `sqlx-wasi` and the D1
+transport (tasks C2 and C3), so that row is checked on Wasmtime and Spin only. A guest runs no
+migrations yet (task C5): the script creates `users` and `sessions` with `psql`.
+
+## Session stores
+
+| Driver | WASI | Workers |
+|---|---|---|
+| `cookie` | checked | checked |
+| `database` | checked against PostgreSQL | after C3 |
+| `file` | not checked; an instance's disk is not shared | no filesystem |
+| `redis` | not checked | no sockets |
+
+## What bcrypt costs
+
+One request to `/api/hash` hashes a password once and checks it twice, so it is three bcrypt
+operations. Median wall time of seven requests on an 8-core Xeon Platinum 8259CL (2.5 GHz). A request that does no hashing takes 3–7 ms.
+
+| `BCRYPT_ROUNDS` | `wasmtime serve` | Spin | workerd (`wrangler dev --local`) | Per operation |
+|---|---|---|---|---|
+| 10 | 0.28 s | 0.28 s | 0.28 s | about 0.09 s |
+| 12 (the default) | 1.11 s | 1.11 s | 1.07 s | about 0.36 s |
+
+These are local wall-clock times, not CPU time billed by Cloudflare: local workerd does not enforce
+CPU limits, and Cloudflare's machines differ.
+
+## Guidance
+
+- **WASI hosts:** the default cost of 12 works. There is no thread pool in a guest, so hashing
+  blocks the instance for its duration; that is one request, since an instance serves one at a time.
+- **Workers, paid plan:** a login is one check (about 0.36 s of CPU at cost 12 on the machine
+  above). That fits the paid plan's CPU limit (30 s by default), and is billed as CPU time.
+- **Workers, free plan:** the limit is 10 ms of CPU per request. bcrypt at any acceptable cost does
+  not fit: cost 10 is about 90 ms. Do not lower `BCRYPT_ROUNDS` to fit; use the paid plan.

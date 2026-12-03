@@ -12,6 +12,9 @@ use laravel::http::{Request, Streamed, UploadedFile};
 use laravel::routing::Router;
 use laravel::validation::{Valid, Validate};
 
+#[cfg(target_os = "wasi")]
+mod auth;
+
 /// How many times the application was configured in this instance.
 static BOOTS: AtomicUsize = AtomicUsize::new(0);
 /// How many requests this instance has answered.
@@ -47,6 +50,12 @@ fn configure() -> ApplicationBuilder {
             #[cfg(not(target_os = "wasi"))]
             let _ = config;
         })
+        .with_auth(|auth, _| {
+            #[cfg(target_os = "wasi")]
+            auth.session::<laravel::model::Users<auth::User>>();
+            #[cfg(not(target_os = "wasi"))]
+            let _ = auth;
+        })
         .with_routing(routes)
 }
 
@@ -66,6 +75,18 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 laravel::inertia::props! { laravelVersion => laravel::VERSION },
             )
         });
+        // The session: a count kept across requests, and a write that needs the CSRF token.
+        route.get("/visits", |session: laravel::session::Session| async move {
+            let visits = session.get::<u32>("visits").unwrap_or_default() + 1;
+            session.put("visits", visits);
+            format!("visits={visits}")
+        });
+        route.post("/visits", |session: laravel::session::Session| async move {
+            session.forget("visits");
+            "forgotten"
+        });
+        #[cfg(target_os = "wasi")]
+        auth::routes(route);
     });
     {
         routing.api(|route: &mut Router| {
@@ -75,6 +96,21 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 format!("boots={} requests={requests}", BOOTS.load(Ordering::SeqCst))
             });
             route.post("/echo", |body: String| async move { body });
+            // A password hashed and checked at the configured cost, and a value encrypted and read back.
+            route.get("/hash", || async {
+                let hash = laravel::hash::make("secret-password").await?;
+                let right = laravel::hash::check("secret-password", &hash).await;
+                let wrong = laravel::hash::check("another-password", &hash).await;
+                laravel::Result::<String>::Ok(format!("right={right} wrong={wrong}"))
+            });
+            route.get("/crypt", || async {
+                let sealed = laravel::crypt::encrypt_string("for your eyes only")?;
+                let opened = laravel::crypt::decrypt_string(&sealed)?;
+                laravel::Result::<String>::Ok(format!(
+                    "sealed={} opened={opened}",
+                    sealed != opened
+                ))
+            });
             route.get("/client", |request: Request| async move {
                 format!(
                     "ip={} secure={} url={} forwarded={}",

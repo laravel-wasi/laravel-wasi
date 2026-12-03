@@ -215,7 +215,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 | B3 | `workers` entry, including the `Send` bound gap between axum handlers and Workers' single-threaded futures, and `wait_until` for detached work. | B1, A1 | Same suite passes in workerd. | 3–5 |
 | B4 | Views and assets: MiniJinja templates and Vite manifest embedded at build time; static files served by host/Workers assets; Inertia responses (SSR off in v1). | B2 | Starter welcome page renders on all three targets. | 2–3 |
 | B5 | Uploads and streaming: multipart without temp files on wasm, body size limits, SSE. | B2 | Conformance cases `upload`, `sse`, `large-body` pass on all targets. | 2–3 |
-| B6 | Sessions, cookies, CSRF, encryption, hashing verified on wasm; bcrypt cost guidance and Workers CPU measurement. | B2, C2 | Auth conformance (register, login, bad CSRF, logout) passes on all targets; CPU numbers recorded. | 2–3 |
+| B6 | Sessions, cookies, CSRF, encryption, hashing verified on wasm; bcrypt cost guidance and Workers CPU measurement. | B2, C1 | Auth conformance (register, login, bad CSRF, logout) passes on Wasmtime and Spin against PostgreSQL; sessions, CSRF, hashing and encryption pass on all targets; CPU numbers recorded in `docs/auth.md`. Register and login on Workers follow C3. | 2–3 |
 
 ### Track C: database (owner of `framework/crates/{database,sqlx-wasi}`, `framework/src/db`)
 
@@ -329,4 +329,4 @@ Reverb/WebSocket broadcasting, `laravel::process`, full-text search, OpenTelemet
 | D1 semantics (no interactive transactions, size limits) | C3 | Document the supported subset; fail clearly; Workers + Hyperdrive Postgres as a later option. |
 | Per-request boot cost on Spin and `wasmtime serve` | G1 | Pre-initialise the component; our host reuses instances. |
 | Upstream moves fast (0.1.x) | G4 | Additive `cfg` changes only; weekly sync; propose the feature gates upstream. |
-| bcrypt CPU on Workers (0.18 s for hash + verify at cost 10 locally, above the free-plan CPU limit) | B6 | Paid plan or lower-cost argon2 parameters; never below safe minimums. |
+| bcrypt CPU on Workers (measured in B6, `docs/auth.md`: about 0.09 s per operation at cost 10 and 0.36 s at cost 12 locally, above the free-plan CPU limit) | B6 | Paid plan or lower-cost argon2 parameters; never below safe minimums. |
