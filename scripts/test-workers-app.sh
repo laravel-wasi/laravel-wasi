@@ -29,5 +29,6 @@ host_checks() {
     expect "the application is booted once for every request" "boots=1 requests=2" "${BASE}/instance"
 }
 
+# wrangler listens on IPv4 only, so `localhost` is never `::1`.
 # workerd reports the peer's address, and the request waits for the task its handler left behind.
-run_under "workerd" "127.0.0.1" detached "${runner[@]}" "wrangler@${WRANGLER_VERSION}" dev --local --port "${PORT}"
+run_under "workerd" "127.0.0.1" detached "${runner[@]}" "wrangler@${WRANGLER_VERSION}" dev --local --ip 127.0.0.1 --port "${PORT}"
