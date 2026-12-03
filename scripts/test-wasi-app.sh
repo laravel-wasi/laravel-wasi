@@ -57,9 +57,12 @@ host_setup() {
     output="$(console "${site}" "${APP_KEY}" migrate:status 2>&1)" || fail "migrate:status: ${output}"
     [[ "${output}" == *"create_users_table"* ]] || fail "migrate:status doesn't list the migration: ${output}"
     echo "ok   migrate:status lists what ran"
-    output="$(CONSOLE_REPLAY=1 console "${site}" "${APP_KEY}" route:list 2>&1 || true)"
-    [[ "${output}" == *"answered 401"* ]] || fail "a replayed request: ${output}"
-    echo "ok   a replayed request is refused"
+    # `migrate:fresh` drops every table, the one nonces are recorded in too.
+    for command in route:list migrate:fresh; do
+        output="$(CONSOLE_REPLAY=1 console "${site}" "${APP_KEY}" "${command}" --force 2>&1 || true)"
+        [[ "${output}" == *"answered 401"* ]] || fail "a replayed ${command}: ${output}"
+        echo "ok   a replayed ${command} is refused"
+    done
     output="$(console "${site}" "${APP_KEY}" route:list 2>&1)" || fail "route:list: ${output}"
     [[ "${output}" == *"/register"* && "${output}" == *"/api/db"* ]] || fail "route:list misses routes: ${output}"
     echo "ok   route:list shows the application's routes"
