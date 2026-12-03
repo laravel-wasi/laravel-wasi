@@ -18,7 +18,40 @@ static DETACHED: AtomicBool = AtomicBool::new(false);
 
 fn configure() -> ApplicationBuilder {
     BOOTS.fetch_add(1, Ordering::SeqCst);
-    Application::configure().with_routing(|routing, _| {
+    Application::configure()
+        // Neither a component nor a Worker is deployed with `resources` or `public`: the views and
+        // Vite's manifest are compiled in, and the host serves the built files.
+        .with_views(|views, _| {
+            views
+                .embed(laravel::embed!("resources/views"))
+                .vite_manifest(include_bytes!("../public/build/manifest.json"));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.web(|web| {
+                web.append(laravel::inertia::middleware(HandleInertiaRequests));
+            });
+        })
+        .with_routing(routes)
+}
+
+struct HandleInertiaRequests;
+
+impl laravel::inertia::Middleware for HandleInertiaRequests {
+    async fn share(&self, _: &Request) -> laravel::Result<laravel::inertia::Props> {
+        Ok(laravel::inertia::props! { name => laravel::config().app.name.clone() })
+    }
+}
+
+fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) {
+    routing.web(|route: &mut Router| {
+        route.get("/", || async {
+            laravel::inertia::render(
+                "Welcome",
+                laravel::inertia::props! { laravelVersion => laravel::VERSION },
+            )
+        });
+    });
+    {
         routing.api(|route: &mut Router| {
             route.get("/", || async { "Hello from Laravel" });
             route.get("/instance", || async {
@@ -71,7 +104,7 @@ fn configure() -> ApplicationBuilder {
                 })
             });
         });
-    })
+    }
 }
 
 /// Writes to a KV namespace and reads it back. A call to a binding is a JavaScript promise, which

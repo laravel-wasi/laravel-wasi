@@ -72,6 +72,15 @@ run_under() {
 
     expect "the HTTP client fails without a server, and doesn't trap" "no connection" "${BASE}/fetch"
 
+    # The view and Vite's manifest are compiled in: no host gives the application a `resources` directory.
+    local site="${BASE%/api}"
+    expect_match "the welcome page renders from an embedded view" \
+        '<script data-page="app" type="application/json">\{"component":"Welcome"' "${site}/"
+    expect_match "its script is the file Vite's embedded manifest names" \
+        '<script type="module" src="/build/assets/app-4f1c2a9b\.js"></script>' "${site}/"
+    expect_match "an Inertia visit gets the page as JSON" '^\{"component":"Welcome","props":\{.*"laravelVersion":' \
+        -H "X-Inertia: true" -H "X-Inertia-Version: 7f3d80646f24e6e0" "${site}/"
+
     if [[ -n "${detached}" ]]; then
         # The task sleeps 500 ms after its response was sent.
         expect "a handler leaves a task behind" "detached" "${BASE}/detached"

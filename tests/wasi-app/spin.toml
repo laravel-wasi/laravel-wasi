@@ -11,4 +11,5 @@ component = "app"
 [component.app]
 source = "target/wasm32-wasip2/release/laravel-wasi-app.wasm"
 # Spin always writes this header itself, so the entry may take the client's address from it.
-environment = { LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr" }
+# The key is a test key: the `web` group encrypts its cookies.
+environment = { LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr", APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }

@@ -31,5 +31,7 @@ source "${ROOT_DIR}/scripts/lib/app-checks.sh"
 
 # `wasmtime serve` reports no client address; Spin reports the peer's. A task a handler leaves behind
 # only advances while a request is being served, so when it finishes isn't checked.
-run_under "wasmtime serve" "0.0.0.0" "" "${wasmtime}" serve --addr "127.0.0.1:${PORT}" -Scli "${component}"
+# A test key: the `web` group encrypts its cookies. Spin's is in `spin.toml`.
+run_under "wasmtime serve" "0.0.0.0" "" "${wasmtime}" serve --addr "127.0.0.1:${PORT}" -Scli \
+    --env "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" "${component}"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"

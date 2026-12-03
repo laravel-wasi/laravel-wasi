@@ -25,6 +25,9 @@ source "${ROOT_DIR}/scripts/lib/app-checks.sh"
 host_checks() {
     expect "a handler awaits a binding, whose future isn't Send" "stored in KV" "${BASE}/binding"
     expect "the Worker's variables are the application's environment" "Laravel on Workers" "${BASE}/name"
+    # Cloudflare's assets answer for a file in `public`, before the Worker is asked.
+    expect_match "the script the welcome page names is served as a static asset" "Stands in for a Vite build" \
+        "http://localhost:${PORT}/build/assets/app-4f1c2a9b.js"
     # workerd keeps the isolate, and with it the application, from one request to the next.
     expect "the application is booted once for every request" "boots=1 requests=2" "${BASE}/instance"
 }

@@ -5,7 +5,13 @@ compatibility_date = "2026-11-01"
 [build]
 command = "worker-build --release"
 
+# Cloudflare serves the files Vite built, and the Worker answers every other path.
+[assets]
+directory = "../wasi-app/public"
+
 [vars]
+# A test key: the `web` group encrypts its cookies.
+APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 APP_NAME = "Laravel on Workers"
 # Each request is logged as JSON, which reads the wall clock.
 APP_ENV = "local"
