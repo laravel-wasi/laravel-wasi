@@ -87,7 +87,8 @@ for crate, expected_by_mode in baseline["crates"].items():
     for m in selected_modes:
         expected = expected_by_mode[m]
         cfg = modes_config[m]
-        cmd = ["cargo", "check", "-p", crate, "--lib", "--no-default-features"]
+        # --keep-going makes the set of failing crates independent of build order.
+        cmd = ["cargo", "check", "-p", crate, "--lib", "--no-default-features", "--keep-going"]
         if cfg["target"]:
             cmd += ["--target", cfg["target"]]
         if cfg["feature"] in features_of[crate]:
