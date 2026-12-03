@@ -90,6 +90,16 @@ async fn an_aborted_task_is_cancelled() -> Result<(), String> {
     check(!ran.load(Ordering::SeqCst), || "the task ran anyway".into())
 }
 
+async fn the_wall_clock_is_past_the_epoch() -> Result<(), String> {
+    let since_epoch = laravel_rt::system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    // 2026-01-01, well before any run of this suite.
+    check(since_epoch > Duration::from_secs(1_767_225_600), || {
+        format!("only {since_epoch:?} since the epoch")
+    })
+}
+
 async fn aborting_a_finished_task_keeps_its_output() -> Result<(), String> {
     let handle = laravel_rt::spawn(async { 7 });
     laravel_rt::sleep(ms(20)).await;
@@ -215,6 +225,9 @@ const CASES: &[(&str, Case)] = &[
     }),
     ("an_aborted_task_is_cancelled", || {
         Box::pin(an_aborted_task_is_cancelled())
+    }),
+    ("the_wall_clock_is_past_the_epoch", || {
+        Box::pin(the_wall_clock_is_past_the_epoch())
     }),
     ("aborting_a_finished_task_keeps_its_output", || {
         Box::pin(aborting_a_finished_task_keeps_its_output())

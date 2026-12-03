@@ -27,6 +27,11 @@ Everything else under `framework/` is byte-identical to upstream, apart from the
 |---|---|
 | `Cargo.toml`, `crates/core/Cargo.toml` | `runtime-*` and `database-wasi` features, target-specific Tokio features, the two new crates |
 | `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` and `crates/platform` |
+| `crates/core/src/rt.rs` (new), `crates/core/src/lib.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
+| `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs,config/broadcasting.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
+| `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | No `rustls` on Workers; `getrandom` reads from JavaScript there; the facade is a native-only dev-dependency |
+| `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
+| `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
 | `Cargo.lock` | Regenerated for the above |
 | `.github/` | Removed; CI lives in the repository root |
 

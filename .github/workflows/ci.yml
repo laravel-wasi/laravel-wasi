@@ -51,7 +51,7 @@ jobs:
           cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --target wasm32-unknown-unknown -- -D warnings
 
   runtime-shim:
-    name: Runtime Shim (Wasmtime, workerd)
+    name: Runtime & Core (Wasmtime, workerd)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -69,6 +69,11 @@ jobs:
         run: |
           ./scripts/install-wasmtime.sh
           ./scripts/test-rt-wasmtime.sh
+
+      - name: laravel-rust-core under Wasmtime, and clippy on both wasm targets
+        run: |
+          ./scripts/install-wasi-sdk.sh
+          ./scripts/test-core-wasm.sh
 
       - name: Lint the workerd test crate
         working-directory: framework/crates/rt/tests/workerd

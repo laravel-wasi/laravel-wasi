@@ -39,3 +39,8 @@ test-rt:
     ./scripts/install-wasmtime.sh
     ./scripts/test-rt-wasmtime.sh
     ./scripts/test-rt-workerd.sh
+
+# Run laravel-rust-core's unit tests under Wasmtime and lint it on both wasm targets.
+test-core-wasm:
+    ./scripts/install-wasmtime.sh
+    ./scripts/test-core-wasm.sh
