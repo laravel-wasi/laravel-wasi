@@ -4,6 +4,7 @@ members = [
     "crates/manifest",
     "crates/platform",
     "crates/wit-check",
+    "host/core",
 ]
 exclude = [
     "framework",

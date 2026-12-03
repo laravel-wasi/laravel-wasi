@@ -134,6 +134,40 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 "slept"
             });
             route.get("/name", || async { laravel::config().app.name.clone() });
+            // What a host's limits are for: a handler that never stops computing, one that never
+            // stops waiting, one that takes more memory than it is allowed, a stream that outlasts them, and a slow one.
+            #[cfg(target_os = "wasi")]
+            {
+                route.get("/burn", || async {
+                    let mut turns = 0_u64;
+                    loop {
+                        turns = std::hint::black_box(turns.wrapping_add(1));
+                    }
+                    #[expect(unreachable_code, reason = "names the handler's response type")]
+                    ""
+                });
+                route.get("/wait", || async {
+                    laravel::task::sleep(Duration::from_secs(600)).await;
+                    "waited"
+                });
+                route.get("/grow", || async {
+                    let block = vec![1_u8; 1 << 30];
+                    format!("grew by {}", std::hint::black_box(block).len())
+                });
+                route.get("/drip", || async {
+                    Streamed::channel(|sender| async move {
+                        for chunk in 0..120 {
+                            laravel::task::sleep(Duration::from_millis(250)).await;
+                            sender.send(format!("chunk {chunk}\n")).await?;
+                        }
+                        Ok(())
+                    })
+                });
+                route.get("/slow", || async {
+                    laravel::task::sleep(Duration::from_secs(2)).await;
+                    "slow"
+                });
+            }
             // The task is still asleep when the response is sent.
             route.get("/detached", || async {
                 drop(laravel::task::spawn(async {
