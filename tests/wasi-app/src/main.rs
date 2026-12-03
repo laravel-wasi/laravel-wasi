@@ -34,6 +34,19 @@ fn configure() -> ApplicationBuilder {
                 web.append(laravel::inertia::middleware(HandleInertiaRequests));
             });
         })
+        .with_config(|config, _| {
+            // The default connection again, now asking for a certificate that a trusted authority signed.
+            #[cfg(target_os = "wasi")]
+            if let Some(connection) = config.database.connections.get(&config.database.default) {
+                let mut verified = connection.clone();
+                if let laravel::config::database::Source::Url(url) = &mut verified.source {
+                    *url = url.replace("sslmode=require", "sslmode=verify-full");
+                }
+                config.database.add_connection("verified", verified);
+            }
+            #[cfg(not(target_os = "wasi"))]
+            let _ = config;
+        })
         .with_routing(routes)
 }
 
@@ -106,6 +119,17 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     Ok(())
                 })
             });
+            // The guest opens the connection to PostgreSQL itself, over the sockets its host grants.
+            #[cfg(target_os = "wasi")]
+            route.get("/db", database);
+            #[cfg(target_os = "wasi")]
+            route.get("/db/verified", || async {
+                let one = laravel::db::connection("verified")?
+                    .query("SELECT 1")
+                    .scalar::<i32>()
+                    .await?;
+                laravel::Result::<String>::Ok(format!("{one:?}"))
+            });
             // An upload is held in memory where there's no directory for a temporary file.
             route.post("/upload", upload);
             route
@@ -127,6 +151,39 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
             });
         });
     }
+}
+
+/// A table made, written and read in one transaction, and the server's word on whether the connection is
+/// encrypted.
+#[cfg(target_os = "wasi")]
+async fn database() -> laravel::Result<String> {
+    let connection = laravel::db::default_connection()?;
+    let sum = connection
+        .transaction(async |transaction| {
+            transaction
+                .query("CREATE TEMPORARY TABLE visits (amount BIGINT NOT NULL) ON COMMIT DROP")
+                .statement()
+                .await?;
+            transaction
+                .query("INSERT INTO visits (amount) VALUES ($1), ($2)")
+                .bind(40_i64)
+                .bind(2_i64)
+                .statement()
+                .await?;
+            transaction
+                .query("SELECT SUM(amount)::BIGINT FROM visits")
+                .scalar::<i64>()
+                .await
+        })
+        .await?
+        .unwrap_or_default();
+    let encrypted = connection
+        .query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+        .scalar::<bool>()
+        .await?
+        .unwrap_or_default();
+
+    Ok(format!("sum={sum} encrypted={encrypted}"))
 }
 
 async fn upload(form: Valid<Upload>) -> laravel::Result<String> {

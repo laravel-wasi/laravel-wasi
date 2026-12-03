@@ -109,6 +109,10 @@ jobs:
       - name: The framework's HTTP suite under Wasmtime
         run: ./scripts/test-http-suite-wasi.sh
 
+      # Both start PostgreSQL in Docker, which the guest connects to itself.
+      - name: The framework's PostgreSQL tests under Wasmtime
+        run: ./scripts/test-database-suite-wasi.sh
+
       - name: An application behind laravel::main! under wasmtime serve and Spin
         run: ./scripts/test-wasi-app.sh
 

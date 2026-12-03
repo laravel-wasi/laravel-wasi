@@ -10,6 +10,14 @@ component = "app"
 
 [component.app]
 source = "target/wasm32-wasip2/release/laravel-wasi-app.wasm"
-# Spin always writes this header itself, so the entry may take the client's address from it.
-# The key is a test key: the `web` group encrypts its cookies.
-environment = { LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr", APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
+# The guest opens its own connection to PostgreSQL, and Spin refuses any address not granted here:
+# this one is the server `scripts/lib/postgres.sh` starts.
+allowed_outbound_hosts = ["tcp://127.0.0.1:55435"]
+
+# Spin always writes the `spin-client-addr` header itself, so the entry may take the client's address
+# from it. The key is a test key: the `web` group encrypts its cookies.
+[component.app.environment]
+LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"
+APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+APP_DEBUG = "true"
+DATABASE_URL = "postgres://postgres:secret@127.0.0.1:55435/postgres?sslmode=require"
