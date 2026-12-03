@@ -70,6 +70,8 @@ run_under() {
     awk -v s="${seconds}" 'BEGIN { exit !(s >= 0.8 && s < 10) }' || fail "the stream took ${seconds}s, not about 0.8s"
     echo "ok   a streamed response waits on timers between chunks (${seconds}s)"
 
+    expect "the HTTP client fails without a server, and doesn't trap" "no connection" "${BASE}/fetch"
+
     if [[ -n "${detached}" ]]; then
         # The task sleeps 500 ms after its response was sent.
         expect "a handler leaves a task behind" "detached" "${BASE}/detached"
@@ -79,6 +81,13 @@ run_under() {
     if declare -F host_checks >/dev/null; then
         host_checks
     fi
+
+    # A panic after the response was sent, such as one in a request's log line, fails no request.
+    sleep 1
+    if grep -q "panicked at" "${log}"; then
+        fail "the application panicked"
+    fi
+    echo "ok   nothing panicked"
 
     kill "${server}" 2>/dev/null || true
     wait "${server}" 2>/dev/null || true

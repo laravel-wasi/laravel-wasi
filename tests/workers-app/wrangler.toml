@@ -7,6 +7,9 @@ command = "worker-build --release"
 
 [vars]
 APP_NAME = "Laravel on Workers"
+# Each request is logged as JSON, which reads the wall clock.
+APP_ENV = "local"
+LOG_FORMAT = "json"
 
 [[kv_namespaces]]
 binding = "KV"
