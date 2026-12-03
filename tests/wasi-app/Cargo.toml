@@ -7,6 +7,5 @@ publish = false
 
 [dependencies]
 laravel = { package = "laravel-rust", path = "../../framework" }
-tokio = { version = "1", features = ["time"] }
 
 [workspace]

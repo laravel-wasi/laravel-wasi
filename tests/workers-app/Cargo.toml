@@ -1,0 +1,15 @@
+[package]
+name = "laravel-workers-app"
+description = "The application of `tests/wasi-app` behind `laravel::main!`, run as a Cloudflare Worker in workerd."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers"] }
+worker = "0.9"
+
+[workspace]
