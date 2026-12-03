@@ -1,0 +1,19 @@
+# PostgreSQL tests of the framework's database suite (`framework/tests/suite_database.rs`) that are not run on
+# `wasm32-wasip2`. `scripts/test-database-suite-wasi.sh` runs every other one under Wasmtime, and fails when a test
+# listed here passes, so the list cannot go stale.
+#
+# One exact test name per line.
+
+# These name a database after the process's id, which `std` panics for on WASI. They cover the framework's own
+# testing tools, which run natively.
+migrations::postgres_migrate_offers_to_create_a_missing_database_and_fresh_drops_its_tables
+refresh_database::postgres_cache_and_its_locks_work_inside_an_application_transaction
+refresh_database::postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_queries
+seeders::postgres_seed_once_seeds_databases_named_after_the_seeder
+seeders::postgres_seed_once_shortens_long_seeder_names
+
+# A schema dump runs `pg_dump` and `psql`, and a WebAssembly guest can't start a process.
+schema_dump::postgres_dumps_and_loads_a_schema
+
+# This catches a panic to assert on it. A panic aborts a WebAssembly guest instead of unwinding.
+testing_database::postgres_assertions_compare_each_kind_of_value

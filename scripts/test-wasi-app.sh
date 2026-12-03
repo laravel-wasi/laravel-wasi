@@ -28,10 +28,27 @@ CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}
 
 # shellcheck source=scripts/lib/app-checks.sh
 source "${ROOT_DIR}/scripts/lib/app-checks.sh"
+# shellcheck source=scripts/lib/postgres.sh
+source "${ROOT_DIR}/scripts/lib/postgres.sh"
+# `spin.toml` grants the component the one address the server is started on.
+unset LARAVEL_TEST_POSTGRES_URL
+start_postgres
+trap 'kill "${server}" 2>/dev/null || true; rm -f "${log}"; stop_postgres' EXIT
+
+# The guest opens the connection to PostgreSQL itself, over the sockets its host grants it.
+host_checks() {
+    expect "a transaction on PostgreSQL, over TLS" "sum=42 encrypted=true" "${BASE}/db"
+    expect "a second request in the instance finds the connection usable" "sum=42 encrypted=true" "${BASE}/db"
+    # The server's certificate is self-signed.
+    expect_match "a certificate nothing vouches for is refused" 'invalid peer certificate' \
+        -H "Accept: application/json" "${BASE}/db/verified"
+}
 
 # `wasmtime serve` reports no client address; Spin reports the peer's. A task a handler leaves behind
 # only advances while a request is being served, so when it finishes isn't checked.
-# A test key: the `web` group encrypts its cookies. Spin's is in `spin.toml`.
+# A test key: the `web` group encrypts its cookies. Spin's is in `spin.toml`, with the same database.
 run_under "wasmtime serve" "0.0.0.0" "" "${wasmtime}" serve --addr "127.0.0.1:${PORT}" -Scli \
-    --env "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" "${component}"
+    -Sinherit-network -Sallow-ip-name-lookup \
+    --env "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" --env "APP_DEBUG=true" \
+    --env "DATABASE_URL=${LARAVEL_TEST_POSTGRES_URL}?sslmode=require" "${component}"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"
