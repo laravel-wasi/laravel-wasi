@@ -8,19 +8,61 @@ cargo build --release -p laravel-wasi-host-core
 laravel-wasi-host app.wasm --listen 127.0.0.1:8000 --network --env APP_KEY=base64:... --env DATABASE_URL=postgres://...
 ```
 
-| Option | Default | What it limits |
+## Run with a manifest
+
+```sh
+laravel-wasi-host --manifest ./laravel.toml --listen 127.0.0.1:8000 --network
+```
+
+```toml
+[app]
+name = "example"
+component = "build/app.wasm"
+
+[variables]
+APP_ENV = "production"
+APP_KEY = { env = "APP_KEY", secret = true }
+APP_DEBUG = { env = "APP_DEBUG", default = "false" }
+
+[database.default]
+driver = "postgres"
+url_env = "DATABASE_URL"
+
+[limits]
+max_memory_mb = 256
+max_body_bytes = 10485760
+```
+
+Relative `app.component` paths are relative to the manifest. A positional component path overrides
+it and is relative to the current directory. Without `--manifest`, the host does not look for a
+manifest and requires a positional path.
+
+`[variables]` sets guest environment variables from literals, named host variables, or defaults
+used when a host variable is unset. `--env NAME=value` overrides the named binding. For a PostgreSQL
+binding, the host passes `url_env` to the guest using the already resolved guest variable of that
+name, or by reading the host variable of the same name. Supply TLS options in the URL for direct
+guest connections. Unresolved references fail before serving, with the manifest filename, line
+and column; resolved values are not included in host diagnostics or debug output. Keep secrets
+in the host environment rather than writing them as literals.
+
+## Limits
+
+| Option | Without a manifest | What it limits |
 |---|---|---|
-| `--memory-limit <MiB>` | 512 | An instance's linear memory. Growth past it is refused, and the request is answered `500`. |
-| `--request-timeout <seconds>` | 30 | A request, its instance's boot included. Past it the request is answered `504` and the instance is dropped, whether the guest was computing or waiting. A streamed response, such as server-sent events, is cut off when it is reached. |
+| `--memory-limit <MiB>` | 512 | An instance's linear memory. Growth past it is refused, and the request is answered `500`. In a manifest, use `limits.max_memory_mb` (default 128). |
+| `--request-timeout <seconds>` | 30 | A request, its instance's boot included. Past it the request is answered `504` and the instance is dropped, whether the guest was computing or waiting. A streamed response, such as server-sent events, is cut off when it is reached. In a manifest, use `limits.request_timeout_ms` (default 30000). |
 | `--idle-timeout <seconds>` | 60 | How long an instance waits for its next request. |
 | `--requests-per-instance <n>` | 1 | How many requests an instance answers, one at a time. With more than one, statics such as the booted application and its connection pool are kept between requests. |
-| `--concurrent-requests <n>` | 64 | Requests answered at once. The rest wait, and the wait counts against their timeout. |
+| `--concurrent-requests <n>` | 64 | Requests answered at once. The rest wait, and the wait counts against their timeout. In a manifest, use `limits.max_concurrent_instances` (default 64). |
+| `limits.max_body_bytes` | No host limit | With a manifest, the host buffers request bodies up to this limit (default 10 MiB) before dispatch, within the request timeout. Larger bodies, including chunked bodies, are answered `413`. |
 | `--shutdown-timeout <seconds>` | 30 | On `SIGTERM` or ctrl-c the host stops accepting and lets requests in flight finish for this long. |
 
-The guest gets only the environment named with `--env`, plus `LARAVEL_CLIENT_ADDR_HEADER`, which names
+Explicit limit flags override the corresponding manifest settings. The guest gets only the
+environment resolved from the manifest or named with `--env`, plus `LARAVEL_CLIENT_ADDR_HEADER`, which names
 the header (`laravel-client-addr`) the host writes the peer's address in. Sockets and name lookups
 need `--network`.
 
-Not here yet: providers and the outbound allow-list (E3), cron and queue triggers (E4), static
-files from `public/`, `laravel.toml` and the `laravel-wasi` command line (E5, E6), and pooling
-across instances (C4). Requests through `wasi:http`'s outgoing handler are not restricted.
+The manifest is validated in full, but host providers and the outbound allow-list (E3), cron and
+queue triggers (E4), static files from `public/`, the `laravel-wasi` command line (E5, E6), and
+pooling across instances (C4) are not here yet. Requests through `wasi:http`'s outgoing handler
+are not restricted, and `[outbound]` does not grant or restrict sockets yet.

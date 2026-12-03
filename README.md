@@ -2,7 +2,7 @@
 
 **Laravel for Rust, compiled to WebAssembly.** Write one Laravel-style Rust app and ship it to Wasmtime, Spin, Cloudflare Workers, or a plain native server.
 
-> **Status: early and in active development.** The contracts and the runtime layer are merged and tested on three targets. The framework port is in progress, and you cannot build an app with it yet. Follow [PLAN.md](PLAN.md) for what is done and what is next.
+> **Status: early and in active development.** Application fixtures build and serve on Wasmtime, Spin, and Workers. The [laravel-wasi host](docs/host.md) can load a `laravel.toml` manifest, but the starter and CLI are not ready. Follow [PLAN.md](PLAN.md) for what is done and what is next.
 
 ## Why
 
@@ -57,12 +57,13 @@ These ran as throwaway spikes before any framework code was written. Details and
 - `framework/crates/rt`: `laravel_rt`, one API for tasks, timers and clocks. The same test suite passes natively, under Wasmtime and inside workerd on every CI run.
 - `crates/platform`: `laravel_platform`, the traits for SQL, key-value, blob storage, variables and outbound HTTP that each host implements.
 - `wit/`: the frozen WIT world (Spin 2.0 interfaces plus `wasi:http`).
-- `crates/manifest`: the `laravel.toml` schema.
+- `crates/manifest`: the `laravel.toml` schema and source-located validation.
+- `host/core`: the Wasmtime HTTP host, with limits and manifest-driven guest settings.
 - `docs/contracts.md`: reserved routes and request signing.
 
 ## Roadmap
 
-1. **Now:** port the framework core, HTTP layer and entry points to WASI and Workers.
+1. **Now:** build out the host providers and CLI, and port the remaining framework features to WASI and Workers.
 2. **Preview 1:** the starter app with auth and Postgres on the laravel-wasi host, Wasmtime and Spin.
 3. **Preview 2:** the same app on Cloudflare Workers with D1.
 4. **v1:** queues, scheduler, cache, storage, mail, the `laravel-wasi` CLI and the cloud packagers.

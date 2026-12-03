@@ -146,17 +146,15 @@ plain="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c
 echo "ok   every stored password is a bcrypt hash"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"
 
-# The laravel-wasi host reports the peer's address, in a header it names to the guest itself.
-host_arguments=(--listen "127.0.0.1:${PORT}" --network
-    --env "APP_KEY=${APP_KEY}" --env "APP_DEBUG=true" --env "SESSION_DRIVER=database"
-    --env "DATABASE_URL=${LARAVEL_TEST_POSTGRES_URL}?sslmode=require")
-run_under "the laravel-wasi host" "127.0.0.1" "" "${laravel_host}" "${component}" "${host_arguments[@]}"
+# The host resolves the component and guest environment from the fixture manifest.
+export APP_KEY LARAVEL_WASI_FIXTURE_DATABASE_URL="${LARAVEL_TEST_POSTGRES_URL}?sslmode=require"
+host_arguments=(--manifest "${ROOT_DIR}/tests/wasi-app/laravel.toml" --listen "127.0.0.1:${PORT}" --network)
+run_under "the laravel-wasi host" "127.0.0.1" "" "${laravel_host}" "${host_arguments[@]}"
 
 # Its limits: an instance lives for three requests, a request for three seconds, in 256 MiB.
 host="the laravel-wasi host, with limits"
 echo "== ${host}"
-"${laravel_host}" "${component}" "${host_arguments[@]}" --requests-per-instance 3 --request-timeout 3 \
-    --memory-limit 256 >"${log}" 2>&1 &
+"${laravel_host}" "${host_arguments[@]}" --requests-per-instance 3 --request-timeout 3 >"${log}" 2>&1 &
 server=$!
 for _ in $(seq 1 120); do
     kill -0 "${server}" 2>/dev/null || fail "the host exited before serving"
@@ -167,6 +165,11 @@ done
 expect "an instance answers a second request" "boots=1 requests=1" "${BASE}/instance"
 expect "and a third, with the state the second left" "boots=1 requests=2" "${BASE}/instance"
 expect "then a new instance takes over" "boots=1 requests=1" "${BASE}/instance"
+
+head -c 100000 /dev/zero | expect "the host rejects a body over the manifest limit" "413" \
+    -o /dev/null -w '%{http_code}' --data-binary @- "${BASE}/echo"
+head -c 100000 /dev/zero | expect "the host also limits chunked bodies" "413" \
+    -o /dev/null -w '%{http_code}' -H "Transfer-Encoding: chunked" --data-binary @- "${BASE}/echo"
 # `status_within <what> <status> <seconds> <path>`: the limit is what ends the request, and soon after it.
 status_within() {
     local what="$1" status="$2" limit="$3" path="$4" answer

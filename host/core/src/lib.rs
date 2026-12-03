@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
@@ -61,6 +61,9 @@ use wasmtime_wasi_http::{ErrorResponse, WasiBody, WasiHttpCtx, WasiHttpCtxView, 
 
 /// The header the host reports the client's address in, as `ip:port`.
 pub const CLIENT_ADDR_HEADER: &str = "laravel-client-addr";
+
+mod manifest;
+pub use manifest::ManifestConfig;
 
 /// How often the engine's epoch advances: the precision of [`Limits::request`] for a guest that is
 /// computing.
@@ -80,6 +83,8 @@ pub struct Limits {
     pub requests_per_instance: usize,
     /// How many requests are answered at once, and so how many instances exist at once.
     pub concurrent_requests: usize,
+    /// The maximum request body size in bytes, or no host limit.
+    pub max_body: Option<usize>,
     /// How long requests in flight are given to finish once shutdown starts.
     pub shutdown: Duration,
 }
@@ -92,13 +97,14 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             requests_per_instance: 1,
             concurrent_requests: 64,
+            max_body: None,
             shutdown: Duration::from_secs(30),
         }
     }
 }
 
 /// What the guest is given.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// The guest's environment. The host's own is never inherited.
     pub env: Vec<(String, String)>,
@@ -108,6 +114,19 @@ pub struct Options {
     pub network: bool,
     /// See [`Limits`].
     pub limits: Limits,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field(
+                "env_names",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .field("network", &self.network)
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 /// A component, ready to serve.
@@ -153,8 +172,10 @@ impl Host {
 
     fn new(engine: &Engine, component: &Component, options: Options) -> wasmtime::Result<Self> {
         wasmtime::ensure!(
-            options.limits.requests_per_instance > 0 && options.limits.concurrent_requests > 0,
-            "`requests_per_instance` and `concurrent_requests` must be at least 1"
+            options.limits.requests_per_instance > 0
+                && (1..=Semaphore::MAX_PERMITS).contains(&options.limits.concurrent_requests),
+            "`requests_per_instance` must be at least 1 and `concurrent_requests` must be in 1..={}",
+            Semaphore::MAX_PERMITS
         );
         let mut linker = Linker::<Guest>::new(engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
@@ -262,11 +283,31 @@ impl Host {
             return plain(StatusCode::SERVICE_UNAVAILABLE);
         };
         // Time spent waiting for a turn counts against the request.
+        let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
+        if let Some(limit) = state.options.limits.max_body {
+            if http_body::Body::size_hint(request.body()).lower() > limit as u64 {
+                return plain(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let (parts, body) = request.into_parts();
+            let Some(left) = state.options.limits.request.checked_sub(started.elapsed()) else {
+                return plain(StatusCode::GATEWAY_TIMEOUT);
+            };
+            let body = match tokio::time::timeout(left, Limited::new(body, limit).collect()).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) if error.is::<LengthLimitError>() => {
+                    return plain(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                Ok(Err(_)) => return plain(StatusCode::BAD_REQUEST),
+                Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
+            };
+            request = http::Request::from_parts(
+                parts,
+                body.map_err(|never| match never {}).boxed_unsync(),
+            );
+        }
         let Some(left) = state.options.limits.request.checked_sub(started.elapsed()) else {
             return plain(StatusCode::GATEWAY_TIMEOUT);
         };
-
-        let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
             request
                 .headers_mut()
