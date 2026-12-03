@@ -149,12 +149,13 @@ run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"
 # The host resolves the component and guest environment from the fixture manifest.
 export APP_KEY LARAVEL_WASI_FIXTURE_DATABASE_URL="${LARAVEL_TEST_POSTGRES_URL}?sslmode=require"
 # Without `--network`, the guest reaches only the manifest's `[outbound].allowed_hosts`. Two test
-# servers listen: the manifest allows 55436 and not 55437.
-python3 -m http.server 55436 >/dev/null 2>&1 &
+# servers listen on loopback, serving an empty directory: the manifest allows 55436 and not 55437.
+served="$(mktemp -d)"
+python3 -m http.server 55436 --bind 127.0.0.1 --directory "${served}" >/dev/null 2>&1 &
 listed=$!
-python3 -m http.server 55437 >/dev/null 2>&1 &
+python3 -m http.server 55437 --bind 127.0.0.1 --directory "${served}" >/dev/null 2>&1 &
 unlisted=$!
-trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -f "${log}"; stop_postgres' EXIT
+trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}"; stop_postgres' EXIT
 host_arguments=(--manifest "${ROOT_DIR}/tests/wasi-app/laravel.toml" --listen "127.0.0.1:${PORT}")
 run_under "the laravel-wasi host" "127.0.0.1" "" "${laravel_host}" "${host_arguments[@]}"
 

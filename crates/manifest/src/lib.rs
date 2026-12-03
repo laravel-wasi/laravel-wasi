@@ -772,7 +772,12 @@ impl AllowedHost {
             Some(parent) => name
                 .strip_suffix(parent)
                 .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
-            None => self.host == name,
+            None => match self.host.parse::<std::net::IpAddr>() {
+                Ok(ip) => name
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|name| name.to_canonical() == ip),
+                Err(_) => self.host == name,
+            },
         }
     }
 }

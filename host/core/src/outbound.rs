@@ -54,7 +54,11 @@ impl Reach {
             SocketAddrUse::TcpConnect => {
                 let ip = addr.ip().to_canonical();
                 self.hosts.iter().any(|host| {
-                    host.port == addr.port() && host.host.parse::<IpAddr>().is_ok_and(|a| a == ip)
+                    host.port == addr.port()
+                        && host
+                            .host
+                            .parse::<IpAddr>()
+                            .is_ok_and(|a| a.to_canonical() == ip)
                 }) || self
                     .granted
                     .lock()
@@ -70,25 +74,26 @@ impl Reach {
 
     /// Resolves `name` for the guest, if it may reach it, and grants the addresses it resolves to.
     async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, ErrorCode> {
-        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         let literal = name
             .strip_prefix('[')
             .and_then(|name| name.strip_suffix(']'))
-            .unwrap_or(&name);
+            .unwrap_or(name);
         if let Ok(ip) = literal.parse::<IpAddr>() {
             return Ok(vec![ip.to_canonical()]);
         }
+        // An absolute name, ending in `.`, is looked up as written, so no search domain is added.
+        let key = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         let ports: BTreeSet<u16> = self
             .hosts
             .iter()
-            .filter(|host| host.matches(&name))
+            .filter(|host| host.matches(&key))
             .map(|host| host.port)
             .collect();
         if !self.open && ports.is_empty() {
             tracing::debug!("refused to resolve `{name}`: it is not in [outbound].allowed_hosts");
             return Err(ErrorCode::PermanentResolverFailure);
         }
-        let ips: Vec<IpAddr> = tokio::net::lookup_host((name.as_str(), 0))
+        let ips: Vec<IpAddr> = tokio::net::lookup_host((name, 0))
             .await
             .map_err(|_| ErrorCode::NameUnresolvable)?
             .map(|addr| addr.ip().to_canonical())
@@ -227,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn only_allowed_names_resolve_and_only_on_their_ports() {
         let reach = reach(&["postgres://localhost", "https://*.example.com"]);
-        let ips = reach.resolve("LOCALHOST.").await.unwrap();
+        let ips = reach.resolve("LOCALHOST").await.unwrap();
         assert!(!ips.is_empty());
         let ip = ips[0];
         assert!(reach.allows(SocketAddr::new(ip, 5432), SocketAddrUse::TcpConnect));
@@ -236,6 +241,8 @@ mod tests {
             reach.resolve("example.org").await,
             Err(ErrorCode::PermanentResolverFailure)
         ));
+        // An absolute name is checked without its root, and looked up with it.
+        assert!(reach.resolve("localhost.").await.is_ok());
         // Another instance has resolved nothing.
         let other = Reach::new(false, Arc::clone(&reach.hosts));
         assert!(!other.allows(SocketAddr::new(ip, 5432), SocketAddrUse::TcpConnect));
@@ -263,5 +270,9 @@ mod tests {
         assert!(!allows("http://api.resend.com/") && !allows("https://api.resend.com:8443/"));
         assert!(!allows("https://resend.com/") && !allows("http://internal:8080/"));
         assert!(Reach::new(true, Arc::from([])).allows_request(&"http://any/".parse().unwrap()));
+        let literal = super::tests::reach(&["http://[0:0:0:0:0:0:0:1]:8080", "http://10.0.0.5"]);
+        let allows = |uri: &str| literal.allows_request(&uri.parse().unwrap());
+        assert!(allows("http://[::1]:8080/") && allows("http://[0::0001]:8080/"));
+        assert!(allows("http://[::ffff:10.0.0.5]/") && !allows("http://[::2]:8080/"));
     }
 }
