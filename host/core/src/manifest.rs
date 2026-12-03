@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use laravel_wasi_manifest::{DatabaseDriver, Manifest, ManifestError, VariableSpec};
+use laravel_wasi_manifest::{AllowedHost, DatabaseDriver, Manifest, ManifestError, VariableSpec};
 use tokio::sync::Semaphore;
 use wasmtime::error::Context as _;
 
@@ -150,6 +150,12 @@ impl ManifestConfig {
             options: Options {
                 env: env.into_iter().collect(),
                 providers: Arc::new(providers),
+                allowed_hosts: manifest
+                    .outbound
+                    .allowed_hosts
+                    .iter()
+                    .map(|entry| AllowedHost::parse(entry).expect("validated allowed host"))
+                    .collect(),
                 limits: Limits {
                     memory,
                     request: Duration::from_millis(manifest.limits.request_timeout_ms),
@@ -189,6 +195,9 @@ url_env = "DATABASE_URL"
 driver = "postgres"
 url_env = "REPORTING_URL"
 
+[outbound]
+allowed_hosts = ["postgres://db.internal", "https://api.resend.com"]
+
 [limits]
 max_memory_mb = 256
 max_concurrent_instances = 8
@@ -215,6 +224,13 @@ max_body_bytes = 2048
         assert!(!format!("{config:?}").contains("override-test-key"));
         assert!(!format!("{config:?}").contains("test-reporting-url"));
         assert!(!config.options.network);
+        let hosts: Vec<_> = config
+            .options
+            .allowed_hosts
+            .iter()
+            .map(|host| (host.host.as_str(), host.port))
+            .collect();
+        assert_eq!(hosts, [("db.internal", 5432), ("api.resend.com", 443)]);
         let limits = config.options.limits;
         assert_eq!(limits.memory, 256 * 1024 * 1024);
         assert_eq!(limits.concurrent_requests, 8);

@@ -268,6 +268,16 @@ impl Manifest {
                 }
             }
         }
+        for (index, entry) in self.outbound.allowed_hosts.iter().enumerate() {
+            if let Err(reason) = AllowedHost::parse(entry) {
+                let mut issue = invalid(
+                    &["outbound", "allowed_hosts"],
+                    format!("outbound.allowed_hosts: {reason}"),
+                );
+                issue.index = Some(index);
+                return Err(issue);
+            }
+        }
         for (name, variable) in &self.variables {
             if let VariableSpec::Detailed(binding) = variable
                 && binding.env.is_none()
@@ -661,6 +671,98 @@ pub struct OutboundConfig {
     pub allowed_hosts: Vec<String>,
 }
 
+/// One `[outbound].allowed_hosts` entry, `scheme://host[:port]`.
+///
+/// The host is a name, `*.` and a name for any of its subdomains, an IPv4 address or an IPv6
+/// address in brackets. The port defaults to the scheme's: 80 for `http`, 443 for `https`, 5432 for
+/// `postgres`, 3306 for `mysql` and 6379 for `redis`; other schemes, such as `tcp`, need one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedHost {
+    /// The scheme, lowercased.
+    pub scheme: String,
+    /// The host, lowercased, without brackets.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+}
+
+impl AllowedHost {
+    /// Parses an entry.
+    ///
+    /// # Errors
+    ///
+    /// Why `entry` is not `scheme://host[:port]`.
+    pub fn parse(entry: &str) -> Result<Self, String> {
+        let shape = || format!("`{entry}` is not `scheme://host[:port]`");
+        let (scheme, rest) = entry.split_once("://").ok_or_else(shape)?;
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let scheme = scheme.to_ascii_lowercase();
+        if !scheme.starts_with(|c: char| c.is_ascii_lowercase())
+            || !scheme
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c))
+        {
+            return Err(shape());
+        }
+        let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+            let (host, after) = v6.split_once(']').ok_or_else(shape)?;
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(format!("`{entry}`: `{host}` is not an IPv6 address"));
+            }
+            match after {
+                "" => (host, None),
+                _ => (host, Some(after.strip_prefix(':').ok_or_else(shape)?)),
+            }
+        } else {
+            match rest.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (rest, None),
+            }
+        };
+        let host = host.to_ascii_lowercase();
+        let name = host.strip_prefix("*.").unwrap_or(&host);
+        let label = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        if !(host.contains(':') || name.split('.').all(label)) {
+            return Err(format!(
+                "`{entry}`: `{host}` is not a host name or IP address"
+            ));
+        }
+        let port = match port {
+            Some(port) => port
+                .parse::<u16>()
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| format!("`{entry}`: `{port}` is not a port"))?,
+            None => match scheme.as_str() {
+                "http" => 80,
+                "https" => 443,
+                "postgres" | "postgresql" => 5432,
+                "mysql" => 3306,
+                "redis" => 6379,
+                _ => return Err(format!("`{entry}` needs a port: `{scheme}` has no default")),
+            },
+        };
+        Ok(Self { scheme, host, port })
+    }
+
+    /// Whether `name`, a lowercased host name or IP address, is this entry's host.
+    #[must_use]
+    pub fn matches(&self, name: &str) -> bool {
+        match self.host.strip_prefix("*.") {
+            Some(parent) => name
+                .strip_suffix(parent)
+                .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
+            None => self.host == name,
+        }
+    }
+}
+
 /// `[limits]` section enforced by the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -969,6 +1071,45 @@ route_prefix = ""
         )
         .expect("parse");
         assert_eq!(manifest.database["default"].tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn allowed_hosts_are_scheme_host_and_port() {
+        for (entry, scheme, host, port) in [
+            ("https://api.resend.com", "https", "api.resend.com", 443),
+            ("HTTP://Example.COM:8080/", "http", "example.com", 8080),
+            ("postgres://db.internal", "postgres", "db.internal", 5432),
+            ("tcp://127.0.0.1:55435", "tcp", "127.0.0.1", 55435),
+            ("redis://[::1]", "redis", "::1", 6379),
+            ("https://*.example.com", "https", "*.example.com", 443),
+        ] {
+            let allowed = AllowedHost::parse(entry).unwrap();
+            assert_eq!(
+                (allowed.scheme.as_str(), allowed.host.as_str(), allowed.port),
+                (scheme, host, port)
+            );
+        }
+        for entry in [
+            "api.resend.com",
+            "tcp://127.0.0.1",
+            "https://exa mple.com",
+            "https://example.com:0",
+            "https://example.com/path",
+            "https://*",
+            "https://[127.0.0.1]",
+            "https://",
+        ] {
+            assert!(AllowedHost::parse(entry).is_err(), "accepted {entry}");
+        }
+        let wildcard = AllowedHost::parse("https://*.example.com").unwrap();
+        assert!(wildcard.matches("api.example.com") && wildcard.matches("a.b.example.com"));
+        assert!(!wildcard.matches("example.com") && !wildcard.matches("badexample.com"));
+        assert_eq!(
+            Manifest::from_toml_str("[app]\nname = \"ok\"\n[outbound]\nallowed_hosts = [\n  \"https://ok.com\",\n  \"tcp://db\",\n]\n")
+                .unwrap_err()
+                .to_string(),
+            "invalid laravel.toml: line 6, column 3: outbound.allowed_hosts: `tcp://db` needs a port: `tcp` has no default"
+        );
     }
 
     #[test]
