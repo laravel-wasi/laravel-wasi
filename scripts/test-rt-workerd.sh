@@ -16,9 +16,10 @@ else
 fi
 
 log="$(mktemp)"
+report="$(mktemp)"
 "${runner[@]}" "wrangler@${WRANGLER_VERSION}" dev --local --port "${PORT}" >"${log}" 2>&1 &
 wrangler=$!
-trap 'kill "${wrangler}" 2>/dev/null || true; rm -f "${log}"' EXIT
+trap 'kill "${wrangler}" 2>/dev/null || true; rm -f "${log}" "${report}"' EXIT
 
 for _ in $(seq 1 300); do
     if ! kill -0 "${wrangler}" 2>/dev/null; then
@@ -26,9 +27,9 @@ for _ in $(seq 1 300); do
         echo "wrangler exited before serving" >&2
         exit 1
     fi
-    if status="$(curl -s -o /tmp/laravel-rt-workerd-report -w '%{http_code}' "http://127.0.0.1:${PORT}/")" \
+    if status="$(curl -s -o "${report}" -w '%{http_code}' "http://127.0.0.1:${PORT}/")" \
         && [[ "${status}" != "000" ]]; then
-        cat /tmp/laravel-rt-workerd-report
+        cat "${report}"
         if [[ "${status}" == "200" ]]; then
             exit 0
         fi

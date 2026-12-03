@@ -90,6 +90,18 @@ async fn an_aborted_task_is_cancelled() -> Result<(), String> {
     check(!ran.load(Ordering::SeqCst), || "the task ran anyway".into())
 }
 
+async fn aborting_a_finished_task_keeps_its_output() -> Result<(), String> {
+    let handle = laravel_rt::spawn(async { 7 });
+    laravel_rt::sleep(ms(20)).await;
+    handle.abort();
+    check(handle.await.ok() == Some(7), || "the output was lost".into())
+}
+
+async fn an_endless_timeout_still_passes_a_future() -> Result<(), String> {
+    let output = laravel_rt::timeout(Duration::MAX, laravel_rt::sleep(ms(10))).await;
+    check(output.is_ok(), || "timed out".into())
+}
+
 async fn a_handle_knows_when_its_task_finished() -> Result<(), String> {
     let handle = laravel_rt::spawn(laravel_rt::sleep(ms(20)));
     check(!handle.is_finished(), || "finished before it could run".into())?;
@@ -203,6 +215,12 @@ const CASES: &[(&str, Case)] = &[
     }),
     ("an_aborted_task_is_cancelled", || {
         Box::pin(an_aborted_task_is_cancelled())
+    }),
+    ("aborting_a_finished_task_keeps_its_output", || {
+        Box::pin(aborting_a_finished_task_keeps_its_output())
+    }),
+    ("an_endless_timeout_still_passes_a_future", || {
+        Box::pin(an_endless_timeout_still_passes_a_future())
     }),
     ("a_handle_knows_when_its_task_finished", || {
         Box::pin(a_handle_knows_when_its_task_finished())

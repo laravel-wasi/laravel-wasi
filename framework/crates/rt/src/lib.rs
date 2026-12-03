@@ -411,6 +411,13 @@ where
     }
 }
 
+/// The instant `duration` from now, or the end of the clock when that overflows it, as
+/// `Duration::MAX` does.
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn workers_deadline(duration: Duration) -> Instant {
+    now().checked_add(duration).unwrap_or(Instant { millis: u64::MAX })
+}
+
 /// Waits until `duration` has elapsed.
 ///
 /// ```
@@ -428,7 +435,7 @@ pub async fn sleep(duration: Duration) {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        workers::Sleep::new(duration).await;
+        sleep_until(workers_deadline(duration)).await;
     }
 }
 
@@ -449,7 +456,14 @@ pub async fn sleep_until(deadline: Instant) {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        sleep(deadline.duration_since(now())).await;
+        // One `setTimeout` cannot cover more than `i32::MAX` milliseconds, and may fire a millisecond
+        // early, so keep sleeping until the clock agrees.
+        loop {
+            workers::Sleep::new(deadline.duration_since(now())).await;
+            if now() >= deadline {
+                break;
+            }
+        }
     }
 }
 
@@ -497,7 +511,15 @@ where
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        timeout(deadline.duration_since(now()), future).await
+        let mut future = std::pin::pin!(future);
+        let mut timer = std::pin::pin!(sleep_until(deadline));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(Ok(output));
+            }
+            timer.as_mut().poll(cx).map(|()| Err(Elapsed))
+        })
+        .await
     }
 }
 
@@ -531,15 +553,7 @@ where
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        let mut future = std::pin::pin!(future);
-        let mut deadline = workers::Sleep::new(duration);
-        std::future::poll_fn(|cx| {
-            if let Poll::Ready(output) = future.as_mut().poll(cx) {
-                return Poll::Ready(Ok(output));
-            }
-            Pin::new(&mut deadline).poll(cx).map(|()| Err(Elapsed))
-        })
-        .await
+        timeout_at(workers_deadline(duration), future).await
     }
 }
 

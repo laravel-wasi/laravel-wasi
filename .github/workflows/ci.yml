@@ -70,6 +70,13 @@ jobs:
           ./scripts/install-wasmtime.sh
           ./scripts/test-rt-wasmtime.sh
 
+      - name: Lint the workerd test crate
+        working-directory: framework/crates/rt/tests/workerd
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo fmt -- --check
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+
       - name: laravel_rt suite in workerd
         env:
           WRANGLER_SEND_METRICS: "false"

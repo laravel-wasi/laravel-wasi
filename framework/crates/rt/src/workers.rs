@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -23,12 +23,15 @@ extern "C" {
 }
 
 /// Milliseconds on the JavaScript clock. Workers only advance it across I/O, timers included.
+///
+/// `Date.now()` is wall-clock time and may step backwards, so the reading never goes below the
+/// highest one already handed out.
 pub(crate) fn now_millis() -> u64 {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
     // `Date.now()` is a whole, positive number of milliseconds.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        js_sys::Date::now() as u64
-    }
+    let millis = js_sys::Date::now() as u64;
+    LATEST.fetch_max(millis, Ordering::SeqCst).max(millis)
 }
 
 struct Timer {
@@ -43,7 +46,8 @@ impl Drop for Timer {
     }
 }
 
-/// A `setTimeout` that completes after its duration and is cleared when dropped.
+/// A `setTimeout` that completes after its duration, or after `i32::MAX` milliseconds
+/// (the longest delay `setTimeout` takes) if that is shorter, and is cleared when dropped.
 ///
 /// The timer is a JavaScript value, so it is not `Send`; `SendWrapper` makes the future `Send`
 /// and panics if it is ever touched from another thread, which an isolate does not have.
