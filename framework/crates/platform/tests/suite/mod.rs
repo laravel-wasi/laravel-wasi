@@ -39,6 +39,9 @@ const CASES: &[(&str, Case)] = &[
     ("sql refuses a statement that is not SQL", |p, b| {
         Box::pin(sql_rejects(p, b))
     }),
+    ("sql stores a large integer exactly or refuses it", |p, b| {
+        Box::pin(sql_large_integers(p, b))
+    }),
     ("kv sets, gets, lists and deletes", |p, b| Box::pin(kv_round_trip(p, b))),
     ("blob stores and lists objects, where there is a disk", |p, b| {
         Box::pin(blob_round_trip(p, b))
@@ -227,6 +230,27 @@ async fn sql_rejects(platform: &dyn Platform, bindings: Bindings) -> Result<(), 
     let sql = platform.sql(bindings.sql).map_err(text)?;
     let outcome = sql.execute("SELEKT nothing", &[]).await;
     check(outcome.is_err(), || format!("it returned {outcome:?}"))
+}
+
+/// D1 binds JavaScript numbers, which hold whole numbers exactly only up to 2^53.
+async fn sql_large_integers(platform: &dyn Platform, bindings: Bindings) -> Result<(), String> {
+    table(platform, bindings, "contract_large", "i INTEGER").await?;
+    let sql = platform.sql(bindings.sql).map_err(text)?;
+    let large = SqlValue::Integer(i64::MAX - 1);
+    if sql
+        .execute(
+            "INSERT INTO contract_large (i) VALUES (?)",
+            std::slice::from_ref(&large),
+        )
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    let result = sql.execute("SELECT i FROM contract_large", &[]).await.map_err(text)?;
+    check(result.rows.len() == 1 && result.rows[0].values == [large], || {
+        format!("the integer was stored changed: {:?}", result.rows)
+    })
 }
 
 async fn kv_round_trip(platform: &dyn Platform, bindings: Bindings) -> Result<(), String> {

@@ -16,7 +16,8 @@
 //! # What D1 changes
 //!
 //! - A number comes back as JavaScript's one number type: a whole `REAL` such as `2.0` reads as
-//!   [`SqlValue::Integer`], and an integer beyond 2^53 loses precision.
+//!   [`SqlValue::Integer`], an integer beyond 2^53 reads with lost precision, and binding one is
+//!   an error.
 //! - Rows come back keyed by column name, so two columns of one name in a result keep only the
 //!   last, and a result without rows has no column names.
 //! - [`Sql::batch`] is D1's `batch`, which is a transaction. There is no interactive transaction.
@@ -128,7 +129,7 @@ impl fmt::Debug for D1Sql {
 
 impl D1Sql {
     fn prepare(&self, statement: &str, params: &[SqlValue]) -> Result<D1PreparedStatement, SqlError> {
-        let params: Vec<JsValue> = params.iter().map(to_js).collect();
+        let params = params.iter().map(to_js).collect::<Result<Vec<JsValue>, _>>()?;
         self.database.prepare(statement).bind(&params).map_err(query_error)
     }
 }
@@ -156,16 +157,24 @@ impl Sql for D1Sql {
     }
 }
 
-fn to_js(value: &SqlValue) -> JsValue {
-    match value {
+/// The largest magnitude at which every whole `f64` is still an exact integer.
+const EXACT: i64 = 1 << 53;
+
+fn to_js(value: &SqlValue) -> Result<JsValue, SqlError> {
+    Ok(match value {
         SqlValue::Null => JsValue::NULL,
-        // D1 binds a number, and refuses a `BigInt`.
+        // D1 binds a number, and refuses a `BigInt`, so a larger integer would be stored changed.
+        SqlValue::Integer(integer) if integer.unsigned_abs() > EXACT.unsigned_abs() => {
+            return Err(SqlError::Query(format!(
+                "D1 can't bind the integer {integer}: it is beyond 2^53"
+            )));
+        }
         #[allow(clippy::cast_precision_loss)]
         SqlValue::Integer(integer) => JsValue::from_f64(*integer as f64),
         SqlValue::Real(real) => JsValue::from_f64(*real),
         SqlValue::Text(text) => JsValue::from_str(text),
         SqlValue::Blob(bytes) => js_sys::Uint8Array::from(bytes.as_slice()).into(),
-    }
+    })
 }
 
 fn from_d1(result: &D1Result) -> Result<SqlQueryResult, SqlError> {
@@ -262,10 +271,8 @@ impl<'de> Deserialize<'de> for Cell {
             }
 
             fn visit_f64<E>(self, value: f64) -> Result<Cell, E> {
-                // The largest magnitude at which every whole `f64` is still an exact integer.
-                const EXACT: f64 = 9_007_199_254_740_992.0;
-                #[allow(clippy::cast_possible_truncation)]
-                Ok(Cell(if value.fract() == 0.0 && value.abs() <= EXACT {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                Ok(Cell(if value.fract() == 0.0 && value.abs() <= EXACT as f64 {
                     SqlValue::Integer(value as i64)
                 } else {
                     SqlValue::Real(value)
@@ -530,7 +537,15 @@ async fn fetch(request: HttpRequest) -> Result<HttpResponse, HttpError> {
         headers.append(name, value).map_err(invalid)?;
     }
     let mut init = RequestInit::new();
-    init.with_method(Method::from(request.method))
+    // `Method::from` reads a name it doesn't know as `GET`.
+    let method = Method::from(request.method.clone());
+    if !method.as_ref().eq_ignore_ascii_case(&request.method) {
+        return Err(HttpError::InvalidRequest(format!(
+            "fetch can't send the method `{}`",
+            request.method
+        )));
+    }
+    init.with_method(method)
         .with_headers(headers)
         .with_body((!request.body.is_empty()).then(|| js_sys::Uint8Array::from(request.body.as_slice()).into()));
 

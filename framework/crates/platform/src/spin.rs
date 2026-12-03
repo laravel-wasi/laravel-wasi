@@ -129,7 +129,8 @@ impl SpinSql {
         };
 
         // The interface reports neither, so a statement that returned no columns asks the
-        // connection, which is the one that just ran it.
+        // connection, which is the one that just ran it. SQLite keeps both from the last write,
+        // so a statement that writes no rows, such as `CREATE TABLE`, reports the one before it.
         if result.columns.is_empty() {
             let counts = self
                 .connection
