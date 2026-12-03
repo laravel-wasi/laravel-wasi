@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "crates": {
+    "laravel-wasi-rt": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "pass"
+    },
+    "laravel-wasi-platform": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "pass"
+    },
+    "laravel-rust-core": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-redis": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-cache": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-database": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-client": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-http": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-queue": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-events": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-notifications": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-schedule": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-workflow": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-feature": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust-console": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    },
+    "laravel-rust": {
+      "native": "pass",
+      "wasm32-wasip2": "xfail",
+      "wasm32-unknown-unknown": "xfail"
+    }
+  }
+}

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  contracts-and-manifest:
+    name: Contracts & Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Manifest tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Contract crates (laravel_rt, laravel_platform) & workspace layout
+        working-directory: framework
+        run: |
+          cargo test -p laravel-wasi-rt --doc
+          cargo test -p laravel-wasi-platform
+          cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --all-targets -- -D warnings
+          cargo test --test core workspace_layout
+
+  framework-native:
+    name: Framework (Native Unit Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: framework -> target
+
+      - name: Framework workspace unit tests
+        working-directory: framework
+        run: cargo test --workspace --lib --bins
+
+  target-matrix:
+    name: Target Check (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - native
+          - wasm32-wasip2
+          - wasm32-unknown-unknown
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-wasip2, wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: framework -> target
+
+      - name: Install wasi-sdk 25
+        if: matrix.mode == 'wasm32-wasip2'
+        run: |
+          mkdir -p .wasi-sdk
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz \
+            | tar -xz --strip-components=1 -C .wasi-sdk
+
+      - name: Check crates against ci/target-baseline.json
+        run: ./scripts/check-targets.sh --mode "${{ matrix.mode }}"
