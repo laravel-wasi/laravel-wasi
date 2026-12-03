@@ -1,0 +1,332 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, 0.x]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  minimal-features:
+    name: Minimal features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check with --no-default-features
+        run: cargo check --no-default-features --all-targets
+
+  unit-and-doctests:
+    name: Unit & doctests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Unit tests
+        run: cargo test --workspace --all-features --lib --bins
+
+      - name: Doctests
+        run: cargo test --workspace --all-features --doc
+
+  test-core:
+    name: Tests (Core & Validation)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: laravel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: laravel
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -ppassword"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LARAVEL_TEST_POSTGRES_URL: postgres://postgres:password@127.0.0.1:5432/laravel
+      LARAVEL_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3306/laravel
+      LARAVEL_TEST_REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: all-features-root
+          cache-on-failure: true
+
+      - name: Test core, validation, and standalone suites
+        run: |
+          cargo test --all-features \
+            --test core \
+            --test validation \
+            --test panic_locations \
+            --test opentelemetry \
+            --test opentelemetry_exporter \
+            --test tracing_policy \
+            --test future_depth \
+            --test relation_cycles \
+            --test model_users \
+            --test feature_names \
+            -- --include-ignored \
+            --skip redis::cluster_connections_route_concurrent_commands_across_nodes \
+            --skip cache_redis::values_spread_across_the_nodes_of_a_cluster
+
+      - name: Test attribute suite
+        run: cargo test --all-features --test testing_attribute
+
+  test-database:
+    name: Tests (Database)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: laravel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: laravel
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -ppassword"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mariadb:
+        image: mariadb:11.7
+        env:
+          MARIADB_ROOT_PASSWORD: password
+          MARIADB_DATABASE: laravel
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LARAVEL_TEST_POSTGRES_URL: postgres://postgres:password@127.0.0.1:5432/laravel
+      LARAVEL_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3306/laravel
+      LARAVEL_TEST_MARIADB_URL: mariadb://root:password@127.0.0.1:3307/laravel
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The schema dump tests run each database's command-line client, and
+      # pg_dump must be at least as new as the PostgreSQL 18 server.
+      - name: Install database clients
+        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y postgresql-client-18 sqlite3 mysql-client
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: all-features-root
+          cache-on-failure: true
+
+      - name: Test database suite
+        run: |
+          cargo test --all-features --test database -- --include-ignored \
+            --skip search_engines::live::
+
+  test-http:
+    name: Tests (HTTP)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: laravel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: laravel
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -ppassword"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LARAVEL_TEST_POSTGRES_URL: postgres://postgres:password@127.0.0.1:5432/laravel
+      LARAVEL_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3306/laravel
+      LARAVEL_TEST_REDIS_URL: redis://127.0.0.1:6379
+      LARAVEL_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # MinIO needs a command, which a service container can't take. Docker Hub
+      # no longer has MinIO's own image, so this uses pgsty's build of it.
+      - name: Start MinIO
+        run: docker run -d -p 9000:9000 -e MINIO_ROOT_USER=storage-test -e MINIO_ROOT_PASSWORD=storage-test-secret pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: all-features-root
+          cache-on-failure: true
+
+      - name: Wait for MinIO
+        run: timeout 60 sh -c 'until curl -sf http://127.0.0.1:9000/minio/health/live; do sleep 1; done'
+
+      - name: Test HTTP suite
+        run: |
+          cargo test --all-features --test http -- --include-ignored \
+            --skip storage_laravel_cloud::
+
+  test-queue:
+    name: Tests (Queue)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: laravel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: laravel
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -ppassword"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.7.1
+        ports:
+          - 9324:9324
+    env:
+      LARAVEL_TEST_POSTGRES_URL: postgres://postgres:password@127.0.0.1:5432/laravel
+      LARAVEL_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3306/laravel
+      LARAVEL_TEST_REDIS_URL: redis://127.0.0.1:6379
+      LARAVEL_TEST_SQS_ENDPOINT: http://127.0.0.1:9324
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: all-features-root
+          cache-on-failure: true
+
+      - name: Test queue suite
+        run: |
+          cargo test --all-features --test queue -- --include-ignored \
+            --skip queue_redis::each_queue_keeps_its_jobs_on_one_node_of_a_cluster

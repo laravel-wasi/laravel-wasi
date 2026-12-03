@@ -1,0 +1,319 @@
+[
+    {
+        "name": "ordinary missing",
+        "input": {},
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {},
+        "calls": []
+    },
+    {
+        "name": "ordinary blank",
+        "input": {
+            "value": ""
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {},
+        "calls": []
+    },
+    {
+        "name": "ordinary whitespace",
+        "input": {
+            "value": " \t"
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {},
+        "calls": []
+    },
+    {
+        "name": "ordinary null",
+        "input": {
+            "value": null
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "ordinary nullable null",
+        "input": {
+            "value": null
+        },
+        "implicit": false,
+        "nullable": true,
+        "required": false,
+        "kind": "custom",
+        "errors": {},
+        "calls": []
+    },
+    {
+        "name": "ordinary present",
+        "input": {
+            "value": "ok"
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "implicit missing",
+        "input": {},
+        "implicit": true,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "implicit blank",
+        "input": {
+            "value": ""
+        },
+        "implicit": true,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "implicit nullable null",
+        "input": {
+            "value": null
+        },
+        "implicit": true,
+        "nullable": true,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "required stops custom",
+        "input": {},
+        "implicit": false,
+        "nullable": false,
+        "required": true,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        },
+        "calls": []
+    },
+    {
+        "name": "ordinary empty array",
+        "input": {
+            "value": []
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "ordinary object",
+        "input": {
+            "value": {
+                "key.with.dot": "*"
+            }
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "ordinary false",
+        "input": {
+            "value": false
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "ordinary zero",
+        "input": {
+            "value": 0
+        },
+        "implicit": false,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "implicit whitespace",
+        "input": {
+            "value": " \t"
+        },
+        "implicit": true,
+        "nullable": false,
+        "required": false,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "Rejected."
+            ]
+        },
+        "calls": [
+            "value",
+            "value"
+        ]
+    },
+    {
+        "name": "required null stops implicit custom",
+        "input": {
+            "value": null
+        },
+        "implicit": true,
+        "nullable": true,
+        "required": true,
+        "kind": "custom",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        },
+        "calls": []
+    },
+    {
+        "name": "list entries",
+        "input": {
+            "items": [
+                {
+                    "name": "ok"
+                },
+                {
+                    "name": "long"
+                },
+                {}
+            ]
+        },
+        "kind": "list",
+        "errors": {
+            "items.1.name": [
+                "The items.1.name field must not be greater than 2 characters."
+            ],
+            "items.2.name": [
+                "The items.2.name field is required."
+            ]
+        }
+    },
+    {
+        "name": "sparse list keys",
+        "input": {
+            "items": {
+                "7": {
+                    "name": "long"
+                },
+                "2": {}
+            }
+        },
+        "kind": "list",
+        "errors": {
+            "items.7.name": [
+                "The items.7.name field must not be greater than 2 characters."
+            ],
+            "items.2.name": [
+                "The items.2.name field is required."
+            ]
+        }
+    },
+    {
+        "name": "empty list",
+        "input": {
+            "items": []
+        },
+        "kind": "list",
+        "errors": {}
+    }
+]

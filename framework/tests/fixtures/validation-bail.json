@@ -1,0 +1,232 @@
+[
+    {
+        "name": "scalar bail|string|max:2|confirmed {\"value\":false}",
+        "rules": {
+            "value": "bail|string|max:2|confirmed"
+        },
+        "input": {
+            "value": false
+        },
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "scalar bail|string|max:2|confirmed {\"value\":\"long\"}",
+        "rules": {
+            "value": "bail|string|max:2|confirmed"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ]
+        }
+    },
+    {
+        "name": "scalar bail|string|max:2|confirmed {\"value\":\"ok\",\"value_confirmation\":\"ok\"}",
+        "rules": {
+            "value": "bail|string|max:2|confirmed"
+        },
+        "input": {
+            "value": "ok",
+            "value_confirmation": "ok"
+        },
+        "errors": {}
+    },
+    {
+        "name": "scalar string|bail|max:2|confirmed {\"value\":false}",
+        "rules": {
+            "value": "string|bail|max:2|confirmed"
+        },
+        "input": {
+            "value": false
+        },
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "scalar string|bail|max:2|confirmed {\"value\":\"long\"}",
+        "rules": {
+            "value": "string|bail|max:2|confirmed"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ]
+        }
+    },
+    {
+        "name": "scalar string|bail|max:2|confirmed {\"value\":\"ok\",\"value_confirmation\":\"ok\"}",
+        "rules": {
+            "value": "string|bail|max:2|confirmed"
+        },
+        "input": {
+            "value": "ok",
+            "value_confirmation": "ok"
+        },
+        "errors": {}
+    },
+    {
+        "name": "scalar string|max:2|confirmed|bail {\"value\":false}",
+        "rules": {
+            "value": "string|max:2|confirmed|bail"
+        },
+        "input": {
+            "value": false
+        },
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "scalar string|max:2|confirmed|bail {\"value\":\"long\"}",
+        "rules": {
+            "value": "string|max:2|confirmed|bail"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ]
+        }
+    },
+    {
+        "name": "scalar string|max:2|confirmed|bail {\"value\":\"ok\",\"value_confirmation\":\"ok\"}",
+        "rules": {
+            "value": "string|max:2|confirmed|bail"
+        },
+        "input": {
+            "value": "ok",
+            "value_confirmation": "ok"
+        },
+        "errors": {}
+    },
+    {
+        "name": "scalar string|max:2|confirmed {\"value\":false}",
+        "rules": {
+            "value": "string|max:2|confirmed"
+        },
+        "input": {
+            "value": false
+        },
+        "errors": {
+            "value": [
+                "The value field must be a string.",
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "scalar string|max:2|confirmed {\"value\":\"long\"}",
+        "rules": {
+            "value": "string|max:2|confirmed"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters.",
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "scalar string|max:2|confirmed {\"value\":\"ok\",\"value_confirmation\":\"ok\"}",
+        "rules": {
+            "value": "string|max:2|confirmed"
+        },
+        "input": {
+            "value": "ok",
+            "value_confirmation": "ok"
+        },
+        "errors": {}
+    },
+    {
+        "name": "missing ordinary",
+        "rules": {
+            "value": "bail|string|max:2"
+        },
+        "input": {},
+        "errors": {}
+    },
+    {
+        "name": "required nullable",
+        "rules": {
+            "value": "nullable|required|string|max:2|bail"
+        },
+        "input": {
+            "value": null
+        },
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        }
+    },
+    {
+        "name": "nullable null",
+        "rules": {
+            "value": "nullable|string|max:2|bail"
+        },
+        "input": {
+            "value": null
+        },
+        "errors": {}
+    },
+    {
+        "name": "independent fields",
+        "rules": {
+            "value": "string|max:2|confirmed|bail",
+            "other": "required"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ],
+            "other": [
+                "The other field is required."
+            ]
+        }
+    },
+    {
+        "name": "sparse entries",
+        "rules": {
+            "tags": "array",
+            "tags.*": "required|string|max:2|bail"
+        },
+        "input": {
+            "tags": {
+                "7": false,
+                "2": "long",
+                "9": "ok"
+            }
+        },
+        "errors": {
+            "tags.7": [
+                "The tags.7 field must be a string."
+            ],
+            "tags.2": [
+                "The tags.2 field must not be greater than 2 characters."
+            ]
+        }
+    }
+]

@@ -1,0 +1,369 @@
+[
+    {
+        "kind": "scalar",
+        "name": "friendly default required",
+        "messages": [],
+        "labels": {
+            "value": "email address"
+        },
+        "input": {},
+        "errors": {
+            "value": [
+                "The email address field is required."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "custom required",
+        "messages": {
+            "value.required": "Please enter your :attribute."
+        },
+        "labels": {
+            "value": "email address"
+        },
+        "input": {},
+        "errors": {
+            "value": [
+                "Please enter your email address."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "required stops size rules",
+        "messages": {
+            "value.required": "Required."
+        },
+        "labels": [],
+        "input": {
+            "value": null
+        },
+        "errors": {
+            "value": [
+                "Required."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "friendly default max",
+        "messages": [],
+        "labels": {
+            "value": "display name"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "The display name field must not be greater than 2 characters."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "custom max",
+        "messages": {
+            "value.max": ":attribute allows :max characters."
+        },
+        "labels": {
+            "value": "display name"
+        },
+        "input": {
+            "value": "long"
+        },
+        "errors": {
+            "value": [
+                "display name allows 2 characters."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "custom unicode max",
+        "messages": {
+            "value.max": "Limit: :max."
+        },
+        "labels": [],
+        "input": {
+            "value": "🙂🙂🙂"
+        },
+        "errors": {
+            "value": [
+                "Limit: 2."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "attribute casing",
+        "messages": {
+            "value.required": ":attribute / :Attribute / :ATTRIBUTE."
+        },
+        "labels": {
+            "value": "email address"
+        },
+        "input": {},
+        "errors": {
+            "value": [
+                "email address / Email address / EMAIL ADDRESS."
+            ]
+        }
+    },
+    {
+        "kind": "scalar",
+        "name": "unknown placeholder",
+        "messages": {
+            "value.required": ":unknown :attribute."
+        },
+        "labels": {
+            "value": "email address"
+        },
+        "input": {},
+        "errors": {
+            "value": [
+                ":unknown email address."
+            ]
+        }
+    },
+    {
+        "kind": "string",
+        "name": "inferred string custom message",
+        "messages": {
+            "value.string": "Send :attribute as text."
+        },
+        "labels": {
+            "value": "title"
+        },
+        "input": {
+            "value": false
+        },
+        "errors": {
+            "value": [
+                "Send title as text."
+            ]
+        }
+    },
+    {
+        "kind": "if",
+        "name": "conditional friendly names",
+        "messages": [],
+        "labels": {
+            "value": "address",
+            "other": "delivery method"
+        },
+        "input": {
+            "other": "ship"
+        },
+        "errors": {
+            "value": [
+                "The address field is required when delivery method is ship."
+            ]
+        }
+    },
+    {
+        "kind": "if",
+        "name": "conditional custom parameters",
+        "messages": {
+            "value.required_if": "Enter :attribute for :other=:value."
+        },
+        "labels": {
+            "value": "address",
+            "other": "delivery method"
+        },
+        "input": {
+            "other": "ship"
+        },
+        "errors": {
+            "value": [
+                "Enter address for delivery method=ship."
+            ]
+        }
+    },
+    {
+        "kind": "with",
+        "name": "multiple reference labels",
+        "messages": [],
+        "labels": {
+            "value": "contact",
+            "other": "phone",
+            "second": "email address"
+        },
+        "input": {
+            "other": "yes"
+        },
+        "errors": {
+            "value": [
+                "The contact field is required when phone / email address is present."
+            ]
+        }
+    },
+    {
+        "kind": "with",
+        "name": "custom reference list",
+        "messages": {
+            "value.required_with": ":attribute needs :values."
+        },
+        "labels": {
+            "value": "contact",
+            "other": "phone",
+            "second": "email address"
+        },
+        "input": {
+            "other": "yes"
+        },
+        "errors": {
+            "value": [
+                "contact needs phone / email address."
+            ]
+        }
+    },
+    {
+        "kind": "min",
+        "name": "custom collection minimum",
+        "messages": {
+            "tags.min": ":attribute needs :min entries."
+        },
+        "labels": {
+            "tags": "tag list"
+        },
+        "input": {
+            "tags": [
+                "one"
+            ]
+        },
+        "errors": {
+            "tags": [
+                "tag list needs 2 entries."
+            ]
+        }
+    },
+    {
+        "kind": "prohibited",
+        "name": "custom prohibited condition",
+        "messages": {
+            "value.prohibited_if": ":attribute is unavailable for :other=:value."
+        },
+        "labels": {
+            "value": "address",
+            "other": "delivery method"
+        },
+        "input": {
+            "value": "present",
+            "other": "ship"
+        },
+        "errors": {
+            "value": [
+                "address is unavailable for delivery method=ship."
+            ]
+        }
+    },
+    {
+        "kind": "confirmed",
+        "name": "custom confirmation",
+        "messages": {
+            "value.confirmed": "Confirm your :attribute."
+        },
+        "labels": {
+            "value": "password"
+        },
+        "input": {
+            "value": "secret",
+            "value_confirmation": "other"
+        },
+        "errors": {
+            "value": [
+                "Confirm your password."
+            ]
+        }
+    },
+    {
+        "kind": "list",
+        "name": "collection and item overrides",
+        "messages": {
+            "tags.max": "Choose at most :max :attribute.",
+            "tags.*.required": ":Attribute #:position cannot be blank.",
+            "tags.*.max": "Entry :index allows :max characters."
+        },
+        "labels": {
+            "tags": "tags",
+            "tags.*": "tag"
+        },
+        "input": {
+            "tags": [
+                "",
+                "long"
+            ]
+        },
+        "errors": {
+            "tags": [
+                "Choose at most 1 tags."
+            ],
+            "tags.0": [
+                "Tag #1 cannot be blank."
+            ],
+            "tags.1": [
+                "Entry 1 allows 2 characters."
+            ]
+        }
+    },
+    {
+        "kind": "list",
+        "name": "sparse positions",
+        "messages": {
+            "tags.*.required": "Tag #:position cannot be blank.",
+            "tags.*.max": "Tag :index is too long."
+        },
+        "labels": {
+            "tags": "tags"
+        },
+        "input": {
+            "tags": {
+                "7": "",
+                "2": "long"
+            }
+        },
+        "errors": {
+            "tags": [
+                "The tags field must not have more than 1 items."
+            ],
+            "tags.7": [
+                "Tag #8 cannot be blank."
+            ],
+            "tags.2": [
+                "Tag 2 is too long."
+            ]
+        }
+    },
+    {
+        "kind": "list",
+        "name": "nullable collection",
+        "messages": {
+            "tags.max": "Too many."
+        },
+        "labels": [],
+        "input": {
+            "tags": null
+        },
+        "errors": {}
+    },
+    {
+        "kind": "list",
+        "name": "required nullable entry",
+        "messages": {
+            "tags.*.required": "Tag #:position is required."
+        },
+        "labels": [],
+        "input": {
+            "tags": [
+                null
+            ]
+        },
+        "errors": {
+            "tags.0": [
+                "Tag #1 is required."
+            ]
+        }
+    }
+]

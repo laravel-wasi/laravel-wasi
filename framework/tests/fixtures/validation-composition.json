@@ -1,0 +1,695 @@
+[
+    {
+        "name": "minimum empty",
+        "input": {
+            "value": []
+        },
+        "kind": "min_items",
+        "errors": {
+            "value": [
+                "The value field must have at least 1 items."
+            ]
+        }
+    },
+    {
+        "name": "minimum boundary",
+        "input": {
+            "value": [
+                "a"
+            ]
+        },
+        "kind": "min_items",
+        "errors": {}
+    },
+    {
+        "name": "maximum boundary",
+        "input": {
+            "value": [
+                "a",
+                "b"
+            ]
+        },
+        "kind": "max_items",
+        "errors": {}
+    },
+    {
+        "name": "maximum too many",
+        "input": {
+            "value": [
+                "a",
+                "b",
+                "c"
+            ]
+        },
+        "kind": "max_items",
+        "errors": {
+            "value": [
+                "The value field must not have more than 2 items."
+            ]
+        }
+    },
+    {
+        "name": "count sparse entries",
+        "input": {
+            "value": {
+                "7": "a",
+                "42": "b"
+            }
+        },
+        "kind": "max_items",
+        "errors": {}
+    },
+    {
+        "name": "required if active missing",
+        "input": {
+            "delivery": "ship"
+        },
+        "kind": "required_if",
+        "errors": {
+            "value": [
+                "The value field is required when delivery is ship."
+            ]
+        }
+    },
+    {
+        "name": "required if inactive",
+        "input": {
+            "delivery": "pickup"
+        },
+        "kind": "required_if",
+        "errors": {}
+    },
+    {
+        "name": "required if missing target",
+        "input": {},
+        "kind": "required_if",
+        "errors": {}
+    },
+    {
+        "name": "required if active null",
+        "input": {
+            "delivery": "ship",
+            "value": null
+        },
+        "kind": "required_if",
+        "errors": {
+            "value": [
+                "The value field is required when delivery is ship."
+            ]
+        }
+    },
+    {
+        "name": "required if active array",
+        "input": {
+            "delivery": "ship",
+            "value": []
+        },
+        "kind": "required_if",
+        "errors": {
+            "value": [
+                "The value field is required when delivery is ship."
+            ]
+        }
+    },
+    {
+        "name": "required if filled",
+        "input": {
+            "delivery": "ship",
+            "value": "ok"
+        },
+        "kind": "required_if",
+        "errors": {}
+    },
+    {
+        "name": "required numeric form",
+        "input": {
+            "count": "02"
+        },
+        "kind": "required_if_number",
+        "errors": {
+            "value": [
+                "The value field is required when count is 02."
+            ]
+        }
+    },
+    {
+        "name": "required boolean",
+        "input": {
+            "enabled": true
+        },
+        "kind": "required_if_bool",
+        "errors": {
+            "value": [
+                "The value field is required when enabled is true."
+            ]
+        }
+    },
+    {
+        "name": "required null reference",
+        "input": {
+            "delivery": null
+        },
+        "kind": "required_if_null",
+        "errors": {
+            "value": [
+                "The value field is required when delivery is empty."
+            ]
+        }
+    },
+    {
+        "name": "required missing null reference",
+        "input": {},
+        "kind": "required_if_null",
+        "errors": {}
+    },
+    {
+        "name": "prohibited missing null reference",
+        "input": {
+            "value": "bad"
+        },
+        "kind": "prohibited_if_null",
+        "errors": {
+            "value": [
+                "The value field is prohibited when delivery is empty."
+            ]
+        }
+    },
+    {
+        "name": "prohibited null reference",
+        "input": {
+            "delivery": null,
+            "value": "bad"
+        },
+        "kind": "prohibited_if_null",
+        "errors": {
+            "value": [
+                "The value field is prohibited when delivery is empty."
+            ]
+        }
+    },
+    {
+        "name": "required with false",
+        "input": {
+            "phone": false
+        },
+        "kind": "required_with",
+        "errors": {
+            "value": [
+                "The value field is required when phone / contact name is present."
+            ]
+        }
+    },
+    {
+        "name": "required with zero",
+        "input": {
+            "phone": 0
+        },
+        "kind": "required_with",
+        "errors": {
+            "value": [
+                "The value field is required when phone / contact name is present."
+            ]
+        }
+    },
+    {
+        "name": "required with blank",
+        "input": {
+            "phone": "  "
+        },
+        "kind": "required_with",
+        "errors": {}
+    },
+    {
+        "name": "required with empty array",
+        "input": {
+            "phone": []
+        },
+        "kind": "required_with",
+        "errors": {}
+    },
+    {
+        "name": "required with absent",
+        "input": {},
+        "kind": "required_with",
+        "errors": {}
+    },
+    {
+        "name": "prohibited active",
+        "input": {
+            "delivery": "pickup",
+            "value": "bad"
+        },
+        "kind": "prohibited_if",
+        "errors": {
+            "value": [
+                "The value field is prohibited when delivery is pickup."
+            ]
+        }
+    },
+    {
+        "name": "prohibited null",
+        "input": {
+            "delivery": "pickup",
+            "value": null
+        },
+        "kind": "prohibited_if",
+        "errors": {}
+    },
+    {
+        "name": "prohibited inactive",
+        "input": {
+            "delivery": "ship",
+            "value": "ok"
+        },
+        "kind": "prohibited_if",
+        "errors": {}
+    },
+    {
+        "name": "prohibited missing target",
+        "input": {
+            "value": "ok"
+        },
+        "kind": "prohibited_if",
+        "errors": {}
+    },
+    {
+        "name": "confirmation missing",
+        "input": {
+            "value": "secret"
+        },
+        "kind": "confirmed",
+        "errors": {
+            "value": [
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "confirmation matches",
+        "input": {
+            "value": "secret",
+            "value_confirmation": "secret"
+        },
+        "kind": "confirmed",
+        "errors": {}
+    },
+    {
+        "name": "confirmation mismatch",
+        "input": {
+            "value": "secret",
+            "value_confirmation": "different"
+        },
+        "kind": "confirmed",
+        "errors": {
+            "value": [
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "confirmation strict",
+        "input": {
+            "value": 1,
+            "value_confirmation": "1"
+        },
+        "kind": "confirmed",
+        "errors": {
+            "value": [
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "confirmation null and missing",
+        "input": {
+            "value": null
+        },
+        "kind": "confirmed",
+        "errors": {}
+    },
+    {
+        "name": "minimum above boundary",
+        "input": {
+            "value": [
+                "a",
+                "b"
+            ]
+        },
+        "kind": "min_items",
+        "errors": {}
+    },
+    {
+        "name": "maximum empty",
+        "input": {
+            "value": []
+        },
+        "kind": "max_items",
+        "errors": {}
+    },
+    {
+        "name": "count associative keys",
+        "input": {
+            "value": {
+                "one": "a",
+                "two": "b",
+                "three": "c"
+            }
+        },
+        "kind": "max_items",
+        "errors": {
+            "value": [
+                "The value field must not have more than 2 items."
+            ]
+        }
+    },
+    {
+        "name": "required if zero number",
+        "input": {
+            "count": 0
+        },
+        "kind": "required_if_zero",
+        "errors": {
+            "value": [
+                "The value field is required when count is 0."
+            ]
+        }
+    },
+    {
+        "name": "required if zero form",
+        "input": {
+            "count": "0"
+        },
+        "kind": "required_if_zero",
+        "errors": {
+            "value": [
+                "The value field is required when count is 0."
+            ]
+        }
+    },
+    {
+        "name": "required if numeric inactive",
+        "input": {
+            "count": 3
+        },
+        "kind": "required_if_number",
+        "errors": {}
+    },
+    {
+        "name": "required if boolean inactive",
+        "input": {
+            "enabled": false
+        },
+        "kind": "required_if_bool",
+        "errors": {}
+    },
+    {
+        "name": "required if false",
+        "input": {
+            "enabled": false
+        },
+        "kind": "required_if_false",
+        "errors": {
+            "value": [
+                "The value field is required when enabled is false."
+            ]
+        }
+    },
+    {
+        "name": "required if null is not false",
+        "input": {
+            "enabled": null
+        },
+        "kind": "required_if_false",
+        "errors": {}
+    },
+    {
+        "name": "required with second reference",
+        "input": {
+            "contact_name": "Taylor"
+        },
+        "kind": "required_with",
+        "errors": {
+            "value": [
+                "The value field is required when phone / contact name is present."
+            ]
+        }
+    },
+    {
+        "name": "required with null references",
+        "input": {
+            "phone": null,
+            "contact_name": null
+        },
+        "kind": "required_with",
+        "errors": {}
+    },
+    {
+        "name": "required with blank value",
+        "input": {
+            "phone": "123",
+            "value": ""
+        },
+        "kind": "required_with",
+        "errors": {
+            "value": [
+                "The value field is required when phone / contact name is present."
+            ]
+        }
+    },
+    {
+        "name": "required with filled value",
+        "input": {
+            "phone": "123",
+            "value": "ok"
+        },
+        "kind": "required_with",
+        "errors": {}
+    },
+    {
+        "name": "inactive requirement still validates null",
+        "input": {
+            "phone": ""
+        },
+        "kind": "required_with_not_nullable",
+        "errors": {}
+    },
+    {
+        "name": "inactive requirement rejects present null",
+        "input": {
+            "phone": "",
+            "value": null
+        },
+        "kind": "required_with_not_nullable",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "active requirement stops string on null",
+        "input": {
+            "phone": "123",
+            "value": null
+        },
+        "kind": "required_with_not_nullable",
+        "errors": {
+            "value": [
+                "The value field is required when phone is present."
+            ]
+        }
+    },
+    {
+        "name": "prohibited missing value",
+        "input": {
+            "delivery": "pickup"
+        },
+        "kind": "prohibited_if_only",
+        "errors": {}
+    },
+    {
+        "name": "prohibited empty string",
+        "input": {
+            "delivery": "pickup",
+            "value": ""
+        },
+        "kind": "prohibited_if_only",
+        "errors": {}
+    },
+    {
+        "name": "prohibited whitespace",
+        "input": {
+            "delivery": "pickup",
+            "value": " "
+        },
+        "kind": "prohibited_if_only",
+        "errors": {}
+    },
+    {
+        "name": "prohibited empty array",
+        "input": {
+            "delivery": "pickup",
+            "value": []
+        },
+        "kind": "prohibited_if_only",
+        "errors": {}
+    },
+    {
+        "name": "prohibited false is filled",
+        "input": {
+            "delivery": "pickup",
+            "value": false
+        },
+        "kind": "prohibited_if_only",
+        "errors": {
+            "value": [
+                "The value field is prohibited when delivery is pickup."
+            ]
+        }
+    },
+    {
+        "name": "prohibited zero is filled",
+        "input": {
+            "delivery": "pickup",
+            "value": 0
+        },
+        "kind": "prohibited_if_only",
+        "errors": {
+            "value": [
+                "The value field is prohibited when delivery is pickup."
+            ]
+        }
+    },
+    {
+        "name": "prohibited nonempty array",
+        "input": {
+            "delivery": "pickup",
+            "value": [
+                "a"
+            ]
+        },
+        "kind": "prohibited_if_only",
+        "errors": {
+            "value": [
+                "The value field is prohibited when delivery is pickup."
+            ]
+        }
+    },
+    {
+        "name": "confirmation absent value",
+        "input": {},
+        "kind": "confirmed",
+        "errors": {}
+    },
+    {
+        "name": "confirmation blank value",
+        "input": {
+            "value": "",
+            "value_confirmation": "different"
+        },
+        "kind": "confirmed",
+        "errors": {}
+    },
+    {
+        "name": "confirmation numeric strings strict",
+        "input": {
+            "value": "1e2",
+            "value_confirmation": "100"
+        },
+        "kind": "confirmed",
+        "errors": {
+            "value": [
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "confirmation null mismatch",
+        "input": {
+            "value": null,
+            "value_confirmation": "text"
+        },
+        "kind": "confirmed",
+        "errors": {
+            "value": [
+                "The value field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "confirmation arrays match",
+        "input": {
+            "value": [
+                "a"
+            ],
+            "value_confirmation": [
+                "a"
+            ]
+        },
+        "kind": "confirmed",
+        "errors": {}
+    },
+    {
+        "name": "unique",
+        "input": {
+            "value": [
+                "a",
+                "b"
+            ]
+        },
+        "kind": "distinct",
+        "passes": true
+    },
+    {
+        "name": "duplicate",
+        "input": {
+            "value": [
+                "a",
+                "a"
+            ]
+        },
+        "kind": "distinct",
+        "passes": false
+    },
+    {
+        "name": "strict types",
+        "input": {
+            "value": [
+                1,
+                "1"
+            ]
+        },
+        "kind": "distinct",
+        "passes": true
+    },
+    {
+        "name": "case-sensitive",
+        "input": {
+            "value": [
+                "a",
+                "A"
+            ]
+        },
+        "kind": "distinct",
+        "passes": true
+    },
+    {
+        "name": "strict numeric strings",
+        "input": {
+            "value": [
+                "0100",
+                "100"
+            ]
+        },
+        "kind": "distinct",
+        "passes": true
+    },
+    {
+        "name": "distinct empty",
+        "input": {
+            "value": []
+        },
+        "kind": "distinct",
+        "passes": true
+    }
+]

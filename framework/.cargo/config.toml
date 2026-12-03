@@ -1,0 +1,5 @@
+include = [{ path = "config.local.toml", optional = true }]
+
+# The internal crates' doc tests use `laravel::…` paths, which this script points at the facade crate.
+[build]
+rustdoc = "scripts/rustdoc"

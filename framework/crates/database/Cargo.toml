@@ -1,0 +1,73 @@
+[package]
+name = "laravel-rust-database"
+description = "Internal crate of Laravel for Rust: database connections, the query builder, models, and pagination. Depend on `laravel-rust` instead"
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+database = ["dep:async-stream", "dep:sqlx", "dep:sqlx-core", "dep:fake", "dep:regex", "dep:tempfile", "laravel_core/database"]
+database-mysql = ["database", "dep:time", "sqlx/mysql", "laravel_core/database-mysql"]
+database-postgres = ["database", "dep:time", "sqlx/postgres", "laravel_core/database-postgres"]
+database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite"]
+inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia"]
+
+[dependencies]
+laravel_core.workspace = true
+inertia-laravel-rust = { workspace = true, optional = true }
+laravel-rust-database-macros.workspace = true
+anyhow.workspace = true
+async-stream = { workspace = true, optional = true }
+base64.workspace = true
+bigdecimal.workspace = true
+fake = { workspace = true, optional = true }
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http.workspace = true
+inventory.workspace = true
+jiff.workspace = true
+percent-encoding.workspace = true
+regex = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+sqlx = { workspace = true, optional = true }
+sqlx-core = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+time = { workspace = true, optional = true }
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+ulid.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry"] }
+async-trait.workspace = true
+axum = { workspace = true, features = ["multipart"] }
+hex.workspace = true
+hmac.workspace = true
+rstest.workspace = true
+serde_urlencoded.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
+
+[lints]
+workspace = true
