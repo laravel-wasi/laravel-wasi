@@ -51,7 +51,7 @@ jobs:
           cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --target wasm32-unknown-unknown -- -D warnings
 
   runtime-shim:
-    name: Runtime & Core (Wasmtime, workerd)
+    name: Runtime & Core (Wasmtime, Spin, workerd)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -64,6 +64,7 @@ jobs:
           workspaces: |
             framework -> target
             framework/crates/rt/tests/workerd -> target
+            framework/crates/rt/tests/wasi-http -> target
 
       - name: laravel_rt suite under Wasmtime
         run: |
@@ -75,6 +76,21 @@ jobs:
           ./scripts/install-wasi-sdk.sh
           ./scripts/test-core-wasm.sh
 
+      - name: Suites as a wasi:http component under wasmtime serve and Spin
+        run: |
+          ./scripts/install-spin.sh
+          ./scripts/test-wasi-http.sh
+
+      - name: Lint the wasi:http test crate
+        working-directory: framework/crates/rt/tests/wasi-http
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+          CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
+          AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
+
       - name: Lint the workerd test crate
         working-directory: framework/crates/rt/tests/workerd
         run: |
@@ -82,7 +98,7 @@ jobs:
           cargo fmt -- --check
           cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 
-      - name: laravel_rt suite in workerd
+      - name: Suites in workerd
         env:
           WRANGLER_SEND_METRICS: "false"
         run: |

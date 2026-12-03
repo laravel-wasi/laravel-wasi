@@ -32,6 +32,9 @@ Everything else under `framework/` is byte-identical to upstream, apart from the
 | `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | No `rustls` on Workers; `getrandom` reads from JavaScript there; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
 | `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
+| `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
+| `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
+| `crates/core/tests/` (new) | Discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `Cargo.lock` | Regenerated for the above |
 | `.github/` | Removed; CI lives in the repository root |
 
