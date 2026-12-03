@@ -318,6 +318,26 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
+/// Returns the wall-clock time.
+///
+/// Use it instead of `std::time::SystemTime::now()`, which panics on Cloudflare Workers. There the
+/// time comes from JavaScript's `Date`, has millisecond resolution and only advances across I/O.
+///
+/// ```
+/// assert!(laravel_rt::system_time() > std::time::UNIX_EPOCH);
+/// ```
+#[must_use]
+pub fn system_time() -> std::time::SystemTime {
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    {
+        std::time::SystemTime::now()
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    {
+        std::time::UNIX_EPOCH + Duration::from_millis(workers::wall_millis())
+    }
+}
+
 /// Error returned by [`timeout`] when the deadline elapses before the future completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elapsed;

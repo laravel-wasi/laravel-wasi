@@ -114,7 +114,7 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-rust-model-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-queue-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-validation-macros", &["laravel-rust-macro-support"]),
-    ("laravel-rust-core", &["laravel-rust-macros"]),
+    ("laravel-rust-core", &["laravel-rust-macros", "laravel-wasi-rt"]),
     ("laravel-rust-redis", &["laravel-rust-core"]),
     ("laravel-rust-cache", &["laravel-rust-core", "laravel-rust-redis"]),
     ("laravel-rust-client", &["laravel-rust-core"]),

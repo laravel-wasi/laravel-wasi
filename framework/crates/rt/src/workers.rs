@@ -22,15 +22,20 @@ extern "C" {
     fn clear_timeout(id: &JsValue);
 }
 
-/// Milliseconds on the JavaScript clock. Workers only advance it across I/O, timers included.
-///
-/// `Date.now()` is wall-clock time and may step backwards, so the reading never goes below the
-/// highest one already handed out.
-pub(crate) fn now_millis() -> u64 {
-    static LATEST: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds since the Unix epoch on the JavaScript clock, which may step backwards.
+pub(crate) fn wall_millis() -> u64 {
     // `Date.now()` is a whole, positive number of milliseconds.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let millis = js_sys::Date::now() as u64;
+    {
+        js_sys::Date::now() as u64
+    }
+}
+
+/// [`wall_millis`], never below the highest reading already handed out. Workers only advance the
+/// clock across I/O, timers included.
+pub(crate) fn now_millis() -> u64 {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let millis = wall_millis();
     LATEST.fetch_max(millis, Ordering::SeqCst).max(millis)
 }
 

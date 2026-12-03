@@ -58,7 +58,8 @@ modes_config = {
     "wasm32-unknown-unknown": {
         "target": "wasm32-unknown-unknown",
         "feature": "runtime-workers",
-        "env": {},
+        # `getrandom` 0.3 (through `ulid`) only reads from JavaScript when told to.
+        "env": {"RUSTFLAGS": '--cfg getrandom_backend="wasm_js"'},
     },
 }
 

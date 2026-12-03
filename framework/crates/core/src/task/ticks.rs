@@ -3,8 +3,8 @@ use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::rt::JoinHandle;
 use jiff::ZonedDateTimeArithmetic;
-use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use crate::Result;
@@ -335,7 +335,7 @@ pub fn start(context: &Context, host: Host) {
     }
     let ticks = registered(app);
     let loops = (0..ticks.ticks.len())
-        .map(|index| tokio::spawn(repeat(Arc::clone(&ticks), index, Arc::clone(app))))
+        .map(|index| crate::rt::spawn(repeat(Arc::clone(&ticks), index, Arc::clone(app))))
         .collect();
 
     *app.part::<Ticking>().0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { ticks, loops });
@@ -360,7 +360,7 @@ async fn repeat(ticks: Arc<Ticks>, index: usize, app: Arc<App>) {
         tokio::select! {
             biased;
             () = &mut stopping => return,
-            () = tokio::time::sleep(wait) => {}
+            () = crate::rt::sleep(wait) => {}
         }
 
         let Some(_work) = app.shutdown.background() else {

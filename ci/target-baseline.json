@@ -14,38 +14,22 @@
     "laravel-rust-core": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-redis": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-cache": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-database": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-client": {
       "native": "pass",
@@ -183,8 +167,7 @@
       },
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
-          "getrandom"
+          "crossterm"
         ]
       }
     },
