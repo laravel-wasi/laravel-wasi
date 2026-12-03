@@ -158,8 +158,8 @@ Collision rules:
 | Platform | How | Status |
 |---|---|---|
 | Wasmtime (`wasmtime serve`) | `wasi` component; Postgres directly with `-S inherit-network` (V3c); KV and blob still need our host or Spin | HTTP + Postgres proven locally (E5, V3c) |
-| Spin / Fermyon / SpinKube | `wasi` component + generated `spin.toml` | HTTP + Postgres proven locally (E6, V3c); no Fermyon Cloud run |
-| Cloudflare Workers | `workers` build + generated `wrangler.toml` (D1, KV, R2, Queues, Cron) | HTTP proven on real Cloudflare (V5a); bindings untested |
+| Spin / Fermyon / SpinKube | `wasi` component + generated `spin.toml` | HTTP + Postgres proven locally (E6, V3c); accepted as the proof for Fermyon Cloud |
+| Cloudflare Workers | `workers` build + generated `wrangler.toml` (D1, KV, R2, Queues, Cron) | HTTP proven on real Cloudflare (V5a); D1, KV and R2 proven in local workerd (V5c) |
 | EC2 | `laravel-wasi` host binary + component under systemd or OCI; or the native build | same as the local Wasmtime and Spin runs |
 | Google Cloud Run, Cloud Functions gen2 | OCI image with host + component, listening on `$PORT` | container contract proven in Docker with `wasmtime serve` (V5e) |
 | AWS Lambda | OCI image with host + component behind AWS Lambda Web Adapter | proven in the Lambda runtime emulator (V5d) |
