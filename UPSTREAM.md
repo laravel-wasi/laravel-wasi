@@ -19,6 +19,17 @@ To keep upstream releases mergeable with minimal conflicts:
 3. **Preserve upstream native behavior.** Native `cargo test` in `framework/` must continue to pass unchanged.
 4. **Do not rename the library.** `framework/` continues to expose lib name `laravel` so applications written against `laravel/rust` keep compiling with minimal changes.
 
+## Local Changes to Upstream Files
+
+Everything else under `framework/` is byte-identical to upstream, apart from the new `crates/rt` and `crates/platform`.
+
+| File | Change |
+|---|---|
+| `Cargo.toml`, `crates/core/Cargo.toml` | `runtime-*` and `database-wasi` features, target-specific Tokio features, the two new crates |
+| `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` and `crates/platform` |
+| `Cargo.lock` | Regenerated for the above |
+| `.github/` | Removed; CI lives in the repository root |
+
 ## Sync Procedure
 
 When a new `laravel/rust-framework` release `<new-tag>` (`<new-sha>`) is published:

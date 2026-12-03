@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "crates": {
     "laravel-wasi-rt": {
       "native": "pass",
@@ -14,72 +14,176 @@
     "laravel-rust-core": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust-redis": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust-cache": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust-database": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust-client": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust-http": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     },
     "laravel-rust-queue": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust-events": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm",
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     },
     "laravel-rust-notifications": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm",
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     },
     "laravel-rust-schedule": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm",
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     },
     "laravel-rust-workflow": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm",
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     },
     "laravel-rust-feature": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     },
     "laravel-rust-console": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom"
+        ]
+      }
     },
     "laravel-rust": {
       "native": "pass",
-      "wasm32-wasip2": "xfail",
-      "wasm32-unknown-unknown": "xfail"
+      "wasm32-wasip2": {
+        "xfail": [
+          "crossterm",
+          "io-lifetimes"
+        ]
+      },
+      "wasm32-unknown-unknown": {
+        "xfail": [
+          "getrandom",
+          "mio"
+        ]
+      }
     }
   }
 }

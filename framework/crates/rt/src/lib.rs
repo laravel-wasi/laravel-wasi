@@ -9,9 +9,23 @@
 //! - **`runtime-workers`**: delegates to `wasm-bindgen-futures`, `worker::Delay`, and JS `Date`
 //!   (implemented in Track A1), because Tokio's runtime/timers and `std::time::Instant` panic on
 //!   Cloudflare Workers.
+//!
+//! # `Send` on every target
+//!
+//! [`spawn`] and [`spawn_blocking`] require `Send` on all three targets, so framework code is
+//! written once. Cloudflare Workers values backed by JavaScript (D1, KV, R2, `fetch`, JS promises)
+//! are not `Send`; a Workers adapter wraps them in `worker::send::SendWrapper` or
+//! `worker::send::SendFuture` before they reach this crate. That is sound because a Workers
+//! isolate runs on a single thread.
+//!
+//! # Blocking work on WebAssembly
+//!
+//! WebAssembly targets have no thread pool. There [`spawn_blocking`] runs the closure inline,
+//! before it returns, and hands back a [`JoinHandle`] that is already finished.
 
 use std::fmt;
 use std::future::Future;
+use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -107,6 +121,60 @@ impl Instant {
     }
 }
 
+impl Instant {
+    /// Returns the amount of time elapsed from an earlier instant to this one, or
+    /// `Duration::ZERO` if `earlier` is later than `self`.
+    #[must_use]
+    pub fn saturating_duration_since(&self, earlier: Self) -> Duration {
+        self.duration_since(earlier)
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Self;
+
+    /// # Panics
+    ///
+    /// Panics if the resulting instant cannot be represented.
+    fn add(self, duration: Duration) -> Self {
+        self.checked_add(duration)
+            .expect("overflow when adding a duration to an instant")
+    }
+}
+
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, duration: Duration) {
+        *self = *self + duration;
+    }
+}
+
+impl Sub<Duration> for Instant {
+    type Output = Self;
+
+    /// # Panics
+    ///
+    /// Panics if the resulting instant cannot be represented.
+    fn sub(self, duration: Duration) -> Self {
+        self.checked_sub(duration)
+            .expect("overflow when subtracting a duration from an instant")
+    }
+}
+
+impl SubAssign<Duration> for Instant {
+    fn sub_assign(&mut self, duration: Duration) {
+        *self = *self - duration;
+    }
+}
+
+impl Sub for Instant {
+    type Output = Duration;
+
+    /// Saturates to `Duration::ZERO` when `earlier` is later than `self`.
+    fn sub(self, earlier: Self) -> Duration {
+        self.duration_since(earlier)
+    }
+}
+
 /// Returns the current monotonic [`Instant`].
 ///
 /// ```
@@ -161,12 +229,22 @@ impl From<tokio::task::JoinError> for JoinError {
 }
 
 /// An owned permission to join on a spawned task.
+///
+/// Dropping the handle detaches the task; it keeps running.
 pub struct JoinHandle<T> {
-    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
-    inner: tokio::task::JoinHandle<T>,
-    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-    _marker: std::marker::PhantomData<T>,
+    inner: Inner<T>,
 }
+
+enum Inner<T> {
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    Task(tokio::task::JoinHandle<T>),
+    /// The work already ran inline: `spawn_blocking` on WebAssembly.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Ready(Option<T>),
+}
+
+// The output is only ever moved out of the handle, never pinned in place.
+impl<T> Unpin for JoinHandle<T> {}
 
 impl<T> fmt::Debug for JoinHandle<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -175,28 +253,22 @@ impl<T> fmt::Debug for JoinHandle<T> {
 }
 
 impl<T> JoinHandle<T> {
-    /// Aborts the task associated with this handle.
+    /// Aborts the task associated with this handle. Work that already ran inline is unaffected.
     pub fn abort(&self) {
-        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
-        {
-            self.inner.abort();
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-        {
-            unimplemented!("laravel_rt::JoinHandle::abort for runtime-workers is implemented in A1")
+        match &self.inner {
+            #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+            Inner::Task(task) => task.abort(),
+            Inner::Ready(_) => {}
         }
     }
 
     /// Checks whether the task associated with this handle has finished.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
-        {
-            self.inner.is_finished()
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-        {
-            unimplemented!("laravel_rt::JoinHandle::is_finished for runtime-workers is implemented in A1")
+        match &self.inner {
+            #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+            Inner::Task(task) => task.is_finished(),
+            Inner::Ready(_) => true,
         }
     }
 }
@@ -204,17 +276,17 @@ impl<T> JoinHandle<T> {
 impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
+    /// # Panics
+    ///
+    /// Panics if polled again after it returned `Poll::Ready`.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
-        {
-            // SAFETY: `JoinHandle` is `Unpin` because `tokio::task::JoinHandle<T>` is `Unpin`.
-            let inner = &mut self.get_mut().inner;
-            Pin::new(inner).poll(cx).map_err(JoinError::from)
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-        {
-            let _ = cx;
-            unimplemented!("laravel_rt::JoinHandle::poll for runtime-workers is implemented in A1")
+        match &mut self.get_mut().inner {
+            #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+            Inner::Task(task) => Pin::new(task).poll(cx).map_err(JoinError::from),
+            Inner::Ready(output) => {
+                let _ = cx;
+                Poll::Ready(Ok(output.take().expect("`JoinHandle` polled after completion")))
+            }
         }
     }
 }
@@ -247,20 +319,21 @@ where
     #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
     {
         JoinHandle {
-            inner: tokio::spawn(future),
+            inner: Inner::Task(tokio::spawn(future)),
         }
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        let _ = future;
+        drop(future);
         unimplemented!("laravel_rt::spawn for runtime-workers is implemented in A1")
     }
 }
 
 /// Runs the provided closure on a thread where blocking is acceptable.
 ///
-/// On native targets this delegates to `tokio::task::spawn_blocking`. On single-threaded
-/// WebAssembly targets without OS threads, Track A1 defines inline execution semantics.
+/// On native targets this delegates to `tokio::task::spawn_blocking`. WebAssembly targets have no
+/// thread pool: the closure runs inline before this function returns, and the returned handle is
+/// already finished. Keep such work short there, because it blocks the request.
 ///
 /// ```
 /// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -276,13 +349,14 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         JoinHandle {
-            inner: tokio::task::spawn_blocking(f),
+            inner: Inner::Task(tokio::task::spawn_blocking(f)),
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = f;
-        unimplemented!("laravel_rt::spawn_blocking for wasm targets is implemented in A1")
+        JoinHandle {
+            inner: Inner::Ready(Some(f())),
+        }
     }
 }
 
@@ -305,6 +379,75 @@ pub async fn sleep(duration: Duration) {
     {
         let _ = duration;
         unimplemented!("laravel_rt::sleep for runtime-workers is implemented in A1")
+    }
+}
+
+/// Waits until `deadline` is reached. Returns immediately if it is already in the past.
+///
+/// ```
+/// # use std::time::Duration;
+/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+/// let deadline = laravel_rt::now() + Duration::from_millis(10);
+/// laravel_rt::sleep_until(deadline).await;
+/// assert!(laravel_rt::now() >= deadline);
+/// # });
+/// ```
+pub async fn sleep_until(deadline: Instant) {
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.inner)).await;
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    {
+        sleep(deadline.duration_since(now())).await;
+    }
+}
+
+/// Yields execution back to the runtime so other tasks can make progress.
+///
+/// ```
+/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+/// laravel_rt::yield_now().await;
+/// # });
+/// ```
+pub async fn yield_now() {
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    {
+        tokio::task::yield_now().await;
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    {
+        unimplemented!("laravel_rt::yield_now for runtime-workers is implemented in A1")
+    }
+}
+
+/// Requires a `Future` to complete before `deadline` is reached.
+///
+/// # Errors
+///
+/// Returns [`Elapsed`] if `deadline` is reached before `future` resolves.
+///
+/// ```
+/// # use std::time::Duration;
+/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+/// let deadline = laravel_rt::now() + Duration::from_millis(10);
+/// let err = laravel_rt::timeout_at(deadline, laravel_rt::sleep(Duration::from_secs(5))).await;
+/// assert!(err.is_err());
+/// # });
+/// ```
+pub async fn timeout_at<F>(deadline: Instant, future: F) -> Result<F::Output, Elapsed>
+where
+    F: Future,
+{
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    {
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.inner), future)
+            .await
+            .map_err(|_| Elapsed)
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    {
+        timeout(deadline.duration_since(now()), future).await
     }
 }
 
@@ -338,7 +481,8 @@ where
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
-        let _ = (duration, future);
+        drop(future);
+        let _ = duration;
         unimplemented!("laravel_rt::timeout for runtime-workers is implemented in A1")
     }
 }
@@ -352,12 +496,14 @@ pub struct Interval {
 }
 
 impl Interval {
-    /// Completes when the next instant in the interval has been reached.
+    /// Completes when the next instant in the interval has been reached, and returns that instant.
+    /// The first tick of an [`interval`] completes immediately.
     pub async fn tick(&mut self) -> Instant {
         #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
         {
-            let _ = self.inner.tick().await;
-            Instant::now()
+            Instant {
+                inner: self.inner.tick().await.into_std(),
+            }
         }
         #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
         {
@@ -412,6 +558,37 @@ pub fn interval(period: Duration) -> Interval {
     }
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
+        Interval { period }
+    }
+}
+
+/// Creates a new [`Interval`] whose first tick completes at `start`, then every `period`.
+///
+/// # Panics
+///
+/// Panics if `period` is zero.
+///
+/// ```
+/// # use std::time::Duration;
+/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+/// let start = laravel_rt::now() + Duration::from_millis(5);
+/// let mut iv = laravel_rt::interval_at(start, Duration::from_millis(5));
+/// assert!(iv.tick().await >= start);
+/// # });
+/// ```
+#[must_use]
+pub fn interval_at(start: Instant, period: Duration) -> Interval {
+    assert!(!period.is_zero(), "interval period must be non-zero");
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    {
+        Interval {
+            period,
+            inner: tokio::time::interval_at(tokio::time::Instant::from_std(start.inner), period),
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    {
+        let _ = start;
         Interval { period }
     }
 }

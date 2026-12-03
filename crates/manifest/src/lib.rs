@@ -28,7 +28,7 @@ pub enum ManifestError {
 }
 
 /// Top-level `laravel.toml` application manifest.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// Manifest format version (currently `1`).
@@ -107,7 +107,9 @@ impl Manifest {
             )));
         }
         if self.app.name.trim().is_empty() {
-            return Err(ManifestError::Validation("app.name must not be empty".into()));
+            return Err(ManifestError::Validation(
+                "app.name must not be empty".into(),
+            ));
         }
         if !self
             .app
@@ -128,7 +130,9 @@ impl Manifest {
             )));
         }
         if self.limits.max_memory_mb == 0 {
-            return Err(ManifestError::Validation("limits.max_memory_mb must be > 0".into()));
+            return Err(ManifestError::Validation(
+                "limits.max_memory_mb must be > 0".into(),
+            ));
         }
         if self.limits.request_timeout_ms == 0 {
             return Err(ManifestError::Validation(
@@ -140,10 +144,62 @@ impl Manifest {
                 "limits.max_concurrent_instances must be > 0".into(),
             ));
         }
+        if self.limits.max_body_bytes == 0 {
+            return Err(invalid("limits.max_body_bytes must be > 0"));
+        }
         for (name, db) in &self.database {
             if matches!(db.max_connections, Some(0)) {
-                return Err(ManifestError::Validation(format!(
+                return Err(invalid(format!(
                     "database.{name}.max_connections must be > 0"
+                )));
+            }
+            if db.driver == DatabaseDriver::Postgres
+                && db.url_env.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(invalid(format!(
+                    "database.{name}.url_env is required for the `postgres` driver"
+                )));
+            }
+        }
+        if let Some(cache) = &self.cache
+            && cache.driver == CacheDriver::Database
+            && let Some(store) = &cache.store
+            && !self.database.contains_key(store)
+        {
+            return Err(invalid(format!(
+                "cache.store `{store}` is not defined in [database.*]"
+            )));
+        }
+        if let Some(queue) = &self.queue {
+            if queue.poll_interval_ms == 0 {
+                return Err(invalid("queue.poll_interval_ms must be > 0"));
+            }
+            if queue.max_jobs == 0 {
+                return Err(invalid("queue.max_jobs must be > 0"));
+            }
+            if queue.max_time_ms == 0 {
+                return Err(invalid("queue.max_time_ms must be > 0"));
+            }
+        }
+        if let Some(schedule) = &self.schedule {
+            if schedule.tick_interval_secs == 0 {
+                return Err(invalid("schedule.tick_interval_secs must be > 0"));
+            }
+            for cron in &schedule.crons {
+                if cron.split_whitespace().count() != 5 {
+                    return Err(invalid(format!(
+                        "schedule.crons entry `{cron}` must have five fields"
+                    )));
+                }
+            }
+        }
+        for (name, variable) in &self.variables {
+            if let VariableSpec::Detailed(binding) = variable
+                && binding.env.is_none()
+                && binding.default.is_none()
+            {
+                return Err(invalid(format!(
+                    "variables.{name} needs `env` or `default`"
                 )));
             }
         }
@@ -155,6 +211,10 @@ impl Manifest {
     pub fn json_schema() -> serde_json::Value {
         serde_json::to_value(schema_for!(Self)).expect("manifest schema serializes to JSON")
     }
+}
+
+fn invalid(message: impl Into<String>) -> ManifestError {
+    ManifestError::Validation(message.into())
 }
 
 /// `[app]` section.
@@ -198,9 +258,9 @@ pub struct BuildConfig {
     /// Default target used when `--target` is omitted.
     #[serde(default)]
     pub default_target: TargetKind,
-    /// Cargo build profile (`release` or `dev`).
-    #[serde(default = "default_profile")]
-    pub profile: String,
+    /// Cargo build profile.
+    #[serde(default)]
+    pub profile: BuildProfile,
     /// Optional custom build command override.
     #[serde(default)]
     pub command: Option<String>,
@@ -213,15 +273,22 @@ impl Default for BuildConfig {
     fn default() -> Self {
         Self {
             default_target: TargetKind::Wasi,
-            profile: default_profile(),
+            profile: BuildProfile::Release,
             command: None,
             watch: default_watch_paths(),
         }
     }
 }
 
-fn default_profile() -> String {
-    "release".into()
+/// Cargo build profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildProfile {
+    /// Optimized build.
+    #[default]
+    Release,
+    /// Unoptimized build with debug information.
+    Dev,
 }
 
 fn default_watch_paths() -> Vec<String> {
@@ -246,10 +313,11 @@ pub enum DatabaseDriver {
 pub enum TlsMode {
     /// No TLS (local development only).
     Disable,
-    /// Require TLS without hostname verification.
-    #[default]
+    /// Require TLS without certificate or hostname verification. An attacker on the network path
+    /// can impersonate the server.
     Require,
     /// Require TLS with full CA and hostname verification.
+    #[default]
     VerifyFull,
 }
 
@@ -418,18 +486,23 @@ fn default_crons() -> Vec<String> {
 pub enum VariableSpec {
     /// Static literal value.
     Literal(String),
-    /// Structured binding with optional host env source, secret flag, and default.
-    Detailed {
-        /// Host environment variable to read from.
-        #[serde(default)]
-        env: Option<String>,
-        /// Marks the value as a secret (excluded from logs and generated plaintext manifests).
-        #[serde(default)]
-        secret: bool,
-        /// Optional fallback value if the env var is unset.
-        #[serde(default)]
-        default: Option<String>,
-    },
+    /// Structured binding.
+    Detailed(VariableBinding),
+}
+
+/// A structured `[variables]` entry. It names a host environment variable, a default, or both.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VariableBinding {
+    /// Host environment variable to read from.
+    #[serde(default)]
+    pub env: Option<String>,
+    /// Marks the value as a secret (excluded from logs and generated plaintext manifests).
+    #[serde(default)]
+    pub secret: bool,
+    /// Optional fallback value if the env var is unset.
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 /// `[outbound]` network allow-list.
@@ -641,21 +714,76 @@ route_prefix = ""
 
     #[test]
     fn rejects_invalid_manifests() {
-        assert!(Manifest::from_toml_str("[app]\nname = \"\"\n").is_err());
-        assert!(Manifest::from_toml_str("[app]\nname = \"bad name!\"\n").is_err());
-        assert!(Manifest::from_toml_str("schema_version = 99\n[app]\nname = \"ok\"\n").is_err());
-        assert!(
-            Manifest::from_toml_str(
-                "[app]\nname = \"ok\"\n[storage]\ndefault_disk = \"missing\"\n"
-            )
-            .is_err()
-        );
-        assert!(
-            Manifest::from_toml_str("[app]\nname = \"ok\"\n[limits]\nmax_memory_mb = 0\n").is_err()
-        );
-        assert!(
-            Manifest::from_toml_str("[app]\nname = \"ok\"\nunknown_field = 1\n").is_err()
-        );
+        for (reason, body) in [
+            ("an empty name", "[app]\nname = \"\"\n"),
+            (
+                "a name with other characters",
+                "[app]\nname = \"bad name!\"\n",
+            ),
+            (
+                "an unknown schema version",
+                "schema_version = 99\n[app]\nname = \"ok\"\n",
+            ),
+            (
+                "an unknown field",
+                "[app]\nname = \"ok\"\nunknown_field = 1\n",
+            ),
+            (
+                "a missing default disk",
+                "[app]\nname = \"ok\"\n[storage]\ndefault_disk = \"missing\"\n",
+            ),
+            (
+                "no memory",
+                "[app]\nname = \"ok\"\n[limits]\nmax_memory_mb = 0\n",
+            ),
+            (
+                "no body",
+                "[app]\nname = \"ok\"\n[limits]\nmax_body_bytes = 0\n",
+            ),
+            (
+                "an unknown profile",
+                "[app]\nname = \"ok\"\n[build]\nprofile = \"bogus\"\n",
+            ),
+            (
+                "Postgres without a URL",
+                "[app]\nname = \"ok\"\n[database.default]\ndriver = \"postgres\"\n",
+            ),
+            (
+                "a cache on an undefined database",
+                "[app]\nname = \"ok\"\n[cache]\ndriver = \"database\"\nstore = \"nope\"\n",
+            ),
+            (
+                "a queue that takes no jobs",
+                "[app]\nname = \"ok\"\n[queue]\ndriver = \"database\"\nmax_jobs = 0\n",
+            ),
+            (
+                "a schedule that never ticks",
+                "[app]\nname = \"ok\"\n[schedule]\ntick_interval_secs = 0\n",
+            ),
+            (
+                "a malformed cron",
+                "[app]\nname = \"ok\"\n[schedule]\ncrons = [\"garbage\"]\n",
+            ),
+            (
+                "a misspelled variable key",
+                "[app]\nname = \"ok\"\n[variables]\nK = { envv = \"X\" }\n",
+            ),
+            (
+                "a variable with no source",
+                "[app]\nname = \"ok\"\n[variables]\nK = {}\n",
+            ),
+        ] {
+            assert!(Manifest::from_toml_str(body).is_err(), "accepted {reason}");
+        }
+    }
+
+    #[test]
+    fn database_tls_verifies_the_server_by_default() {
+        let manifest = Manifest::from_toml_str(
+            "[app]\nname = \"ok\"\n[database.default]\ndriver = \"postgres\"\nurl_env = \"DATABASE_URL\"\n",
+        )
+        .expect("parse");
+        assert_eq!(manifest.database["default"].tls, TlsMode::VerifyFull);
     }
 
     #[test]

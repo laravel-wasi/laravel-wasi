@@ -3,10 +3,28 @@
 //! This crate freezes the host/guest capability boundary (Wave 0, task W0-4) so Track A4
 //! (Spin/Workers adapters), Track C2 (`sqlx-wasi`), Track D (cache, storage, HTTP client),
 //! and Track E3 (Wasmtime host providers) can build in parallel without conflicts.
+//!
+//! # Obtaining a capability
+//!
+//! A target adapter implements [`Platform`], which hands out the capabilities by name. Framework
+//! code depends on `Arc<dyn Platform>` and never on a target's own types.
+//!
+//! # `Send` on every target
+//!
+//! Every trait here is `Send + Sync` and returns `Send` futures, so the framework is written once.
+//! Cloudflare Workers bindings (D1, KV, R2, `fetch`) are not `Send`; the Workers adapter wraps
+//! them in `worker::send::SendWrapper` and their futures in `worker::send::SendFuture`. That is
+//! sound because a Workers isolate runs on a single thread.
+//!
+//! # What [`Kv`] does not promise
+//!
+//! [`Kv`] is the lowest common denominator of Spin `key-value@2.0.0` and Cloudflare KV: no
+//! expiry, no atomic counters, no compare-and-swap. A cache driver stores the expiry inside the
+//! value. Counters, rate limits and locks go through [`Sql`], whose [`Sql::batch`] is atomic.
 
 pub mod fake;
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -99,14 +117,13 @@ pub trait Sql: Send + Sync + std::fmt::Debug {
     /// Executes a single parameterized SQL statement.
     async fn execute(&self, statement: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError>;
 
-    /// Executes a sequence of statements atomically as a batch where supported.
-    async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
-        let mut results = Vec::with_capacity(statements.len());
-        for stmt in statements {
-            results.push(self.execute(&stmt.sql, &stmt.params).await?);
-        }
-        Ok(results)
-    }
+    /// Executes `statements` in order as one transaction: either all of them take effect, or none
+    /// do and the first error is returned.
+    ///
+    /// This is the only transaction the capability offers, because Cloudflare D1 has no
+    /// interactive transactions. A provider that cannot make the batch atomic returns
+    /// [`SqlError::Unsupported`] and runs nothing.
+    async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,36 +139,33 @@ pub enum KvError {
     /// The guest is not permitted to access this store.
     #[error("access denied to key-value store: {0}")]
     AccessDenied(String),
-    /// Stored value is not a valid integer for atomic increment.
-    #[error("value for key `{0}` is not an integer")]
-    NotAnInteger(String),
     /// Transport or backend failure.
     #[error("key-value error: {0}")]
     Other(String),
 }
 
 /// Host key-value capability (Spin `key-value`, Cloudflare KV, host KV).
+///
+/// Values never expire and no operation is atomic across keys or readers; see the crate docs.
+/// Cloudflare KV is also eventually consistent, so a read may lag a write.
 #[async_trait]
 pub trait Kv: Send + Sync + std::fmt::Debug {
-    /// Fetches the raw value stored at `key`, or `None` if missing or expired.
+    /// Fetches the raw value stored at `key`, or `None` if missing.
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError>;
 
-    /// Writes `value` at `key` with an optional time-to-live.
-    async fn set(&self, key: &str, value: &[u8], ttl: Option<Duration>) -> Result<(), KvError>;
+    /// Writes `value` at `key`, replacing any existing value.
+    async fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError>;
 
     /// Deletes `key`. Deleting a missing key succeeds.
     async fn delete(&self, key: &str) -> Result<(), KvError>;
 
-    /// Returns `true` if `key` currently exists and is not expired.
+    /// Returns `true` if `key` currently exists.
     async fn exists(&self, key: &str) -> Result<bool, KvError> {
         Ok(self.get(key).await?.is_some())
     }
 
     /// Lists keys, optionally filtered by `prefix`.
     async fn keys(&self, prefix: Option<&str>) -> Result<Vec<String>, KvError>;
-
-    /// Atomically adds `delta` to an integer counter stored at `key`, initializing it to `0` if absent.
-    async fn increment(&self, key: &str, delta: i64) -> Result<i64, KvError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -249,8 +263,8 @@ pub struct HttpRequest {
     pub method: String,
     /// Full request URL including scheme and host.
     pub url: String,
-    /// Request headers (lowercase or canonical names).
-    pub headers: BTreeMap<String, String>,
+    /// Request headers in order. A name may repeat.
+    pub headers: Vec<(String, String)>,
     /// Request body bytes.
     pub body: Vec<u8>,
     /// Optional per-request timeout.
@@ -262,10 +276,29 @@ pub struct HttpRequest {
 pub struct HttpResponse {
     /// HTTP status code (e.g. 200).
     pub status: u16,
-    /// Response headers.
-    pub headers: BTreeMap<String, String>,
+    /// Response headers in order. A name may repeat, as `set-cookie` does.
+    pub headers: Vec<(String, String)>,
     /// Response body bytes.
     pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Returns the first value of the header `name`, compared without regard to case.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Returns every value of the header `name`, compared without regard to case.
+    pub fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Errors produced by an [`OutboundHttp`] capability provider.
@@ -341,4 +374,48 @@ pub trait Random: Send + Sync + std::fmt::Debug {
         self.fill_bytes(&mut buf)?;
         Ok(buf)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Platform
+// ---------------------------------------------------------------------------
+
+/// The capabilities of the target an application runs on, handed out by name.
+///
+/// Each target has one implementation: the Wasmtime host and Spin adapter (`runtime-wasi`), the
+/// Cloudflare Workers adapter (`runtime-workers`), the native adapter, and
+/// [`fake::MemoryPlatform`] in tests. Names are the binding names of `laravel.toml`.
+pub trait Platform: Send + Sync + std::fmt::Debug {
+    /// Opens the SQL database bound as `name` (`[database.<name>]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlError::NoSuchDatabase`] or [`SqlError::AccessDenied`] when it cannot be opened.
+    fn sql(&self, name: &str) -> Result<Arc<dyn Sql>, SqlError>;
+
+    /// Opens the key-value store labelled `label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KvError::NoSuchStore`] or [`KvError::AccessDenied`] when it cannot be opened.
+    fn kv(&self, label: &str) -> Result<Arc<dyn Kv>, KvError>;
+
+    /// Opens the blob bucket behind the disk `disk` (`[storage.disks.<disk>]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobError::NoSuchBucket`] or [`BlobError::AccessDenied`] when it cannot be opened.
+    fn blob(&self, disk: &str) -> Result<Arc<dyn Blob>, BlobError>;
+
+    /// The application's configuration and secret variables.
+    fn variables(&self) -> Arc<dyn Variables>;
+
+    /// The outbound HTTP client.
+    fn http(&self) -> Arc<dyn OutboundHttp>;
+
+    /// The wall and monotonic clocks.
+    fn clock(&self) -> Arc<dyn Clock>;
+
+    /// The cryptographically secure random source.
+    fn random(&self) -> Arc<dyn Random>;
 }

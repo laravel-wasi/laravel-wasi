@@ -12,7 +12,7 @@ use async_trait::async_trait;
 
 use crate::{
     Blob, BlobError, BlobMetadata, BlobObject, Clock, HttpError, HttpRequest, HttpResponse, Kv, KvError, OutboundHttp,
-    Random, RandomError, Sql, SqlError, SqlQueryResult, SqlStatement, SqlValue, Variables, VariablesError,
+    Platform, Random, RandomError, Sql, SqlError, SqlQueryResult, SqlStatement, SqlValue, Variables, VariablesError,
 };
 
 // ---------------------------------------------------------------------------
@@ -65,74 +65,45 @@ impl Sql for MemorySql {
             None => Ok(SqlQueryResult::empty()),
         }
     }
+
+    async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
+        let mut results = Vec::with_capacity(statements.len());
+        for statement in statements {
+            results.push(self.execute(&statement.sql, &statement.params).await?);
+        }
+        Ok(results)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // MemoryKv
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-struct KvEntry {
-    value: Vec<u8>,
-    expires_at_ms: Option<u64>,
-}
-
-/// In-memory fake [`Kv`] with optional TTL support driven by a [`Clock`].
-#[derive(Debug)]
+/// In-memory fake [`Kv`] store.
+#[derive(Debug, Default)]
 pub struct MemoryKv {
-    entries: Mutex<BTreeMap<String, KvEntry>>,
-    clock: Arc<dyn Clock>,
-}
-
-impl Default for MemoryKv {
-    fn default() -> Self {
-        Self::new(Arc::new(FixedClock::new(0)))
-    }
+    entries: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl MemoryKv {
-    /// Creates a new [`MemoryKv`] backed by the provided [`Clock`] for TTL checks.
+    /// Creates an empty [`MemoryKv`] store.
     #[must_use]
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self {
-            entries: Mutex::new(BTreeMap::new()),
-            clock,
-        }
-    }
-
-    fn is_expired(&self, entry: &KvEntry) -> bool {
-        entry
-            .expires_at_ms
-            .is_some_and(|exp| self.clock.monotonic_millis() >= exp)
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
 #[async_trait]
 impl Kv for MemoryKv {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
-        let mut entries = self.entries.lock().expect("lock kv");
-        if let Some(entry) = entries.get(key) {
-            if self.is_expired(entry) {
-                entries.remove(key);
-                return Ok(None);
-            }
-            return Ok(Some(entry.value.clone()));
-        }
-        Ok(None)
+        Ok(self.entries.lock().expect("lock kv").get(key).cloned())
     }
 
-    async fn set(&self, key: &str, value: &[u8], ttl: Option<Duration>) -> Result<(), KvError> {
-        let expires_at_ms = ttl.map(|d| {
-            let add = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-            self.clock.monotonic_millis().saturating_add(add)
-        });
-        self.entries.lock().expect("lock kv").insert(
-            key.to_owned(),
-            KvEntry {
-                value: value.to_vec(),
-                expires_at_ms,
-            },
-        );
+    async fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError> {
+        self.entries
+            .lock()
+            .expect("lock kv")
+            .insert(key.to_owned(), value.to_vec());
         Ok(())
     }
 
@@ -142,35 +113,14 @@ impl Kv for MemoryKv {
     }
 
     async fn keys(&self, prefix: Option<&str>) -> Result<Vec<String>, KvError> {
-        let mut entries = self.entries.lock().expect("lock kv");
-        let now = self.clock.monotonic_millis();
-        entries.retain(|_, v| v.expires_at_ms.is_none_or(|exp| now < exp));
-        Ok(entries
+        Ok(self
+            .entries
+            .lock()
+            .expect("lock kv")
             .keys()
-            .filter(|k| prefix.is_none_or(|p| k.starts_with(p)))
+            .filter(|key| prefix.is_none_or(|prefix| key.starts_with(prefix)))
             .cloned()
             .collect())
-    }
-
-    async fn increment(&self, key: &str, delta: i64) -> Result<i64, KvError> {
-        let mut entries = self.entries.lock().expect("lock kv");
-        let current = match entries.get(key) {
-            Some(entry) if !self.is_expired(entry) => {
-                let text = std::str::from_utf8(&entry.value).map_err(|_| KvError::NotAnInteger(key.to_owned()))?;
-                text.parse::<i64>()
-                    .map_err(|_| KvError::NotAnInteger(key.to_owned()))?
-            }
-            _ => 0,
-        };
-        let next = current.saturating_add(delta);
-        entries.insert(
-            key.to_owned(),
-            KvEntry {
-                value: next.to_string().into_bytes(),
-                expires_at_ms: None,
-            },
-        );
-        Ok(next)
     }
 }
 
@@ -192,6 +142,14 @@ impl MemoryBlob {
     }
 }
 
+fn etag_of(data: &[u8]) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    format!("mem-{:016x}", hasher.finish())
+}
+
 #[async_trait]
 impl Blob for MemoryBlob {
     async fn get(&self, key: &str) -> Result<Option<BlobObject>, BlobError> {
@@ -203,7 +161,7 @@ impl Blob for MemoryBlob {
             key: key.to_owned(),
             size: u64::try_from(data.len()).unwrap_or(u64::MAX),
             content_type,
-            etag: Some(format!("mem-{}", data.len())),
+            etag: Some(etag_of(&data)),
         };
         let object = BlobObject {
             metadata: metadata.clone(),
@@ -262,10 +220,7 @@ impl MemoryVariables {
     ///
     /// Panics if the internal mutex is poisoned.
     pub fn set(&self, name: impl Into<String>, value: impl Into<String>) {
-        self.values
-            .lock()
-            .expect("lock vars")
-            .insert(name.into(), value.into());
+        self.values.lock().expect("lock vars").insert(name.into(), value.into());
     }
 }
 
@@ -324,7 +279,7 @@ impl OutboundHttp for MemoryHttp {
             Some(result) => result,
             None => Ok(HttpResponse {
                 status: 200,
-                headers: BTreeMap::new(),
+                headers: Vec::new(),
                 body: Vec::new(),
             }),
         }
@@ -377,7 +332,7 @@ impl Clock for FixedClock {
 /// Deterministic pseudo-random [`Random`] fake for repeatable tests (not cryptographic).
 #[derive(Debug)]
 pub struct SeededRandom {
-    state: AtomicU64,
+    state: Mutex<u64>,
 }
 
 impl SeededRandom {
@@ -385,17 +340,18 @@ impl SeededRandom {
     #[must_use]
     pub fn new(seed: u64) -> Self {
         Self {
-            state: AtomicU64::new(if seed == 0 { 1 } else { seed }),
+            state: Mutex::new(if seed == 0 { 1 } else { seed }),
         }
     }
 
     fn next_u64(&self) -> u64 {
-        let mut x = self.state.load(Ordering::SeqCst);
         // xorshift64*
+        let mut state = self.state.lock().expect("lock random");
+        let mut x = *state;
         x ^= x >> 12;
         x ^= x << 25;
         x ^= x >> 27;
-        self.state.store(x, Ordering::SeqCst);
+        *state = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 }
@@ -407,6 +363,114 @@ impl Random for SeededRandom {
             chunk.copy_from_slice(&bytes[..chunk.len()]);
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MemoryPlatform
+// ---------------------------------------------------------------------------
+
+/// In-memory fake [`Platform`]. Databases, stores and disks exist once they are added.
+#[derive(Debug)]
+pub struct MemoryPlatform {
+    sql: Mutex<BTreeMap<String, Arc<MemorySql>>>,
+    kv: Mutex<BTreeMap<String, Arc<MemoryKv>>>,
+    blob: Mutex<BTreeMap<String, Arc<MemoryBlob>>>,
+    /// The platform's variables.
+    pub variables: Arc<MemoryVariables>,
+    /// The platform's outbound HTTP fake.
+    pub http: Arc<MemoryHttp>,
+    /// The platform's clock.
+    pub clock: Arc<FixedClock>,
+    /// The platform's random source.
+    pub random: Arc<SeededRandom>,
+}
+
+impl Default for MemoryPlatform {
+    fn default() -> Self {
+        Self {
+            sql: Mutex::default(),
+            kv: Mutex::default(),
+            blob: Mutex::default(),
+            variables: Arc::default(),
+            http: Arc::default(),
+            clock: Arc::new(FixedClock::new(0)),
+            random: Arc::new(SeededRandom::new(1)),
+        }
+    }
+}
+
+impl MemoryPlatform {
+    /// Creates a platform with no databases, stores or disks.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds, or returns, the database bound as `name`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn add_sql(&self, name: &str) -> Arc<MemorySql> {
+        Arc::clone(self.sql.lock().expect("lock sql").entry(name.to_owned()).or_default())
+    }
+
+    /// Adds, or returns, the key-value store labelled `label`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn add_kv(&self, label: &str) -> Arc<MemoryKv> {
+        Arc::clone(self.kv.lock().expect("lock kv").entry(label.to_owned()).or_default())
+    }
+
+    /// Adds, or returns, the blob bucket behind the disk `disk`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn add_blob(&self, disk: &str) -> Arc<MemoryBlob> {
+        Arc::clone(self.blob.lock().expect("lock blob").entry(disk.to_owned()).or_default())
+    }
+}
+
+impl Platform for MemoryPlatform {
+    fn sql(&self, name: &str) -> Result<Arc<dyn Sql>, SqlError> {
+        match self.sql.lock().expect("lock sql").get(name) {
+            Some(sql) => Ok(Arc::clone(sql) as Arc<dyn Sql>),
+            None => Err(SqlError::NoSuchDatabase(name.to_owned())),
+        }
+    }
+
+    fn kv(&self, label: &str) -> Result<Arc<dyn Kv>, KvError> {
+        match self.kv.lock().expect("lock kv").get(label) {
+            Some(kv) => Ok(Arc::clone(kv) as Arc<dyn Kv>),
+            None => Err(KvError::NoSuchStore(label.to_owned())),
+        }
+    }
+
+    fn blob(&self, disk: &str) -> Result<Arc<dyn Blob>, BlobError> {
+        match self.blob.lock().expect("lock blob").get(disk) {
+            Some(blob) => Ok(Arc::clone(blob) as Arc<dyn Blob>),
+            None => Err(BlobError::NoSuchBucket(disk.to_owned())),
+        }
+    }
+
+    fn variables(&self) -> Arc<dyn Variables> {
+        Arc::clone(&self.variables) as Arc<dyn Variables>
+    }
+
+    fn http(&self) -> Arc<dyn OutboundHttp> {
+        Arc::clone(&self.http) as Arc<dyn OutboundHttp>
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock) as Arc<dyn Clock>
+    }
+
+    fn random(&self) -> Arc<dyn Random> {
+        Arc::clone(&self.random) as Arc<dyn Random>
     }
 }
 
@@ -427,7 +491,10 @@ mod tests {
             last_insert_rowid: None,
         }));
         let res = sql
-            .execute("SELECT id FROM users WHERE email = ?", &[SqlValue::Text("a@b.c".into())])
+            .execute(
+                "SELECT id FROM users WHERE email = ?",
+                &[SqlValue::Text("a@b.c".into())],
+            )
             .await
             .unwrap();
         assert_eq!(res.rows.len(), 1);
@@ -451,24 +518,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_kv_supports_ttl_prefix_and_increment() {
-        let clock = Arc::new(FixedClock::new(1_700_000_000_000));
-        let kv = MemoryKv::new(clock.clone());
+    async fn memory_kv_supports_prefix_listing_and_delete() {
+        let kv = MemoryKv::new();
 
-        kv.set("app:a", b"hello", Some(Duration::from_secs(10))).await.unwrap();
-        kv.set("other:b", b"world", None).await.unwrap();
+        kv.set("app:a", b"hello").await.unwrap();
+        kv.set("other:b", b"world").await.unwrap();
         assert_eq!(kv.get("app:a").await.unwrap(), Some(b"hello".to_vec()));
         assert_eq!(kv.keys(Some("app:")).await.unwrap(), vec!["app:a"]);
+        assert!(kv.exists("other:b").await.unwrap());
 
-        clock.advance(Duration::from_secs(11));
+        kv.delete("app:a").await.unwrap();
         assert_eq!(kv.get("app:a").await.unwrap(), None);
         assert!(!kv.exists("app:a").await.unwrap());
+    }
 
-        assert_eq!(kv.increment("hits", 1).await.unwrap(), 1);
-        assert_eq!(kv.increment("hits", 4).await.unwrap(), 5);
-        assert_eq!(kv.increment("hits", -2).await.unwrap(), 3);
-        kv.delete("hits").await.unwrap();
-        assert_eq!(kv.get("hits").await.unwrap(), None);
+    #[tokio::test]
+    async fn memory_platform_hands_out_capabilities_by_name() {
+        let platform = MemoryPlatform::new();
+        assert_eq!(
+            platform.sql("default").unwrap_err(),
+            SqlError::NoSuchDatabase("default".into())
+        );
+        assert_eq!(
+            platform.kv("default").unwrap_err(),
+            KvError::NoSuchStore("default".into())
+        );
+        assert_eq!(
+            platform.blob("uploads").unwrap_err(),
+            BlobError::NoSuchBucket("uploads".into())
+        );
+
+        let kv = platform.add_kv("default");
+        platform.kv("default").unwrap().set("k", b"v").await.unwrap();
+        assert_eq!(kv.get("k").await.unwrap(), Some(b"v".to_vec()));
+
+        platform.add_sql("default");
+        platform.add_blob("uploads");
+        assert!(platform.sql("default").is_ok());
+        assert!(platform.blob("uploads").is_ok());
+
+        platform.variables.set("APP_ENV", "testing");
+        assert_eq!(platform.variables().get("APP_ENV").unwrap(), Some("testing".into()));
+        platform.clock.advance(Duration::from_secs(1));
+        assert_eq!(platform.clock().now_unix_millis(), 1_000);
+        assert_eq!(platform.random().bytes(8).unwrap().len(), 8);
     }
 
     #[tokio::test]
@@ -501,20 +594,22 @@ mod tests {
         let http = MemoryHttp::new();
         http.push_response(Ok(HttpResponse {
             status: 201,
-            headers: BTreeMap::new(),
+            headers: vec![("Set-Cookie".into(), "a=1".into()), ("set-cookie".into(), "b=2".into())],
             body: b"created".to_vec(),
         }));
         let res = http
             .send(HttpRequest {
                 method: "POST".into(),
                 url: "https://example.test/items".into(),
-                headers: BTreeMap::new(),
+                headers: Vec::new(),
                 body: b"{}".to_vec(),
                 timeout: Some(Duration::from_secs(5)),
             })
             .await
             .unwrap();
         assert_eq!(res.status, 201);
+        assert_eq!(res.header("set-cookie"), Some("a=1"));
+        assert_eq!(res.headers("SET-COOKIE").collect::<Vec<_>>(), ["a=1", "b=2"]);
         assert_eq!(http.recorded().len(), 1);
     }
 

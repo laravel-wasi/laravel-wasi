@@ -185,7 +185,7 @@ Collision rules:
 | W0-1 | Import `laravel/rust-framework` 0.1.5 into `framework/` with history note, licence and an `UPSTREAM.md` sync procedure. Native build and upstream test suites pass unchanged. | `cargo test` in `framework/` matches upstream results. |
 | W0-2 | Cargo feature and cfg scheme: `runtime-native` (default), `runtime-wasi`, `runtime-workers`; `database-wasi`; target-specific dependency tables; pinned toolchain and wasi-sdk in `rust-toolchain.toml` and a `just setup`. | `cargo check` for all three modes runs in CI (failures allowed, listed in a baseline file). |
 | W0-3 | `laravel_rt` API signatures (no bodies beyond native). | Doc-tested signatures merged; every later task codes against them. |
-| W0-4 | `laravel_platform` capability traits: `Sql`, `Kv`, `Blob`, `Variables`, `OutboundHttp`, `Clock`, `Random`, with error types. | Traits merged with an in-memory fake for each. |
+| W0-4 | `laravel_platform` capability traits: `Sql`, `Kv`, `Blob`, `Variables`, `OutboundHttp`, `Clock`, `Random`, with error types, obtained by name from the `Platform` trait. `Kv` has no expiry and no atomic operations; `Sql::batch` is the atomic primitive. | Traits merged with an in-memory fake for each. |
 | W0-5 | `wit/` world for the `wasi` target (Spin interfaces chosen and version-pinned) and the reserved routes `/__laravel/{console,queue/work,schedule/run,health}` with their signing scheme. | Written spec in `docs/contracts.md`. |
 | W0-6 | `laravel.toml` schema (serde structs + JSON schema) in a small shared crate used by CLI and host. | Schema crate merged with round-trip tests. |
 | W0-7 | CI skeleton: per-crate jobs, three-target matrix, baseline-of-known-failures file so each track can turn its own lines green. | Pipeline green on main. |
@@ -231,7 +231,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 
 | ID | Goal | Owns | Needs | Done when | Days |
 |---|---|---|---|---|---|
-| D1 | Cache and rate limiting: database and KV stores, atomic increment and locks. | `crates/cache` | A2, A4, C2 | Upstream cache tests pass on wasm; rate-limit conformance passes on all targets. | 3–4 |
+| D1 | Cache and rate limiting: database and KV stores. Counters, rate limits and locks use SQL on every target, because `Kv` is not atomic; the KV store holds plain cache values with the expiry inside the value. | `crates/cache` | A2, A4, C2 | Upstream cache tests pass on wasm; rate-limit conformance passes on all targets. | 3–4 |
 | D2 | Queue: database driver on wasm, tick-based worker on `/__laravel/queue/work`, retries, failed jobs; Workers Queues driver. | `crates/queue` | C2, A1 | `tests/suite_queue.rs` passes on wasm; a dispatched job runs on host, Spin and workerd. | 4–6 |
 | D3 | Scheduler tick on `/__laravel/schedule/run` with overlap locks. | `crates/schedule` | D1 | A scheduled closure fires once per minute under the host cron trigger and a Workers Cron trigger. | 2–3 |
 | D4 | Mail and notifications over HTTP APIs (log, Resend, SES HTTP); SMTP stays native-only. | `crates/notifications` | D6 | Mail fake tests pass on wasm; a real send works against a mock HTTP server. | 2–3 |

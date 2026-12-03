@@ -1,0 +1,19 @@
+[package]
+name = "laravel-wasi-wit-check"
+description = "Proves the frozen WIT world in wit/ resolves."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+wit-parser = "0.230"
+indexmap = "2"
+
+[lints]
+workspace = true
