@@ -1,6 +1,6 @@
 # laravel-wasi: build plan (v3, after verification)
 
-Snapshot: 2026-12-03. v3 adds the verification run in section 2.1 and the changes it forced (marked **v3**). Supersedes the first plan (kept at `docs/PLAN-v1-research.md` for its runtime and cloud background).
+Snapshot: 2026-12-03. v3 adds the verification run in section 2.1 and the changes it forced (marked **v3**).
 No framework code has been written. Everything under "Evidence" was run on a Linux x86-64 box on this date; everything else is design and is marked as such.
 
 Pinned inputs: `laravel/rust-framework` 0.1.5 (`8e5cd9b`), `laravel/rust` (`53c0ea1`), rustc 1.100.1, Wasmtime 51.0.0, Spin 4.3.0, wrangler 4.170.0 / `worker` 0.9, wasi-sdk 25, `wstd`/`wstd-axum` 0.6.8, sqlx 0.9.1, tokio 1.54.1, inventory 0.3, Wasmer 7.5.0, wasix-org/rust `v2026-09-18.1+rust-1.97`.
