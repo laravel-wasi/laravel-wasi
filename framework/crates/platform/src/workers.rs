@@ -7,7 +7,7 @@
 //! | [`Blob`] | an R2 bucket binding |
 //! | [`Variables`] | the Worker's variables and secrets |
 //! | [`OutboundHttp`] | `fetch` |
-//! | [`Clock`](crate::Clock), [`Random`](crate::Random) | `Date.now()`, `crypto.getRandomValues` |
+//! | [`Clock`], [`Random`] | `Date.now()`, `crypto.getRandomValues` |
 //!
 //! Bindings are JavaScript objects, which are not `Send`. Each is held in a
 //! [`SendWrapper`] and each call's future in a [`SendFuture`], which is sound because an isolate
@@ -20,6 +20,12 @@
 //! - Rows come back keyed by column name, so two columns of one name in a result keep only the
 //!   last, and a result without rows has no column names.
 //! - [`Sql::batch`] is D1's `batch`, which is a transaction. There is no interactive transaction.
+//!
+//! # What Workers KV changes
+//!
+//! A deployed KV namespace is eventually consistent: a write can take up to a minute to be read
+//! elsewhere, and [`Kv::keys`] can lag behind it. Anything that must be read back at once belongs
+//! in [`Sql`].
 
 use std::fmt;
 use std::sync::Arc;

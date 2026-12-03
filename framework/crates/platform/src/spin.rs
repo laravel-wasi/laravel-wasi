@@ -6,9 +6,16 @@
 //! | [`Sql`] | `fermyon:spin/sqlite` |
 //! | [`Kv`] | `fermyon:spin/key-value` |
 //! | [`Variables`] | `fermyon:spin/variables` |
-//! | [`Clock`](crate::Clock), [`Random`](crate::Random) | `wasi:clocks`, `wasi:random` |
+//! | [`Clock`], [`Random`] | `wasi:clocks`, `wasi:random` |
 //! | [`Blob`] | nothing: the world has no blob interface, so every disk is [`BlobError::NoSuchBucket`] |
 //! | [`OutboundHttp`] | nothing yet: every request is [`HttpError::Transport`] until the HTTP client lands |
+//!
+//! # What Spin's SQLite interface changes
+//!
+//! The interface reports neither the rows a statement changed nor the last row id, so after a
+//! statement that returns no columns the adapter asks SQLite for both. They are right after an
+//! `INSERT`, `UPDATE` or `DELETE`; after any other statement, such as `CREATE TABLE`, they are
+//! still those of the last one that changed rows, and a statement with `RETURNING` reports none.
 
 use std::sync::Arc;
 
