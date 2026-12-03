@@ -62,14 +62,21 @@ Evidence classes: **cloud** = real deployment, **local** = ran in the real runti
 | V4d | WCGI package (`runner = "wcgi"`) | local | `Unable to find a runner that supports .../runner/wcgi` in Wasmer 7.5.0. |
 | V4e | WASIX build (`cargo +wasix`, target `wasm32-wasmer-wasi`, rustc 1.97.1-dev): `std::net::TcpListener` + axum `Router` via `oneshot` + Tokio runtime + `spawn_blocking` + `std::thread` + inventory; `wasmer run --net` | local | **Works**: HTTP 200 in about 23 ms, 404 for unknown routes. Two blockers for the framework: `getrandom` 0.4 fails to compile on this target (`Unknown version of WASI`), which takes `bcrypt` with it, and the toolchain is rustc 1.97 while the framework declares `rust-version = 1.99`. Tokio `net` on WASIX was not tested. |
 | V5a | `wrangler deploy --temporary` of the Workers spike (519 KiB upload, 167 KiB gzip, startup 4 ms) to a throwaway Cloudflare preview account | **cloud** | Served from `cfspike.congruous-tarantula.workers.dev` (`cf-ray ...-PDX`): `/inv` 200 in 0.12 s, JS-timer route 200 in 0.15 s, the bare-Tokio route returned Cloudflare error 1101 as in V1c. The account expires unless claimed within 60 minutes; nothing to clean up. No bindings (D1, KV, R2) were exercised. |
-| V5b | AWS, GCP, Azure, Fermyon Cloud | not run | No credentials on this box (`aws sts get-caller-identity`: none; no `gcloud`, `az`). Still unverified. |
+| V5b | Fermyon Cloud | not run, by decision | The project owner accepts the Spin CLI runs (E6, V1b, V3c) as the proof for Fermyon. |
+| V5c | Cloudflare bindings in local workerd (wrangler 4.170.0): D1 `exec`, bound insert, 2-statement `batch`, `first`; KV put/get; R2 put/get | **emulator** | **Works.** `{"d1_batch":2,"d1_rows":{"c":3},"kv":"v1","r2":"hello"}`, HTTP 200, state kept between requests. The bindings were called from the fetch entry, not from inside an axum handler, so the `Send` gap (B3) is still open. |
+| V5d | AWS Lambda: container with `aws-lambda-rie` (Runtime Interface Emulator) + AWS Lambda Web Adapter 0.9.1 + `wasmtime serve` running the wasi component; API Gateway v2 event POSTed to the invoke endpoint | **emulator** | **Works.** `statusCode: 200` with the app's JSON body; init 187 ms, invoke 1.3 ms. |
+| V5e | Google Cloud Run / Cloud Functions gen2 contract: Debian slim container, `wasmtime serve` on `0.0.0.0:$PORT` with `PORT=9090` | **emulator** (plain Docker) | **Works.** HTTP 200 on `/inv` and the Tokio route. |
+| V5f | Azure Functions Core Tools 4.17.0, custom handler with `enableForwardingHttpRequest`, catch-all route, `wasmtime serve` on `FUNCTIONS_CUSTOMHANDLER_PORT` | **emulator** | **Works.** HTTP 200 on `/inv` and the Tokio route, 404 passed through for unknown paths. |
+| V5g | EC2 | covered | EC2 is a Linux VM; the local `wasmtime serve` and Spin runs are the same thing. |
+
+V5c–V5f prove packaging and the request path only. Account limits, IAM, real cold starts, managed databases and billing behaviour are not covered by an emulator.
 
 Still not verified:
 - TLS to Postgres from the guest (`rustls` + `ring` compile with wasi-sdk; no handshake was run).
 - wstd I/O (outbound HTTP, streaming bodies) while the request is inside `RT.block_on`. V1b blocks wstd's reactor for the duration of the handler.
 - SQLx MySQL on wasi. Tokio `fs` at run time on wasi.
 - Tokio `net` and `getrandom` on WASIX.
-- Cloudflare bindings (D1, KV, R2, Queues) in a real account, and every non-Cloudflare cloud.
+- Cloudflare Queues and Cron; bindings from inside axum handlers; any non-Cloudflare cloud on a real account (emulator only, V5d–V5f).
 - Per-request boot cost. V3c confirms a new instance per request on `wasmtime serve` and Spin.
 
 
@@ -153,9 +160,10 @@ Collision rules:
 | Wasmtime (`wasmtime serve`) | `wasi` component; Postgres directly with `-S inherit-network` (V3c); KV and blob still need our host or Spin | HTTP + Postgres proven locally (E5, V3c) |
 | Spin / Fermyon / SpinKube | `wasi` component + generated `spin.toml` | HTTP + Postgres proven locally (E6, V3c); no Fermyon Cloud run |
 | Cloudflare Workers | `workers` build + generated `wrangler.toml` (D1, KV, R2, Queues, Cron) | HTTP proven on real Cloudflare (V5a); bindings untested |
-| EC2 | `laravel-wasi` host binary + component under systemd or OCI; or the native build | design |
-| Google Cloud Run, Cloud Functions gen2 | OCI image with host + component, listening on `$PORT` | design |
-| Azure Functions | custom handler: host binary listening on `FUNCTIONS_CUSTOMHANDLER_PORT` | design |
+| EC2 | `laravel-wasi` host binary + component under systemd or OCI; or the native build | same as the local Wasmtime and Spin runs |
+| Google Cloud Run, Cloud Functions gen2 | OCI image with host + component, listening on `$PORT` | container contract proven in Docker with `wasmtime serve` (V5e) |
+| AWS Lambda | OCI image with host + component behind AWS Lambda Web Adapter | proven in the Lambda runtime emulator (V5d) |
+| Azure Functions | custom handler: host binary listening on `FUNCTIONS_CUSTOMHANDLER_PORT` | proven in Azure Functions Core Tools with `wasmtime serve` (V5f) |
 | Wasmer / WASIX | not the `wasi` artifact (V4b); separate WASIX build and port (G-W) | HTTP spike proven locally (V4e); framework does not build there yet |
 
 ## 5. Wave 0: contracts to freeze before parallel work (one owner, serial)
@@ -247,7 +255,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 | G-W | Wasmer/WASIX port, only if D-6 asks for it: fourth artifact (`wasm32-wasmer-wasi`), socket entry point, `getrandom` backend, framework building on the WASIX toolchain (currently rustc 1.97 vs required 1.99), Tokio `net` check. | Conformance app serves under `wasmer run --net`, or a written no with the blocking crate list. | 6–10 |
 | G1 | Cold start and boot cost: pre-initialisation, instance reuse, size budget. | p50/p95 numbers per target recorded; budget enforced in CI. | 3–4 |
 | G2 | Security review: cookies, CSRF, reserved-route signing, outbound allow-list, limits. | Findings fixed or listed. | 3–4 |
-| G3 | Real cloud smoke with bindings: Cloudflare (HTTP already passed, V5a), Fermyon/Spin, EC2, Cloud Run, Azure Functions. Needs accounts and credentials from the project owner. | Starter deployed and exercised once on each; results in the support matrix. | 4–6 |
+| G3 | Deploy smoke in CI on emulators: workerd with D1/KV/R2, Lambda RIE + Web Adapter, Cloud Run container contract, Azure Functions Core Tools, Spin CLI (all passed for the spike, V5c–V5f). A real-account run per cloud is optional and needs credentials from the project owner. | Starter deployed and exercised once on each; results in the support matrix. | 4–6 |
 | G4 | Upstream sync rehearsal: merge the next `laravel/rust-framework` release. | Merge completes with conflicts only in files listed in `UPSTREAM.md`. | 2–3 |
 
 ### Dependency order
