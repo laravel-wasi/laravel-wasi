@@ -17,10 +17,14 @@ name = "laravel"
 doc = false
 
 [features]
+runtime-native = []
+runtime-wasi = []
+runtime-workers = []
 database = ["dep:sqlx"]
 database-mysql = ["database", "sqlx/mysql"]
 database-postgres = ["database", "sqlx/postgres"]
 database-sqlite = ["database", "sqlx/sqlite"]
+database-wasi = ["database"]
 inertia = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
@@ -69,6 +73,12 @@ ulid.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 bcrypt.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["fs", "net", "process", "rt-multi-thread", "signal"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
