@@ -1,0 +1,58 @@
+[package]
+name = "laravel-rust-client"
+description = "Internal crate of Laravel for Rust: the HTTP client. Depend on `laravel-rust` instead"
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+opentelemetry = ["laravel_core/opentelemetry"]
+
+[dependencies]
+laravel_core.workspace = true
+inventory.workspace = true
+rustls.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jiff.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry"] }
+async-trait.workspace = true
+axum = { workspace = true, features = ["multipart"] }
+hex.workspace = true
+hmac.workspace = true
+rstest.workspace = true
+serde_urlencoded.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

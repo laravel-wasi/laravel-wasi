@@ -1,0 +1,34 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+wasi_sdk_dir := env_var_or_default("WASI_SDK_PATH", justfile_directory() / ".wasi-sdk")
+
+default:
+    @just --list
+
+# Install pinned Rust targets and wasi-sdk 25 (for ring/C deps on wasm32-wasip2).
+setup:
+    rustup target add wasm32-wasip2 wasm32-unknown-unknown
+    WASI_SDK_PATH="{{wasi_sdk_dir}}" ./scripts/install-wasi-sdk.sh
+    @echo "Setup complete."
+    @echo "  rustc:    $(rustc --version)"
+    @echo "  wasi-sdk: {{wasi_sdk_dir}}/bin/clang"
+
+# Run native tests across the root workspace and framework/.
+test-native:
+    cargo test --workspace
+    cd framework && cargo test --workspace --lib --bins
+    cd framework && cargo test --features database-sqlite
+
+# Run the contract tests: manifest, WIT world, laravel_rt and laravel_platform.
+test-contracts:
+    cargo test --workspace
+    cd framework && cargo test -p laravel-wasi-rt -p laravel-wasi-platform
+
+# Check all three target modes against ci/target-baseline.json.
+check-targets:
+    WASI_SDK_PATH="{{wasi_sdk_dir}}" ./scripts/check-targets.sh
+
+# Check formatting across both workspaces.
+fmt-check:
+    cargo fmt --all -- --check
+    cd framework && cargo fmt --all -- --check

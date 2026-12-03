@@ -1,0 +1,51 @@
+[package]
+name = "laravel-rust-reverb"
+description = "Internal crate of Laravel for Rust: the Reverb WebSocket server that `reverb:start` runs. Depend on `laravel-rust` instead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+# Only the tests read these certificates and their private key.
+exclude = ["/src/reverb/testdata"]
+
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+
+[dependencies]
+laravel_core.workspace = true
+laravel_console.workspace = true
+axum = { workspace = true, features = ["ws"] }
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+indexmap.workspace = true
+md-5.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry", "reverb"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

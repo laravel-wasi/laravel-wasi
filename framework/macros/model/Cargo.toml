@@ -1,0 +1,32 @@
+[package]
+name = "laravel-rust-model-macros"
+description = "Laravel for Rust's procedural macros for models, re-exported by `laravel-rust`"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+## `#[model(searchable)]` and the `#[search]` marks.
+search = []
+
+[dependencies]
+pluralizer.workspace = true
+laravel-rust-macro-support.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["clone-impls"] }
+
+[dev-dependencies]
+laravel-rust-macro-support = { path = "../support", features = ["span-locations"] }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

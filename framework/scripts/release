@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Publishes every crate of the framework to crates.io at one version.
+
+    scripts/release 0.1.1
+
+Run it after `cargo login`, from a clean checkout. The versions of `inertia-laravel-rust` and `laravel-vite-rust`
+that the framework requires must already be on crates.io.
+
+The script sets `[workspace.package] version` in `Cargo.toml` and requires each of the framework's crates at exactly
+that version from the others, because they use each other's internals. It commits the change, if there is one, and
+publishes the crates with `cargo publish`, each after the crates it depends on. Push the commit afterwards.
+
+A crate that is already on crates.io at the version is skipped, so running the script again after it stops continues
+where it left off. Run it again from the same commit. When crates.io rate-limits a publish, the script waits until the
+time crates.io gives and tries again. The first versions of new crates are limited to 5 at once and then 1 every 10
+minutes, and new versions of existing crates to 30 at once and then 1 a minute.
+"""
+
+import email.utils
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VERSION = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?")
+# crates.io's message ends with "Please try again after Sun, 29 Nov 2026 15:25:00 GMT ...".
+RATE_LIMITED = re.compile(r"try again after\s+(\w{3}, \d{1,2} \w{3} \d{4} \d{2}:\d{2}:\d{2})\s+GMT")
+# Cargo checks the index before it packages a crate: "crate laravel-rust-core@0.1.0 already exists on crates.io index".
+PUBLISHED = re.compile(r"already exists on")
+# Cargo waits for a crate it published to reach the index, but only for a minute. The next crate that needs it then
+# fails to find it until the index catches up.
+NOT_IN_INDEX = re.compile(
+    r"no matching package named `laravel-rust|failed to select a version for the requirement `laravel-rust"
+)
+
+
+def main():
+    if len(sys.argv) != 2 or not VERSION.fullmatch(sys.argv[1]):
+        sys.exit("Usage: scripts/release <version>, such as scripts/release 0.1.1")
+    version = sys.argv[1]
+    if git("status", "--porcelain"):
+        sys.exit("Commit or stash the changes in this checkout first, so the crates are published from a commit.")
+
+    set_version(version)
+    crates = publish_order(version)
+    if git("status", "--porcelain"):
+        git("commit", "--quiet", "--all", "--message", f"Release {version}")
+        print(f"Committed the version change as `Release {version}`. Push it after the release.")
+
+    print(f"Publishing {len(crates)} crates at {version}: {', '.join(name for name, _ in crates)}", flush=True)
+    for number, (name, features) in enumerate(crates, 1):
+        publish(name, features, version, f"[{number}/{len(crates)}]")
+    print(f"Every crate of the framework is on crates.io at {version}.")
+
+
+def set_version(version):
+    manifest = ROOT / "Cargo.toml"
+    text = manifest.read_text()
+    text, count = re.subn(r'(\[workspace\.package\]\n(?:[^\[].*\n|\n)*?version = ")[^"]*"', rf'\g<1>{version}"', text)
+    if count != 1:
+        sys.exit("Couldn't find `version` in `[workspace.package]` in Cargo.toml.")
+    # `[workspace.dependencies]` names each crate of this repository by its path in `crates/` or `macros/`.
+    text = re.sub(
+        r'(?m)^(.*\bpath = "(?:crates|macros)/[^"]*".*\bversion = ")[^"]*"',
+        rf'\g<1>={version}"',
+        text,
+    )
+    manifest.write_text(text)
+
+
+def publish_order(version):
+    """The workspace's crates, each after the crates it depends on, with the features `cargo publish` verifies it with.
+
+    A crate that doesn't build with its default features alone names the features it needs in
+    `[package.metadata.docs.rs] features`, which docs.rs builds it with too.
+
+    `cargo metadata` also updates `Cargo.lock` to the new version.
+    """
+    metadata = json.loads(cargo("metadata", "--format-version", "1"))
+    members = {
+        package["name"]: package for package in metadata["packages"] if package["id"] in metadata["workspace_members"]
+    }
+
+    dependencies = {}
+    for name, package in members.items():
+        dependencies[name] = set()
+        for dependency in package["dependencies"]:
+            # A dev-dependency with only a path, such as the internal crates' `laravel_facade`, isn't published.
+            if dependency["name"] not in members or dependency["req"] == "*":
+                continue
+            if dependency["req"] != f"={version}":
+                sys.exit(
+                    f"{name} requires {dependency['name']} {dependency['req']}. Require it with "
+                    f"`{dependency['name']}.workspace = true`, so that this script pins it to ={version}."
+                )
+            dependencies[name].add(dependency["name"])
+
+    order = []
+    while dependencies:
+        ready = sorted(name for name, needs in dependencies.items() if needs <= set(order))
+        if not ready:
+            sys.exit(f"These crates depend on each other in a cycle: {', '.join(sorted(dependencies))}")
+        order += ready
+        for name in ready:
+            del dependencies[name]
+
+    # `[package.metadata.docs.rs]` reads as the tables `docs` and `rs`.
+    docs_rs = {name: (members[name]["metadata"] or {}).get("docs", {}).get("rs", {}) for name in order}
+
+    return [(name, docs_rs[name].get("features", [])) for name in order]
+
+
+def publish(name, features, version, progress):
+    verified = False
+    index_waits = 0
+    while True:
+        print(f"{progress} Publishing {name} {version}", flush=True)
+        # A rate-limited publish was already verified before crates.io refused the upload.
+        command = ["cargo", "publish", "--package", name] + (["--features", ",".join(features)] if features else [])
+        status, output = run(command + (["--no-verify"] if verified else []))
+        if status == 0:
+            return
+        if PUBLISHED.search(output):
+            print(f"{progress} {name} {version} is already on crates.io", flush=True)
+            return
+
+        limited = RATE_LIMITED.search(output)
+        if limited:
+            retry = email.utils.parsedate_to_datetime(f"{limited[1]} GMT")
+            wait = round(max(0, retry.timestamp() - time.time())) + 5
+            minutes, seconds = divmod(wait, 60)
+            print(
+                f"{progress} crates.io accepts the next publish at {retry.astimezone():%H:%M:%S}. "
+                f"Waiting {minutes}m {seconds:02}s.",
+                flush=True,
+            )
+            time.sleep(wait)
+            verified = True
+            continue
+
+        if NOT_IN_INDEX.search(output) and index_waits < 10:
+            index_waits += 1
+            print(f"{progress} Waiting a minute for crates.io's index to list the crates {name} needs.", flush=True)
+            time.sleep(60)
+            continue
+
+        sys.exit(f"Publishing {name} failed. Fix the error above, then run `scripts/release {version}` again.")
+
+
+def run(command):
+    """Runs `command` in the repository, printing its output as it goes. Returns its status and output."""
+    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    output = []
+    for line in process.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        output.append(line)
+
+    return process.wait(), "".join(output)
+
+
+def cargo(*arguments):
+    return subprocess.run(["cargo", *arguments], cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def git(*arguments):
+    return subprocess.run(["git", *arguments], cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. Run the script again with the same version to continue.")

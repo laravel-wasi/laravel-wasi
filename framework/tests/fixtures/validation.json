@@ -1,0 +1,316 @@
+[
+    {
+        "name": "required missing",
+        "input": {},
+        "rules": "required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        }
+    },
+    {
+        "name": "required null",
+        "input": {
+            "value": null
+        },
+        "rules": "required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        }
+    },
+    {
+        "name": "required blank",
+        "input": {
+            "value": " \t\n\r\u0000\u000b"
+        },
+        "rules": "required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        }
+    },
+    {
+        "name": "required empty array",
+        "input": {
+            "value": []
+        },
+        "rules": "required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        }
+    },
+    {
+        "name": "required zero",
+        "input": {
+            "value": 0
+        },
+        "rules": "required",
+        "errors": {}
+    },
+    {
+        "name": "required false",
+        "input": {
+            "value": false
+        },
+        "rules": "required",
+        "errors": {}
+    },
+    {
+        "name": "required string zero",
+        "input": {
+            "value": "0"
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "string missing",
+        "input": {},
+        "rules": "string",
+        "errors": {}
+    },
+    {
+        "name": "string blank",
+        "input": {
+            "value": ""
+        },
+        "rules": "string",
+        "errors": {}
+    },
+    {
+        "name": "string whitespace",
+        "input": {
+            "value": "  "
+        },
+        "rules": "string",
+        "errors": {}
+    },
+    {
+        "name": "string null",
+        "input": {
+            "value": null
+        },
+        "rules": "string",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "string number",
+        "input": {
+            "value": 123
+        },
+        "rules": "string",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "string boolean",
+        "input": {
+            "value": true
+        },
+        "rules": "string",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "string array",
+        "input": {
+            "value": [
+                "x"
+            ]
+        },
+        "rules": "string",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "nullable null",
+        "input": {
+            "value": null
+        },
+        "rules": "nullable|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "nullable required null",
+        "input": {
+            "value": null
+        },
+        "rules": "nullable|required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field is required."
+            ]
+        }
+    },
+    {
+        "name": "ascii boundary",
+        "input": {
+            "value": "ab"
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "ascii over limit",
+        "input": {
+            "value": "abc"
+        },
+        "rules": "required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ]
+        }
+    },
+    {
+        "name": "unicode boundary",
+        "input": {
+            "value": "éé"
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "unicode over limit",
+        "input": {
+            "value": "ééé"
+        },
+        "rules": "required|string|max:2",
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ]
+        }
+    },
+    {
+        "name": "emoji boundary",
+        "input": {
+            "value": "🙂🙂"
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "combining characters",
+        "input": {
+            "value": "é"
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "string empty array",
+        "input": {
+            "value": []
+        },
+        "rules": "string",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "string object",
+        "input": {
+            "value": {
+                "key": "text"
+            }
+        },
+        "rules": "string",
+        "errors": {
+            "value": [
+                "The value field must be a string."
+            ]
+        }
+    },
+    {
+        "name": "required nonempty array",
+        "input": {
+            "value": [
+                "text"
+            ]
+        },
+        "rules": "required",
+        "errors": {}
+    },
+    {
+        "name": "required nonempty object",
+        "input": {
+            "value": {
+                "key": "text"
+            }
+        },
+        "rules": "required",
+        "errors": {}
+    },
+    {
+        "name": "required nonbreaking space",
+        "input": {
+            "value": " "
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "required form feed",
+        "input": {
+            "value": "\f"
+        },
+        "rules": "required|string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "max skips missing",
+        "input": {},
+        "rules": "max:2",
+        "errors": {}
+    },
+    {
+        "name": "max skips blank",
+        "input": {
+            "value": "   "
+        },
+        "rules": "max:2",
+        "errors": {}
+    },
+    {
+        "name": "max numeric string boundary",
+        "input": {
+            "value": "20"
+        },
+        "rules": "string|max:2",
+        "errors": {}
+    },
+    {
+        "name": "max numeric string too long",
+        "input": {
+            "value": "2.001"
+        },
+        "rules": "string|max:2",
+        "errors": {
+            "value": [
+                "The value field must not be greater than 2 characters."
+            ]
+        }
+    }
+]

@@ -1,0 +1,267 @@
+[
+    {
+        "name": "missing list",
+        "input": {},
+        "errors": {}
+    },
+    {
+        "name": "null list",
+        "input": {
+            "members": null
+        },
+        "errors": {}
+    },
+    {
+        "name": "empty list",
+        "input": {
+            "members": []
+        },
+        "errors": {}
+    },
+    {
+        "name": "required missing child",
+        "input": {
+            "members": [
+                {}
+            ]
+        },
+        "errors": {
+            "members.0.name": [
+                "The members.0.name field is required."
+            ]
+        }
+    },
+    {
+        "name": "required null children",
+        "input": {
+            "members": [
+                {
+                    "name": null
+                },
+                {
+                    "name": null,
+                    "other": "text"
+                }
+            ]
+        },
+        "errors": {
+            "members.0.name": [
+                "The members.0.name field is required."
+            ],
+            "members.1.name": [
+                "The members.1.name field is required."
+            ]
+        }
+    },
+    {
+        "name": "required ignores similarly named descendants",
+        "input": {
+            "members": [
+                {
+                    "name": "ok",
+                    "other": {
+                        "name": "long"
+                    }
+                }
+            ]
+        },
+        "errors": {}
+    },
+    {
+        "name": "conditional references stay in each entry",
+        "input": {
+            "mode": "admin",
+            "phone": "root",
+            "members": [
+                {
+                    "name": "ok",
+                    "mode": "admin",
+                    "code": "present"
+                },
+                {
+                    "name": "ok",
+                    "mode": "guest"
+                }
+            ]
+        },
+        "errors": {}
+    },
+    {
+        "name": "conditional failures stay in each entry",
+        "input": {
+            "members": [
+                {
+                    "name": "ok",
+                    "mode": "admin"
+                },
+                {
+                    "name": "ok",
+                    "mode": "guest",
+                    "secret": "bad"
+                },
+                {
+                    "name": "ok",
+                    "phone": "123"
+                }
+            ]
+        },
+        "errors": {
+            "members.0.code": [
+                "The members.0.code field is required when members.0.mode is admin."
+            ],
+            "members.2.contact": [
+                "The members.2.contact field is required when members.2.phone / members.2.email is present."
+            ],
+            "members.1.secret": [
+                "The members.1.secret field is prohibited when members.1.mode is guest."
+            ]
+        }
+    },
+    {
+        "name": "confirmation matches per entry",
+        "input": {
+            "members": [
+                {
+                    "name": "ok",
+                    "password": "one",
+                    "password_confirmation": "one"
+                },
+                {
+                    "name": "ok",
+                    "password": "two",
+                    "password_confirmation": "two"
+                }
+            ]
+        },
+        "errors": {}
+    },
+    {
+        "name": "confirmation cannot use another entry",
+        "input": {
+            "password_confirmation": "one",
+            "members": [
+                {
+                    "name": "ok",
+                    "password": "one",
+                    "password_confirmation": "two"
+                },
+                {
+                    "name": "ok",
+                    "password": "two"
+                }
+            ]
+        },
+        "errors": {
+            "members.0.password": [
+                "The members.0.password field confirmation does not match."
+            ],
+            "members.1.password": [
+                "The members.1.password field confirmation does not match."
+            ]
+        }
+    },
+    {
+        "name": "recursive conditions and confirmation",
+        "input": {
+            "members": [
+                {
+                    "name": "ok",
+                    "mode": "admin",
+                    "code": "present",
+                    "children": [
+                        {
+                            "name": "ok",
+                            "mode": "guest",
+                            "secret": "bad",
+                            "password": "one"
+                        },
+                        {
+                            "name": "ok",
+                            "email": "a@example.com",
+                            "children": [
+                                {
+                                    "name": null,
+                                    "mode": "admin"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+        "errors": {
+            "members.0.children.1.contact": [
+                "The members.0.children.1.contact field is required when members.0.children.1.phone / members.0.children.1.email is present."
+            ],
+            "members.0.children.0.secret": [
+                "The members.0.children.0.secret field is prohibited when members.0.children.0.mode is guest."
+            ],
+            "members.0.children.0.password": [
+                "The members.0.children.0.password field confirmation does not match."
+            ],
+            "members.0.children.1.children.0.name": [
+                "The members.0.children.1.children.0.name field is required."
+            ],
+            "members.0.children.1.children.0.code": [
+                "The members.0.children.1.children.0.code field is required when members.0.children.1.children.0.mode is admin."
+            ]
+        }
+    },
+    {
+        "name": "sparse original keys at multiple levels",
+        "input": {
+            "members": {
+                "7": {
+                    "name": "ok",
+                    "children": {
+                        "42": {
+                            "name": "long",
+                            "mode": "admin"
+                        }
+                    }
+                },
+                "2": {
+                    "name": "ok",
+                    "password": "secret"
+                }
+            }
+        },
+        "errors": {
+            "members.2.password": [
+                "The members.2.password field confirmation does not match."
+            ],
+            "members.7.children.42.name": [
+                "The members.7.children.42.name field must not be greater than 2 characters."
+            ],
+            "members.7.children.42.code": [
+                "The members.7.children.42.code field is required when members.7.children.42.mode is admin."
+            ]
+        }
+    },
+    {
+        "name": "null and empty child lists",
+        "input": {
+            "members": [
+                {
+                    "name": "ok",
+                    "children": null
+                },
+                {
+                    "name": "ok",
+                    "children": []
+                },
+                {
+                    "name": "ok",
+                    "children": [
+                        {}
+                    ]
+                }
+            ]
+        },
+        "errors": {
+            "members.2.children.0.name": [
+                "The members.2.children.0.name field is required."
+            ]
+        }
+    }
+]

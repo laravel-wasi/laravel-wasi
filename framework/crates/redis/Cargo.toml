@@ -1,0 +1,39 @@
+[package]
+name = "laravel-rust-redis"
+description = "Internal crate of Laravel for Rust: named Redis connections, commands, pipelines, and pub/sub. Depend on `laravel-rust` instead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+redis = ["dep:redis"]
+
+[dependencies]
+laravel_core.workspace = true
+inventory.workspace = true
+futures-util.workspace = true
+redis = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

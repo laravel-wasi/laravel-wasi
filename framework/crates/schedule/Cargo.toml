@@ -1,0 +1,67 @@
+[package]
+name = "laravel-rust-schedule"
+description = "Internal crate of Laravel for Rust: the scheduler and processes. Depend on `laravel-rust` instead"
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+database = ["laravel_core/database", "laravel_cache/database", "laravel_events/database", "laravel_queue/database"]
+database-mysql = ["database", "laravel_core/database-mysql", "laravel_cache/database-mysql", "laravel_events/database-mysql", "laravel_queue/database-mysql"]
+database-postgres = ["database", "laravel_core/database-postgres", "laravel_cache/database-postgres", "laravel_events/database-postgres", "laravel_queue/database-postgres"]
+database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_cache/database-sqlite", "laravel_events/database-sqlite", "laravel_queue/database-sqlite"]
+inertia = ["laravel_core/inertia", "laravel_events/inertia", "laravel_queue/inertia"]
+
+[dependencies]
+laravel_core.workspace = true
+laravel_console.workspace = true
+laravel_cache.workspace = true
+laravel_events.workspace = true
+laravel_queue.workspace = true
+bytes.workspace = true
+clap.workspace = true
+comfy-table.workspace = true
+cronexpr.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+inventory.workspace = true
+jiff.workspace = true
+laravel-rust-macros.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry"] }
+async-trait.workspace = true
+axum = { workspace = true, features = ["multipart"] }
+hex.workspace = true
+hmac.workspace = true
+rstest.workspace = true
+serde_urlencoded.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

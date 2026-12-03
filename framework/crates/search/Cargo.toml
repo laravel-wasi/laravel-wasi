@@ -1,0 +1,55 @@
+[package]
+name = "laravel-rust-search"
+description = "Internal crate of Laravel for Rust: full-text search over models. Depend on `laravel-rust` instead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+# The search engines read and write through `laravel::db`, which needs a database driver to compile.
+database-mysql = ["laravel_core/database-mysql", "laravel_cache/database-mysql", "laravel_database/database-mysql", "laravel_events/database-mysql", "laravel_queue/database-mysql"]
+database-postgres = ["laravel_core/database-postgres", "laravel_cache/database-postgres", "laravel_database/database-postgres", "laravel_events/database-postgres", "laravel_queue/database-postgres"]
+database-sqlite = ["laravel_core/database-sqlite", "laravel_cache/database-sqlite", "laravel_database/database-sqlite", "laravel_events/database-sqlite", "laravel_queue/database-sqlite"]
+
+[dependencies]
+laravel_core = { workspace = true, features = ["database"] }
+laravel_cache.workspace = true
+laravel_client.workspace = true
+laravel_console.workspace = true
+laravel_database = { workspace = true, features = ["database"] }
+laravel_events = { workspace = true, features = ["database"] }
+laravel_queue = { workspace = true, features = ["database"] }
+futures-util.workspace = true
+hex.workspace = true
+inventory.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+ulid.workspace = true
+uuid.workspace = true
+
+# crates.io's verification and docs.rs build this crate alone, so they need a driver too. `scripts/release` passes these
+# features to `cargo publish`.
+[package.metadata.docs.rs]
+features = ["database-sqlite"]
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry", "search"] }
+
+[lints]
+workspace = true

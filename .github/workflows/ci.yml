@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# The toolchain, its components and its targets come from rust-toolchain.toml.
+jobs:
+  contracts-and-manifest:
+    name: Contracts & Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            framework -> target
+
+      - name: Formatting
+        run: |
+          cargo fmt --all -- --check
+          cd framework && cargo fmt --all -- --check
+
+      - name: Manifest and WIT world tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Contract crates (laravel_rt, laravel_platform)
+        working-directory: framework
+        run: |
+          cargo test -p laravel-wasi-rt -p laravel-wasi-platform
+          cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --all-targets -- -D warnings
+          cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --target wasm32-unknown-unknown -- -D warnings
+
+  framework-native:
+    name: Framework (Native Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: framework -> target
+
+      - name: Framework workspace unit tests
+        working-directory: framework
+        run: cargo test --workspace --lib --bins
+
+      # The schema-dump tests shell out to the SQLite command-line shell.
+      - name: Install sqlite3
+        run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
+
+      - name: Framework integration tests
+        working-directory: framework
+        run: cargo test --features database-sqlite
+
+  target-matrix:
+    name: Target Check (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - native
+          - wasm32-wasip2
+          - wasm32-unknown-unknown
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: framework -> target
+
+      - name: Install wasi-sdk 25
+        if: matrix.mode == 'wasm32-wasip2'
+        run: ./scripts/install-wasi-sdk.sh
+
+      - name: Check crates against ci/target-baseline.json
+        run: ./scripts/check-targets.sh --mode "${{ matrix.mode }}"

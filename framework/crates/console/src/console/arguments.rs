@@ -1,0 +1,392 @@
+//! The console's global options, and the clap code that parses them across subcommands, stops
+//! commands from redefining them, and renders parse errors and help.
+
+use super::ConsoleInternals as _;
+use std::ffi::OsString;
+
+use clap::error::{ContextKind, ContextValue};
+
+use super::{Console, Verbosity};
+
+/// The global options every command accepts, as long and short names.
+const GLOBAL_OPTIONS: [(&str, char); 3] = [("no-interaction", 'n'), ("quiet", 'q'), ("verbose", 'v')];
+
+/// Where the global options sit in help: after a command's own options, as `-q`, `-v`, `-n`, and
+/// then clap's generated `-h`, which sorts at 999.
+const QUIET_ORDER: usize = 996;
+const VERBOSE_ORDER: usize = 997;
+const NO_INTERACTION_ORDER: usize = 998;
+
+/// The global options' definitions, shown after a command's own options.
+pub(super) fn global_options() -> [clap::Arg; 3] {
+    [
+        clap::Arg::new("no-interaction")
+            .long("no-interaction")
+            .short('n')
+            .global(true)
+            .display_order(NO_INTERACTION_ORDER)
+            .help("Use prompt defaults without asking questions")
+            .action(clap::ArgAction::SetTrue),
+        clap::Arg::new("quiet")
+            .long("quiet")
+            .short('q')
+            .global(true)
+            .display_order(QUIET_ORDER)
+            .conflicts_with("verbose")
+            .help("Show errors only")
+            .action(clap::ArgAction::SetTrue),
+        verbose_option(),
+    ]
+}
+
+pub(super) fn render_parse_error(
+    mut error: clap::Error,
+    definition: &clap::Command,
+    bin_name: &str,
+    arguments: &[OsString],
+    console: &mut Console,
+) -> u8 {
+    let code = error.exit_code() as u8;
+    let mut built = definition.clone().bin_name(bin_name);
+    built.build();
+    let command = invoked(&mut built, arguments);
+
+    if error.use_stderr() {
+        // Clap's usage lists only the arguments parsed so far, and a derived command's arguments as one required group...
+        if error.get(ContextKind::Usage).is_some() {
+            error.insert(ContextKind::Usage, ContextValue::StyledStr(command.render_usage()));
+        }
+        console.argument_error(&error);
+
+        return code;
+    }
+
+    let mut parser = without_display_actions(with_local_verbosity(definition.clone())).ignore_errors(true);
+    if let Ok(matches) = parser.try_get_matches_from_mut(arguments) {
+        console.set_verbosity(Verbosity::from_matches(&matches));
+
+        if error.kind() == clap::error::ErrorKind::DisplayHelp {
+            let help = if matches.subcommand().is_some() {
+                command.render_long_help()
+            } else {
+                command.render_help()
+            };
+            console.help(&help);
+
+            return code;
+        }
+    }
+
+    console.help(&error.render());
+
+    code
+}
+
+/// `-q` before a command and `-v` after it, or the reverse, which clap's per-command conflict check misses.
+pub(super) fn quiet_with_verbose(root: &clap::Command) -> clap::Error {
+    let mut error = clap::Error::new(clap::error::ErrorKind::ArgumentConflict).with_cmd(root);
+    error.insert(ContextKind::InvalidArg, ContextValue::String("--quiet".to_owned()));
+    error.insert(ContextKind::PriorArg, ContextValue::String("--verbose".to_owned()));
+    error.insert(
+        ContextKind::Usage,
+        ContextValue::StyledStr(clap::builder::StyledStr::new()),
+    );
+    error
+}
+
+/// The command the arguments run: the deepest subcommand they name.
+fn invoked<'a>(mut command: &'a mut clap::Command, arguments: &[OsString]) -> &'a mut clap::Command {
+    for argument in arguments.iter().skip(1) {
+        let Some(name) = argument.to_str() else {
+            continue;
+        };
+        if command.find_subcommand(name).is_some() {
+            command = command
+                .find_subcommand_mut(name)
+                .expect("the subcommand was just found");
+        }
+    }
+    command
+}
+
+pub(super) fn validate_global_options(command: &clap::Command) -> Result<(), String> {
+    for argument in command.get_arguments() {
+        if is_reserved_option(argument) {
+            return Err(format!(
+                "command `{}` defines argument `{}`, which conflicts with the console's reserved quiet, verbose, or no-interaction options; remove it and use `Console::verbosity()` or `Console::is_interactive()` instead",
+                command.get_name(),
+                argument.get_id(),
+            ));
+        }
+    }
+
+    for child in command.get_subcommands() {
+        validate_global_options(child)?;
+    }
+
+    Ok(())
+}
+
+fn is_reserved_option(argument: &clap::Arg) -> bool {
+    let reserved_long = |long: &str| GLOBAL_OPTIONS.iter().any(|(name, _)| *name == long);
+    let reserved_short = |short: char| GLOBAL_OPTIONS.iter().any(|(_, flag)| *flag == short);
+
+    reserved_long(argument.get_id().as_str())
+        || argument.get_long().is_some_and(reserved_long)
+        || argument.get_short().is_some_and(reserved_short)
+        || argument.get_all_aliases().into_iter().flatten().any(reserved_long)
+        || argument
+            .get_all_short_aliases()
+            .into_iter()
+            .flatten()
+            .any(reserved_short)
+}
+
+pub(super) fn with_local_verbosity(mut command: clap::Command) -> clap::Command {
+    // Local counters sum `-v` across subcommands, where a global counter would keep only the last count...
+    command = if command.get_arguments().any(|arg| arg.get_id() == "verbose") {
+        command.mut_arg("verbose", |arg| arg.global(false))
+    } else {
+        command.arg(verbose_option().global(false))
+    };
+
+    let children: Vec<_> = command
+        .get_subcommands()
+        .map(|child| child.get_name().to_owned())
+        .collect();
+    for name in children {
+        command = command.mut_subcommand(name, with_local_verbosity);
+    }
+
+    command
+}
+
+fn without_display_actions(mut command: clap::Command) -> clap::Command {
+    if !command.is_disable_help_flag_set() && !command.get_arguments().any(|arg| arg.get_id() == "help") {
+        command = command.arg(
+            clap::Arg::new("help")
+                .long("help")
+                .short('h')
+                .action(clap::ArgAction::SetTrue),
+        );
+    }
+
+    if !command.is_disable_version_flag_set()
+        && (command.get_version().is_some() || command.get_long_version().is_some())
+        && !command.get_arguments().any(|arg| arg.get_id() == "version")
+    {
+        command = command.arg(
+            clap::Arg::new("version")
+                .long("version")
+                .short('V')
+                .action(clap::ArgAction::SetTrue),
+        );
+    }
+
+    command = command.disable_help_flag(true).disable_version_flag(true);
+
+    let display: Vec<_> = command
+        .get_arguments()
+        .filter(|arg| {
+            matches!(
+                arg.get_action(),
+                clap::ArgAction::Help
+                    | clap::ArgAction::HelpShort
+                    | clap::ArgAction::HelpLong
+                    | clap::ArgAction::Version
+            )
+        })
+        .map(|arg| arg.get_id().clone())
+        .collect();
+    for id in display {
+        command = command.mut_arg(id, |arg| arg.action(clap::ArgAction::SetTrue));
+    }
+
+    let children: Vec<_> = command
+        .get_subcommands()
+        .map(|child| child.get_name().to_owned())
+        .collect();
+    for name in children {
+        command = command.mut_subcommand(name, without_display_actions);
+    }
+
+    command
+}
+
+fn verbose_option() -> clap::Arg {
+    clap::Arg::new("verbose")
+        .long("verbose")
+        .short('v')
+        .global(true)
+        .display_order(VERBOSE_ORDER)
+        .help("Increase output detail (-v, -vv, -vvv)")
+        .action(clap::ArgAction::Count)
+}
+
+pub fn is_global_option(argument: &std::ffi::OsStr) -> bool {
+    let Some(argument) = argument.to_str() else {
+        return false;
+    };
+
+    if let Some(long) = argument.strip_prefix("--") {
+        return GLOBAL_OPTIONS.iter().any(|(name, _)| *name == long);
+    }
+    argument.strip_prefix('-').is_some_and(|flags| {
+        !flags.is_empty()
+            && flags
+                .chars()
+                .all(|flag| GLOBAL_OPTIONS.iter().any(|(_, short)| *short == flag))
+    })
+}
+
+/// A parse error as console error text, with Laravel's headline and without clap's tips.
+pub(super) fn parser_error(error: &clap::Error) -> String {
+    let message = error.to_string();
+    let mut paragraphs = message.strip_prefix("error: ").unwrap_or(&message).split("\n\n");
+    let original = paragraphs.next().unwrap_or_default();
+    let normalized = parser_message(error);
+    let headline = normalized.as_deref().unwrap_or(original);
+    let paragraphs = paragraphs.skip_while(|paragraph| {
+        normalized.is_some() && !paragraph.starts_with("Usage:") && !paragraph.starts_with("For more information,")
+    });
+    std::iter::once(headline.to_owned())
+        .chain(paragraphs.map(|paragraph| paragraph.replace("'--help'", "`--help`")))
+        .filter(|paragraph| !paragraph.trim_start().starts_with("tip:"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .trim_end()
+        .to_owned()
+}
+
+fn parser_message(error: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind as Context, ContextValue as Value, ErrorKind as Kind};
+
+    let string = |kind| match error.get(kind) {
+        Some(Value::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    // Name arguments without their value placeholder: `--queue`, not `--queue <QUEUE>`...
+    let argument = |kind| string(kind).map(placeholderless);
+    let number = |kind| match error.get(kind) {
+        Some(Value::Number(value)) => Some(value),
+        _ => None,
+    };
+    let choices = |kind, label: &str| match error.get(kind) {
+        Some(Value::Strings(values)) if !values.is_empty() => format!("\n{label}: {}", values.join(", ")),
+        _ => String::new(),
+    };
+
+    Some(match error.kind() {
+        Kind::InvalidSubcommand => format!("unknown command `{}`", string(Context::InvalidSubcommand)?),
+        Kind::UnknownArgument => format!("unexpected argument `{}`", string(Context::InvalidArg)?),
+        Kind::MissingRequiredArgument => {
+            let Some(Value::Strings(arguments)) = error.get(Context::InvalidArg) else {
+                return None;
+            };
+            match arguments.as_slice() {
+                [argument] => format!("missing required argument `{}`", placeholderless(argument)),
+                arguments => format!(
+                    "missing required arguments:\n  {}",
+                    arguments
+                        .iter()
+                        .map(|argument| placeholderless(argument))
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
+                ),
+            }
+        }
+        Kind::MissingSubcommand => format!(
+            "command `{}` requires a subcommand{}",
+            string(Context::InvalidSubcommand)?,
+            choices(Context::ValidSubcommand, "Available commands"),
+        ),
+        Kind::NoEquals => format!(
+            "argument `{}` requires a value using `=`",
+            argument(Context::InvalidArg)?
+        ),
+        Kind::InvalidValue | Kind::ValueValidation => {
+            let argument = argument(Context::InvalidArg)?;
+            let value = string(Context::InvalidValue)?;
+            let mut message = if value.is_empty() && error.kind() == Kind::InvalidValue {
+                format!("argument `{argument}` requires a value")
+            } else {
+                format!("invalid value `{value}` for `{argument}`")
+            };
+            message.push_str(&choices(Context::ValidValue, "Valid values"));
+            if error.kind() == Kind::ValueValidation
+                && let Some(source) = std::error::Error::source(error)
+            {
+                message.push('\n');
+                message.push_str(&validation(source));
+            }
+            message
+        }
+        Kind::TooManyValues => format!(
+            "unexpected value `{}` for `{}`; no more values were expected",
+            string(Context::InvalidValue)?,
+            argument(Context::InvalidArg)?,
+        ),
+        Kind::TooFewValues | Kind::WrongNumberOfValues => {
+            let expected = number(if error.kind() == Kind::TooFewValues {
+                Context::MinValues
+            } else {
+                Context::ExpectedNumValues
+            })?;
+            let minimum = if error.kind() == Kind::TooFewValues {
+                "at least "
+            } else {
+                ""
+            };
+            let unit = if *expected == 1 { "value" } else { "values" };
+            format!(
+                "argument `{}` requires {minimum}{expected} {unit}; received {}",
+                argument(Context::InvalidArg)?,
+                number(Context::ActualNumValues)?,
+            )
+        }
+        Kind::ArgumentConflict => {
+            let subject = if let Some(argument) = argument(Context::InvalidArg) {
+                format!("argument `{argument}`")
+            } else {
+                format!("command `{}`", string(Context::InvalidSubcommand)?)
+            };
+            match error.get(Context::PriorArg)? {
+                Value::String(prior) if Some(prior.as_str()) == string(Context::InvalidArg) => {
+                    format!("{subject} can't be used multiple times")
+                }
+                Value::String(prior) => format!("{subject} can't be used with `{}`", placeholderless(prior)),
+                Value::Strings(prior) => format!("{subject} can't be used with:\n  {}", prior.join("\n  ")),
+                Value::None => format!("{subject} can't be used with the other specified arguments"),
+                _ => return None,
+            }
+        }
+        Kind::InvalidUtf8 => "an argument contains invalid UTF-8".to_owned(),
+        _ => return None,
+    })
+}
+
+/// Explain clap's built-in number parsers in console terms; keep custom validators' text as written.
+fn validation(source: &(dyn std::error::Error + 'static)) -> String {
+    if source.is::<std::num::ParseIntError>() {
+        return "expected a whole number".to_owned();
+    }
+    let message = source.to_string();
+    if let Some((_, range)) = message.split_once(" is not in ")
+        && let Some((low, high)) = range.split_once("..=")
+    {
+        return format!("expected a number from {low} to {high}");
+    }
+    message
+}
+
+fn placeholderless(argument: &str) -> String {
+    match argument.strip_prefix('-') {
+        Some(_) => argument
+            .split([' ', '='])
+            .next()
+            .unwrap_or(argument)
+            .trim_end_matches("...")
+            .to_owned(),
+        None => format!("<{}>", argument.trim_matches(['[', ']', '<', '>', '.'])),
+    }
+}

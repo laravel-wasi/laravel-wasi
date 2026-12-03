@@ -1,0 +1,29 @@
+[package]
+name = "laravel-wasi-platform"
+description = "Platform capability traits and in-memory fakes for laravel-wasi (Sql, Kv, Blob, Variables, OutboundHttp, Clock, Random)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel_platform"
+
+[features]
+runtime-native = []
+runtime-wasi = []
+runtime-workers = []
+
+[dependencies]
+async-trait.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
