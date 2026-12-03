@@ -188,12 +188,14 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     Err(_) => "no connection".to_owned(),
                 }
             });
-            // The fixture manifest allows `127.0.0.1:55436` over HTTP and `localhost:55436` over TCP,
-            // and no other port of either but PostgreSQL's; `scripts/test-wasi-app.sh` serves 55436
-            // and 55437.
+            // The fixture manifest allows `127.0.0.1:55436` over HTTP, `localhost:55436` over TCP and
+            // PostgreSQL on `localhost`, and no other port; `scripts/test-wasi-app.sh` serves 55436 and
+            // 55437.
             for (path, url) in [
                 ("/reach/listed", "http://127.0.0.1:55436/"),
                 ("/reach/unlisted", "http://127.0.0.1:55437/"),
+                ("/reach/http-name-listed", "http://localhost:55436/"),
+                ("/reach/http-name-unlisted-port", "http://localhost:55437/"),
             ] {
                 route.get(path, move || async move {
                     match laravel::http::client::get(url).await {
