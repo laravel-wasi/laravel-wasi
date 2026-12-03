@@ -1,0 +1,21 @@
+[package]
+name = "laravel-wasi-manifest"
+description = "Shared laravel.toml manifest schema, validation, and JSON Schema generator for the laravel-wasi CLI and host."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "laravel_wasi_manifest"
+
+[dependencies]
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+[lints]
+workspace = true

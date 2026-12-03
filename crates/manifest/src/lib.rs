@@ -1,0 +1,669 @@
+//! Shared `laravel.toml` manifest schema for the `laravel-wasi` CLI and Wasmtime host.
+//!
+//! Frozen in Wave 0 (W0-6). Both `cli/` and `host/` depend on this crate so manifest loading,
+//! validation, and packager generation (`spin.toml`, `wrangler.toml`, OCI, Azure, GCP, Lambda)
+//! share one authoritative schema.
+
+use std::collections::BTreeMap;
+
+use schemars::{JsonSchema, schema_for};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Current supported `laravel.toml` schema version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Errors returned while parsing, serializing, or validating `laravel.toml`.
+#[derive(Debug, Error)]
+pub enum ManifestError {
+    /// Failed to parse TOML syntax or types.
+    #[error("failed to parse laravel.toml: {0}")]
+    Parse(#[from] toml::de::Error),
+    /// Failed to serialize manifest to TOML.
+    #[error("failed to serialize laravel.toml: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    /// Semantic validation failed.
+    #[error("invalid laravel.toml: {0}")]
+    Validation(String),
+}
+
+/// Top-level `laravel.toml` application manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Manifest format version (currently `1`).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    /// Application identity and entry metadata.
+    pub app: AppConfig,
+    /// Build targets and profile settings.
+    #[serde(default)]
+    pub build: BuildConfig,
+    /// Named database bindings (e.g. `[database.default]`).
+    #[serde(default)]
+    pub database: BTreeMap<String, DatabaseBinding>,
+    /// Cache store binding.
+    #[serde(default)]
+    pub cache: Option<CacheBinding>,
+    /// File/object storage disks.
+    #[serde(default)]
+    pub storage: StorageConfig,
+    /// Queue worker tick configuration.
+    #[serde(default)]
+    pub queue: Option<QueueBinding>,
+    /// Scheduler trigger configuration.
+    #[serde(default)]
+    pub schedule: Option<ScheduleConfig>,
+    /// Application configuration and secret variables.
+    #[serde(default)]
+    pub variables: BTreeMap<String, VariableSpec>,
+    /// Outbound network allow-list.
+    #[serde(default)]
+    pub outbound: OutboundConfig,
+    /// Resource and execution limits enforced by the host.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    /// Target-specific deployment overrides (`[deploy.<target>]`).
+    #[serde(default)]
+    pub deploy: DeployConfig,
+}
+
+const fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
+impl Manifest {
+    /// Parses and validates a `laravel.toml` document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Parse`] on invalid TOML or [`ManifestError::Validation`] on
+    /// semantic errors.
+    pub fn from_toml_str(input: &str) -> Result<Self, ManifestError> {
+        let manifest: Self = toml::from_str(input)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Serializes this manifest to pretty-printed TOML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Serialize`] if TOML serialization fails.
+    pub fn to_toml_string(&self) -> Result<String, ManifestError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Validates semantic constraints on the manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Validation`] if any constraint is violated.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(ManifestError::Validation(format!(
+                "unsupported schema_version {}; expected {CURRENT_SCHEMA_VERSION}",
+                self.schema_version
+            )));
+        }
+        if self.app.name.trim().is_empty() {
+            return Err(ManifestError::Validation("app.name must not be empty".into()));
+        }
+        if !self
+            .app
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ManifestError::Validation(format!(
+                "app.name `{}` may only contain ASCII letters, digits, `-`, and `_`",
+                self.app.name
+            )));
+        }
+        if let Some(default_disk) = &self.storage.default_disk
+            && !self.storage.disks.contains_key(default_disk)
+        {
+            return Err(ManifestError::Validation(format!(
+                "storage.default_disk `{default_disk}` is not defined in [storage.disks.*]"
+            )));
+        }
+        if self.limits.max_memory_mb == 0 {
+            return Err(ManifestError::Validation("limits.max_memory_mb must be > 0".into()));
+        }
+        if self.limits.request_timeout_ms == 0 {
+            return Err(ManifestError::Validation(
+                "limits.request_timeout_ms must be > 0".into(),
+            ));
+        }
+        if self.limits.max_concurrent_instances == 0 {
+            return Err(ManifestError::Validation(
+                "limits.max_concurrent_instances must be > 0".into(),
+            ));
+        }
+        for (name, db) in &self.database {
+            if matches!(db.max_connections, Some(0)) {
+                return Err(ManifestError::Validation(format!(
+                    "database.{name}.max_connections must be > 0"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Generates the JSON Schema for `laravel.toml`.
+    #[must_use]
+    pub fn json_schema() -> serde_json::Value {
+        serde_json::to_value(schema_for!(Self)).expect("manifest schema serializes to JSON")
+    }
+}
+
+/// `[app]` section.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    /// Application slug used for binary/component names and generated deploy manifests.
+    pub name: String,
+    /// Semantic version of the application.
+    #[serde(default = "default_app_version")]
+    pub version: String,
+    /// Optional path to the compiled `.wasm` component (defaults to build output path).
+    #[serde(default)]
+    pub component: Option<String>,
+    /// Directory containing compiled static frontend assets (e.g. `public/build`).
+    #[serde(default)]
+    pub assets_dir: Option<String>,
+}
+
+fn default_app_version() -> String {
+    "0.1.0".into()
+}
+
+/// Supported build targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetKind {
+    /// `wasm32-wasip2` component (Wasmtime host, Spin, OCI, Azure, GCP, Lambda).
+    #[default]
+    Wasi,
+    /// `wasm32-unknown-unknown` Cloudflare Workers bundle.
+    Workers,
+    /// Standard native Rust executable.
+    Native,
+}
+
+/// `[build]` section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildConfig {
+    /// Default target used when `--target` is omitted.
+    #[serde(default)]
+    pub default_target: TargetKind,
+    /// Cargo build profile (`release` or `dev`).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Optional custom build command override.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Paths watched by `laravel-wasi serve`.
+    #[serde(default = "default_watch_paths")]
+    pub watch: Vec<String>,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            default_target: TargetKind::Wasi,
+            profile: default_profile(),
+            command: None,
+            watch: default_watch_paths(),
+        }
+    }
+}
+
+fn default_profile() -> String {
+    "release".into()
+}
+
+fn default_watch_paths() -> Vec<String> {
+    vec!["src".into(), "Cargo.toml".into(), "laravel.toml".into()]
+}
+
+/// Database driver selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseDriver {
+    /// Direct SQLx Postgres over `wasi:sockets` (or native TCP).
+    Postgres,
+    /// Host/Spin SQLite over `sqlx-wasi`.
+    Sqlite,
+    /// Cloudflare D1 over `sqlx-wasi`.
+    D1,
+}
+
+/// TLS verification mode for direct database connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    /// No TLS (local development only).
+    Disable,
+    /// Require TLS without hostname verification.
+    #[default]
+    Require,
+    /// Require TLS with full CA and hostname verification.
+    VerifyFull,
+}
+
+/// `[database.<name>]` binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseBinding {
+    /// Database backend driver.
+    pub driver: DatabaseDriver,
+    /// Environment/variable name holding the connection URL (e.g. `DATABASE_URL`).
+    #[serde(default)]
+    pub url_env: Option<String>,
+    /// Local file path for SQLite databases.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Per-instance guest pool cap (recommended 1–2 for per-request WASI instances).
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+    /// TLS mode for direct network databases.
+    #[serde(default)]
+    pub tls: TlsMode,
+}
+
+/// Cache driver selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheDriver {
+    /// Database-backed cache table.
+    Database,
+    /// Host/Spin/Cloudflare KV store.
+    Kv,
+    /// In-memory per-instance cache (dev/testing).
+    Memory,
+    /// Redis (native or host-proxied).
+    Redis,
+}
+
+/// `[cache]` binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheBinding {
+    /// Cache backend driver.
+    pub driver: CacheDriver,
+    /// Named KV store or database connection label.
+    #[serde(default)]
+    pub store: Option<String>,
+}
+
+/// `[storage]` section.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Name of the default disk under `[storage.disks.*]`.
+    #[serde(default)]
+    pub default_disk: Option<String>,
+    /// Named storage disks.
+    #[serde(default)]
+    pub disks: BTreeMap<String, DiskBinding>,
+}
+
+/// Storage disk driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskDriver {
+    /// Local filesystem / WASI preopened directory.
+    Local,
+    /// Host blob provider.
+    Blob,
+    /// S3-compatible object store.
+    S3,
+    /// Cloudflare R2 bucket.
+    R2,
+}
+
+/// `[storage.disks.<name>]` binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiskBinding {
+    /// Disk driver.
+    pub driver: DiskDriver,
+    /// Root directory for `local` disks.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// Bucket name for `blob`, `s3`, or `r2` disks.
+    #[serde(default)]
+    pub bucket: Option<String>,
+}
+
+/// Queue driver selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueDriver {
+    /// Database-backed queue driven by `/__laravel/queue/work` ticks.
+    Database,
+    /// Cloudflare Queues binding.
+    CloudflareQueues,
+    /// Synchronous in-request execution.
+    Sync,
+}
+
+/// `[queue]` section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueueBinding {
+    /// Queue driver.
+    pub driver: QueueDriver,
+    /// Host polling interval in milliseconds (host trigger only).
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Maximum jobs processed per tick.
+    #[serde(default = "default_max_jobs")]
+    pub max_jobs: u32,
+    /// Maximum wall time per tick in milliseconds.
+    #[serde(default = "default_max_time_ms")]
+    pub max_time_ms: u64,
+}
+
+const fn default_poll_interval_ms() -> u64 {
+    1_000
+}
+const fn default_max_jobs() -> u32 {
+    10
+}
+const fn default_max_time_ms() -> u64 {
+    20_000
+}
+
+/// `[schedule]` section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleConfig {
+    /// Enables host/platform cron triggers calling `/__laravel/schedule/run`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Host tick interval in seconds (default 60).
+    #[serde(default = "default_tick_interval_secs")]
+    pub tick_interval_secs: u64,
+    /// Cron expressions generated into platform manifests (e.g. Cloudflare `triggers.crons`).
+    #[serde(default = "default_crons")]
+    pub crons: Vec<String>,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tick_interval_secs: default_tick_interval_secs(),
+            crons: default_crons(),
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+const fn default_tick_interval_secs() -> u64 {
+    60
+}
+fn default_crons() -> Vec<String> {
+    vec!["* * * * *".into()]
+}
+
+/// `[variables]` entry: either a literal value or a structured reference/secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum VariableSpec {
+    /// Static literal value.
+    Literal(String),
+    /// Structured binding with optional host env source, secret flag, and default.
+    Detailed {
+        /// Host environment variable to read from.
+        #[serde(default)]
+        env: Option<String>,
+        /// Marks the value as a secret (excluded from logs and generated plaintext manifests).
+        #[serde(default)]
+        secret: bool,
+        /// Optional fallback value if the env var is unset.
+        #[serde(default)]
+        default: Option<String>,
+    },
+}
+
+/// `[outbound]` network allow-list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundConfig {
+    /// Allowed outbound hosts (e.g. `https://api.resend.com`, `postgres://db.internal:5432`).
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+/// `[limits]` section enforced by the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Per-instance linear memory cap in MiB.
+    #[serde(default = "default_max_memory_mb")]
+    pub max_memory_mb: u64,
+    /// Maximum HTTP request execution time in milliseconds.
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    /// Maximum concurrent guest instances in the host pool.
+    #[serde(default = "default_max_concurrent_instances")]
+    pub max_concurrent_instances: u32,
+    /// Maximum request body size in bytes.
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_memory_mb: default_max_memory_mb(),
+            request_timeout_ms: default_request_timeout_ms(),
+            max_concurrent_instances: default_max_concurrent_instances(),
+            max_body_bytes: default_max_body_bytes(),
+        }
+    }
+}
+
+const fn default_max_memory_mb() -> u64 {
+    128
+}
+const fn default_request_timeout_ms() -> u64 {
+    30_000
+}
+const fn default_max_concurrent_instances() -> u32 {
+    64
+}
+const fn default_max_body_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
+/// `[deploy]` section containing optional per-platform packager settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeployConfig {
+    /// `[deploy.spin]` overrides for `spin.toml`.
+    #[serde(default)]
+    pub spin: Option<SpinDeploy>,
+    /// `[deploy.cloudflare]` overrides for `wrangler.toml`.
+    #[serde(default)]
+    pub cloudflare: Option<CloudflareDeploy>,
+    /// `[deploy.oci]` overrides for container packaging (Cloud Run, EC2, Lambda).
+    #[serde(default)]
+    pub oci: Option<OciDeploy>,
+    /// `[deploy.azure]` overrides for Azure Functions custom handler.
+    #[serde(default)]
+    pub azure: Option<AzureDeploy>,
+}
+
+/// `[deploy.spin]` settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpinDeploy {
+    /// Route prefix in `spin.toml` (defaults to `/...`).
+    #[serde(default)]
+    pub route: Option<String>,
+}
+
+/// `[deploy.cloudflare]` settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareDeploy {
+    /// Cloudflare Workers compatibility date (e.g. `2026-12-01`).
+    #[serde(default)]
+    pub compatibility_date: Option<String>,
+    /// Optional D1 database ID override.
+    #[serde(default)]
+    pub d1_database_id: Option<String>,
+    /// Optional KV namespace ID override.
+    #[serde(default)]
+    pub kv_namespace_id: Option<String>,
+    /// Optional R2 bucket name override.
+    #[serde(default)]
+    pub r2_bucket_name: Option<String>,
+}
+
+/// `[deploy.oci]` settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OciDeploy {
+    /// Base image for generated Dockerfiles.
+    #[serde(default)]
+    pub base_image: Option<String>,
+    /// Default HTTP port.
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// `[deploy.azure]` settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AzureDeploy {
+    /// Route prefix in `host.json` (defaults to empty string `""`).
+    #[serde(default)]
+    pub route_prefix: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL_MANIFEST: &str = r#"
+schema_version = 1
+
+[app]
+name = "my-laravel-app"
+version = "0.2.0"
+assets_dir = "public/build"
+
+[build]
+default_target = "wasi"
+profile = "release"
+watch = ["src", "resources", "laravel.toml"]
+
+[database.default]
+driver = "postgres"
+url_env = "DATABASE_URL"
+max_connections = 2
+tls = "verify-full"
+
+[cache]
+driver = "kv"
+store = "default"
+
+[storage]
+default_disk = "uploads"
+
+[storage.disks.uploads]
+driver = "r2"
+bucket = "app-uploads"
+
+[queue]
+driver = "database"
+poll_interval_ms = 500
+max_jobs = 20
+max_time_ms = 15000
+
+[schedule]
+enabled = true
+tick_interval_secs = 60
+crons = ["* * * * *"]
+
+[variables]
+APP_ENV = "production"
+APP_KEY = { env = "APP_KEY", secret = true }
+
+[outbound]
+allowed_hosts = ["postgres://db.internal:5432", "https://api.resend.com"]
+
+[limits]
+max_memory_mb = 256
+request_timeout_ms = 25000
+max_concurrent_instances = 32
+max_body_bytes = 5242880
+
+[deploy.spin]
+route = "/..."
+
+[deploy.cloudflare]
+compatibility_date = "2026-12-01"
+d1_database_id = "00000000-0000-0000-0000-000000000000"
+
+[deploy.oci]
+base_image = "debian:bookworm-slim"
+port = 8080
+
+[deploy.azure]
+route_prefix = ""
+"#;
+
+    #[test]
+    fn full_manifest_round_trips() {
+        let parsed = Manifest::from_toml_str(FULL_MANIFEST).expect("parse full manifest");
+        let serialized = parsed.to_toml_string().expect("serialize");
+        let reparsed = Manifest::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn minimal_manifest_uses_sensible_defaults() {
+        let m = Manifest::from_toml_str("[app]\nname = \"demo\"\n").expect("parse minimal");
+        assert_eq!(m.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(m.build.default_target, TargetKind::Wasi);
+        assert_eq!(m.limits.max_memory_mb, 128);
+        assert_eq!(m.limits.request_timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn rejects_invalid_manifests() {
+        assert!(Manifest::from_toml_str("[app]\nname = \"\"\n").is_err());
+        assert!(Manifest::from_toml_str("[app]\nname = \"bad name!\"\n").is_err());
+        assert!(Manifest::from_toml_str("schema_version = 99\n[app]\nname = \"ok\"\n").is_err());
+        assert!(
+            Manifest::from_toml_str(
+                "[app]\nname = \"ok\"\n[storage]\ndefault_disk = \"missing\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Manifest::from_toml_str("[app]\nname = \"ok\"\n[limits]\nmax_memory_mb = 0\n").is_err()
+        );
+        assert!(
+            Manifest::from_toml_str("[app]\nname = \"ok\"\nunknown_field = 1\n").is_err()
+        );
+    }
+
+    #[test]
+    fn generates_json_schema() {
+        let schema = Manifest::json_schema();
+        assert_eq!(schema["title"], "Manifest");
+        assert!(schema["properties"]["app"].is_object());
+        assert!(schema["properties"]["database"].is_object());
+        assert!(schema["properties"]["limits"].is_object());
+    }
+}
