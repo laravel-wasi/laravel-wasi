@@ -715,11 +715,18 @@ impl AllowedHost {
             }
         } else {
             match rest.rsplit_once(':') {
+                Some((host, _)) if host.contains(':') => {
+                    return Err(format!("`{entry}`: an IPv6 address goes in brackets"));
+                }
                 Some((host, port)) => (host, Some(port)),
                 None => (rest, None),
             }
         };
-        let host = host.to_ascii_lowercase();
+        let host = match host.parse::<std::net::IpAddr>() {
+            // A mapped IPv4 address is the IPv4 address, as sockets see it.
+            Ok(ip) => ip.to_canonical().to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        };
         let name = host.strip_prefix("*.").unwrap_or(&host);
         let label = |label: &str| {
             !label.is_empty()
@@ -728,7 +735,14 @@ impl AllowedHost {
                 && !label.ends_with('-')
                 && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         };
-        if !(host.contains(':') || name.split('.').all(label)) {
+        // A name ending in a number, such as `127.1`, would be read as an IPv4 address.
+        let numeric = |name: &str| {
+            name.rsplit('.')
+                .next()
+                .is_some_and(|last| last.chars().all(|c| c.is_ascii_digit()))
+        };
+        let address = host.parse::<std::net::IpAddr>().is_ok();
+        if !(address || name.split('.').all(label) && !numeric(name)) {
             return Err(format!(
                 "`{entry}`: `{host}` is not a host name or IP address"
             ));
@@ -1082,6 +1096,8 @@ route_prefix = ""
             ("tcp://127.0.0.1:55435", "tcp", "127.0.0.1", 55435),
             ("redis://[::1]", "redis", "::1", 6379),
             ("https://*.example.com", "https", "*.example.com", 443),
+            ("tcp://[::FFFF:10.0.0.5]:5432", "tcp", "10.0.0.5", 5432),
+            ("tcp://[0:0::1]:80", "tcp", "::1", 80),
         ] {
             let allowed = AllowedHost::parse(entry).unwrap();
             assert_eq!(
@@ -1098,6 +1114,10 @@ route_prefix = ""
             "https://*",
             "https://[127.0.0.1]",
             "https://",
+            "tcp://fe80::1:5432",
+            "tcp://::1",
+            "http://127.1",
+            "https://*.0.0.1",
         ] {
             assert!(AllowedHost::parse(entry).is_err(), "accepted {entry}");
         }

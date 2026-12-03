@@ -92,7 +92,8 @@ manifest it is the only way to reach one.
 - The port defaults to the scheme's: 80 for `http`, 443 for `https`, 5432 for `postgres`, 3306 for
   `mysql` and 6379 for `redis`. Other schemes, such as `tcp`, need one. A path is refused.
 - The host is a name, `*.` and a name for any of its subdomains (not the name itself), an IPv4
-  address, or an IPv6 address in brackets. Names and schemes are case-insensitive.
+  address, or an IPv6 address in brackets. Names and schemes are case-insensitive, and a name
+  can't end in a number (`127.1` is refused).
 - Requests through `wasi:http`'s outgoing handler need an entry with their scheme, name and port.
   Others fail with `HTTP-request-denied`.
 - Sockets see addresses, so the host does the guest's name lookups itself. A name in the list
