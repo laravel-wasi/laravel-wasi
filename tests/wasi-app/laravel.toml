@@ -1,0 +1,17 @@
+[app]
+name = "wasi-app"
+component = "target/wasm32-wasip2/release/laravel-wasi-app.wasm"
+
+[database.default]
+driver = "postgres"
+url_env = "DATABASE_URL"
+
+[variables]
+APP_KEY = { env = "APP_KEY", secret = true }
+APP_DEBUG = { default = "true" }
+SESSION_DRIVER = "database"
+DATABASE_URL = { env = "LARAVEL_WASI_FIXTURE_DATABASE_URL", secret = true }
+
+[limits]
+max_memory_mb = 256
+max_body_bytes = 98304

@@ -27,6 +27,14 @@ pub enum ManifestError {
     Validation(String),
 }
 
+impl ManifestError {
+    /// Reports a binding or validation error at a key in the original TOML.
+    /// If the final key is absent, uses its nearest enclosing item.
+    pub fn invalid_at(input: &str, keys: &[&str], message: impl std::fmt::Display) -> Self {
+        Issue::new(keys, message.to_string()).at(input)
+    }
+}
+
 /// Top-level `laravel.toml` application manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +89,7 @@ impl Manifest {
     /// semantic errors.
     pub fn from_toml_str(input: &str) -> Result<Self, ManifestError> {
         let manifest: Self = toml::from_str(input)?;
-        manifest.validate()?;
+        manifest.check().map_err(|issue| issue.at(input))?;
         Ok(manifest)
     }
 
@@ -100,16 +108,22 @@ impl Manifest {
     ///
     /// Returns [`ManifestError::Validation`] if any constraint is violated.
     pub fn validate(&self) -> Result<(), ManifestError> {
+        self.check()
+            .map_err(|issue| ManifestError::Validation(issue.message))
+    }
+
+    fn check(&self) -> Result<(), Issue<'_>> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
-            return Err(ManifestError::Validation(format!(
-                "unsupported schema_version {}; expected {CURRENT_SCHEMA_VERSION}",
-                self.schema_version
-            )));
+            return Err(invalid(
+                &["schema_version"],
+                format!(
+                    "unsupported schema_version {}; expected {CURRENT_SCHEMA_VERSION}",
+                    self.schema_version
+                ),
+            ));
         }
         if self.app.name.trim().is_empty() {
-            return Err(ManifestError::Validation(
-                "app.name must not be empty".into(),
-            ));
+            return Err(invalid(&["app", "name"], "app.name must not be empty"));
         }
         if !self
             .app
@@ -117,48 +131,67 @@ impl Manifest {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(ManifestError::Validation(format!(
-                "app.name `{}` may only contain ASCII letters, digits, `-`, and `_`",
-                self.app.name
-            )));
+            return Err(invalid(
+                &["app", "name"],
+                format!(
+                    "app.name `{}` may only contain ASCII letters, digits, `-`, and `_`",
+                    self.app.name
+                ),
+            ));
         }
         if let Some(default_disk) = &self.storage.default_disk
             && !self.storage.disks.contains_key(default_disk)
         {
-            return Err(ManifestError::Validation(format!(
-                "storage.default_disk `{default_disk}` is not defined in [storage.disks.*]"
-            )));
+            return Err(invalid(
+                &["storage", "default_disk"],
+                format!(
+                    "storage.default_disk `{default_disk}` is not defined in [storage.disks.*]"
+                ),
+            ));
         }
         if self.limits.max_memory_mb == 0 {
-            return Err(ManifestError::Validation(
-                "limits.max_memory_mb must be > 0".into(),
+            return Err(invalid(
+                &["limits", "max_memory_mb"],
+                "limits.max_memory_mb must be > 0",
             ));
         }
         if self.limits.request_timeout_ms == 0 {
-            return Err(ManifestError::Validation(
-                "limits.request_timeout_ms must be > 0".into(),
+            return Err(invalid(
+                &["limits", "request_timeout_ms"],
+                "limits.request_timeout_ms must be > 0",
             ));
         }
         if self.limits.max_concurrent_instances == 0 {
-            return Err(ManifestError::Validation(
-                "limits.max_concurrent_instances must be > 0".into(),
+            return Err(invalid(
+                &["limits", "max_concurrent_instances"],
+                "limits.max_concurrent_instances must be > 0",
             ));
         }
         if self.limits.max_body_bytes == 0 {
-            return Err(invalid("limits.max_body_bytes must be > 0"));
+            return Err(invalid(
+                &["limits", "max_body_bytes"],
+                "limits.max_body_bytes must be > 0",
+            ));
         }
         for (name, db) in &self.database {
             if matches!(db.max_connections, Some(0)) {
-                return Err(invalid(format!(
-                    "database.{name}.max_connections must be > 0"
-                )));
+                return Err(invalid(
+                    &["database", name, "max_connections"],
+                    format!("database.{name}.max_connections must be > 0"),
+                ));
             }
             if db.driver == DatabaseDriver::Postgres
                 && db.url_env.as_deref().is_none_or(str::is_empty)
             {
-                return Err(invalid(format!(
-                    "database.{name}.url_env is required for the `postgres` driver"
-                )));
+                let field = if db.url_env.is_none() {
+                    "driver"
+                } else {
+                    "url_env"
+                };
+                return Err(invalid(
+                    &["database", name, field],
+                    format!("database.{name}.url_env is required for the `postgres` driver"),
+                ));
             }
         }
         if let Some(cache) = &self.cache
@@ -166,30 +199,46 @@ impl Manifest {
             && let Some(store) = &cache.store
             && !self.database.contains_key(store)
         {
-            return Err(invalid(format!(
-                "cache.store `{store}` is not defined in [database.*]"
-            )));
+            return Err(invalid(
+                &["cache", "store"],
+                format!("cache.store `{store}` is not defined in [database.*]"),
+            ));
         }
         if let Some(queue) = &self.queue {
             if queue.poll_interval_ms == 0 {
-                return Err(invalid("queue.poll_interval_ms must be > 0"));
+                return Err(invalid(
+                    &["queue", "poll_interval_ms"],
+                    "queue.poll_interval_ms must be > 0",
+                ));
             }
             if queue.max_jobs == 0 {
-                return Err(invalid("queue.max_jobs must be > 0"));
+                return Err(invalid(
+                    &["queue", "max_jobs"],
+                    "queue.max_jobs must be > 0",
+                ));
             }
             if queue.max_time_ms == 0 {
-                return Err(invalid("queue.max_time_ms must be > 0"));
+                return Err(invalid(
+                    &["queue", "max_time_ms"],
+                    "queue.max_time_ms must be > 0",
+                ));
             }
         }
         if let Some(schedule) = &self.schedule {
             if schedule.tick_interval_secs == 0 {
-                return Err(invalid("schedule.tick_interval_secs must be > 0"));
+                return Err(invalid(
+                    &["schedule", "tick_interval_secs"],
+                    "schedule.tick_interval_secs must be > 0",
+                ));
             }
-            for cron in &schedule.crons {
+            for (index, cron) in schedule.crons.iter().enumerate() {
                 if cron.split_whitespace().count() != 5 {
-                    return Err(invalid(format!(
-                        "schedule.crons entry `{cron}` must have five fields"
-                    )));
+                    let mut issue = invalid(
+                        &["schedule", "crons"],
+                        format!("schedule.crons entry `{cron}` must have five fields"),
+                    );
+                    issue.index = Some(index);
+                    return Err(issue);
                 }
             }
         }
@@ -198,9 +247,10 @@ impl Manifest {
                 && binding.env.is_none()
                 && binding.default.is_none()
             {
-                return Err(invalid(format!(
-                    "variables.{name} needs `env` or `default`"
-                )));
+                return Err(invalid(
+                    &["variables", name],
+                    format!("variables.{name} needs `env` or `default`"),
+                ));
             }
         }
         Ok(())
@@ -213,8 +263,58 @@ impl Manifest {
     }
 }
 
-fn invalid(message: impl Into<String>) -> ManifestError {
-    ManifestError::Validation(message.into())
+struct Issue<'a> {
+    keys: Vec<&'a str>,
+    index: Option<usize>,
+    message: String,
+}
+
+impl<'a> Issue<'a> {
+    fn new(keys: &[&'a str], message: String) -> Self {
+        Self {
+            keys: keys.to_vec(),
+            index: None,
+            message,
+        }
+    }
+
+    fn at(self, input: &str) -> ManifestError {
+        let offset = input
+            .parse::<toml_edit::ImDocument<_>>()
+            .ok()
+            .and_then(|document| {
+                let mut item = document.as_item();
+                let mut span = None;
+                for key in self.keys {
+                    let Some(child) = item.get(key) else { break };
+                    item = child;
+                    span = item.span().or(span);
+                }
+                let element = self
+                    .index
+                    .and_then(|index| item.as_array()?.get(index)?.span());
+                element.or(span).map(|span| span.start)
+            });
+        match offset {
+            Some(offset) => {
+                let prefix = &input[..offset];
+                let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let column = prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    + 1;
+                ManifestError::Validation(format!("line {line}, column {column}: {}", self.message))
+            }
+            None => ManifestError::Validation(self.message),
+        }
+    }
+}
+
+fn invalid<'a>(keys: &[&'a str], message: impl Into<String>) -> Issue<'a> {
+    Issue::new(keys, message.into())
 }
 
 /// `[app]` section.
@@ -774,6 +874,33 @@ route_prefix = ""
             ),
         ] {
             assert!(Manifest::from_toml_str(body).is_err(), "accepted {reason}");
+        }
+    }
+
+    #[test]
+    fn semantic_errors_point_to_the_original_value() {
+        for (input, diagnostic) in [
+            (
+                "# name = \"ignored\"\r\n\r\n[app]\r\nname = \"\"\r\n",
+                "invalid laravel.toml: line 4, column 8: app.name must not be empty",
+            ),
+            (
+                "app = { name = \"demo\" }\n[database.\"reporting.db\"]\n# no URL\ndriver = \"postgres\"\n",
+                "invalid laravel.toml: line 4, column 10: database.reporting.db.url_env is required for the `postgres` driver",
+            ),
+            (
+                "[app]\nname = \"demo\"\n[schedule]\ncrons = [\n  \"* * * * *\",\n  \"bad cron\",\n]\n",
+                "invalid laravel.toml: line 6, column 3: schedule.crons entry `bad cron` must have five fields",
+            ),
+            (
+                "app.name = \"demo\"\nvariables.\"été.key\" = {}\n",
+                "invalid laravel.toml: line 2, column 23: variables.été.key needs `env` or `default`",
+            ),
+        ] {
+            assert_eq!(
+                Manifest::from_toml_str(input).unwrap_err().to_string(),
+                diagnostic
+            );
         }
     }
 

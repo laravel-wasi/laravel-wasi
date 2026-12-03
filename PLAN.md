@@ -244,7 +244,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 | ID | Goal | Needs | Done when | Days |
 |---|---|---|---|---|
 | E1 | `host-core`: Wasmtime engine, `wasi:http` trigger, instance reuse or pre-init, memory/time limits, graceful shutdown. | W0-5 | The E5 spike component and the conformance app serve under the host with limits enforced. | 5–7 |
-| E2 | `laravel.toml` loading, validation and binding resolution. | W0-6 | Invalid manifests fail with line-accurate errors; golden tests. | 2 |
+| E2 | **Implemented:** `laravel.toml` loading, validation and binding resolution for the component path, limits, guest variables and direct PostgreSQL URLs. See [host usage](docs/host.md). | W0-6 | Golden diagnostics and the WASI app fixture check invalid manifests and resolved settings respectively. | 2 |
 | E3 | Providers: SQLite, Postgres, KV (SQLite-backed, Redis optional), blob (disk, S3), variables/secrets, outbound allow-list. | E1, W0-4 | A4's adapter contract tests pass against the host. | 5–7 |
 | E4 | Triggers: cron and queue polling that call the reserved routes. | E1 | D2 and D3 pass on the host with no external scheduler. | 2–3 |
 | E5 | CLI core: `new`, `build --target`, `serve` with watch/rebuild, `doctor` (toolchain, wasi-sdk, targets). | E2 | `new` then `serve` shows the starter in under two commands on a clean machine. | 4–6 |

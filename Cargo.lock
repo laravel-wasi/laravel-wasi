@@ -898,6 +898,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "laravel-wasi-manifest",
  "tokio",
  "tracing",
  "wasmtime",
@@ -914,6 +915,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "toml_edit",
 ]
 
 [[package]]

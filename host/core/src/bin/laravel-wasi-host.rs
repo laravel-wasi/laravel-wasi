@@ -2,19 +2,21 @@
 //! E5) will wrap this; until then it is how the host is run.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use laravel_wasi_host_core::{Host, Options, shutdown_signal};
+use laravel_wasi_host_core::{Host, ManifestConfig, Options, shutdown_signal};
 
 const USAGE: &str = "\
-Usage: laravel-wasi-host <component.wasm> [options]
+Usage: laravel-wasi-host [component.wasm] [options]
 
 Options:
+  --manifest <path>             Load laravel.toml (may supply app.component)
   --listen <addr>               The address to listen on [default: 127.0.0.1:8000]
   --env <NAME=value>            A variable of the guest's environment; may be repeated
   --network                     Let the guest open sockets and resolve names
-  --memory-limit <MiB>          The most memory an instance may have [default: 512]
+  --memory-limit <MiB>          The most memory an instance may have [without manifest: 512]
   --request-timeout <seconds>   How long a request may take [default: 30]
   --idle-timeout <seconds>      How long an instance waits for its next request [default: 60]
   --requests-per-instance <n>   How many requests an instance answers [default: 1]
@@ -22,15 +24,19 @@ Options:
   --shutdown-timeout <seconds>  How long requests in flight get to finish on shutdown [default: 30]";
 
 struct Arguments {
-    component: String,
+    component: PathBuf,
     listen: SocketAddr,
     options: Options,
 }
 
 fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut component = None;
+    let mut manifest = None;
     let mut listen = SocketAddr::from(([127, 0, 0, 1], 8000));
     let mut options = Options::default();
+    let mut memory = None;
+    let mut request_timeout = None;
+    let mut concurrency = None;
 
     while let Some(argument) = arguments.next() {
         let mut value = || {
@@ -46,6 +52,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, Strin
         let count =
             |value: String| usize::try_from(number(value)?).map_err(|error| error.to_string());
         match argument.as_str() {
+            "--manifest" => manifest = Some(PathBuf::from(value()?)),
             "--listen" => {
                 let value = value()?;
                 listen = value
@@ -61,24 +68,49 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, Strin
             }
             "--network" => options.network = true,
             "--memory-limit" => {
-                options.limits.memory = count(value()?)?.saturating_mul(1024 * 1024)
+                memory = Some(
+                    count(value()?)?
+                        .checked_mul(1024 * 1024)
+                        .ok_or("memory limit is too large for this host")?,
+                );
             }
-            "--request-timeout" => options.limits.request = Duration::from_secs(number(value()?)?),
+            "--request-timeout" => request_timeout = Some(Duration::from_secs(number(value()?)?)),
             "--idle-timeout" => options.limits.idle = Duration::from_secs(number(value()?)?),
             "--requests-per-instance" => options.limits.requests_per_instance = count(value()?)?,
-            "--concurrent-requests" => options.limits.concurrent_requests = count(value()?)?,
+            "--concurrent-requests" => concurrency = Some(count(value()?)?),
             "--shutdown-timeout" => {
                 options.limits.shutdown = Duration::from_secs(number(value()?)?)
             }
             "-h" | "--help" => return Err(String::new()),
             option if option.starts_with('-') => return Err(format!("unknown option `{option}`")),
-            _ if component.is_none() => component = Some(argument),
+            _ if component.is_none() => component = Some(PathBuf::from(argument)),
             _ => return Err(format!("unexpected argument `{argument}`")),
         }
     }
 
+    if let Some(manifest) = manifest {
+        let config = ManifestConfig::from_file(&manifest, &options.env)
+            .map_err(|error| format!("{error:#}"))?;
+        component = component.or(config.component);
+        options.env = config.options.env;
+        let limits = config.options.limits;
+        options.limits.memory = limits.memory;
+        options.limits.request = limits.request;
+        options.limits.concurrent_requests = limits.concurrent_requests;
+        options.limits.max_body = limits.max_body;
+    }
+    if let Some(memory) = memory {
+        options.limits.memory = memory;
+    }
+    if let Some(timeout) = request_timeout {
+        options.limits.request = timeout;
+    }
+    if let Some(concurrency) = concurrency {
+        options.limits.concurrent_requests = concurrency;
+    }
     Ok(Arguments {
-        component: component.ok_or("which component?")?,
+        component: component
+            .ok_or("provide a component path or set app.component in the manifest")?,
         listen,
         options,
     })
@@ -103,7 +135,7 @@ async fn main() -> ExitCode {
         let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
         eprintln!(
             "Serving {} on http://{}",
-            arguments.component,
+            arguments.component.display(),
             listener.local_addr()?
         );
         host.serve(listener, shutdown_signal()).await
@@ -114,5 +146,53 @@ async fn main() -> ExitCode {
             eprintln!("error: {error:?}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn explicit_arguments_override_the_manifest_regardless_of_order() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wasi-app/laravel.toml");
+        let manifest = fixture.to_str().unwrap();
+        let arguments = parse(
+            [
+                "--request-timeout",
+                "3",
+                "--env",
+                "APP_KEY=test-key",
+                "--env",
+                "DATABASE_URL=test-url",
+                "explicit.wasm",
+                "--manifest",
+                manifest,
+                "--memory-limit",
+                "64",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("fixture manifest loads");
+        assert_eq!(arguments.component, Path::new("explicit.wasm"));
+        assert_eq!(arguments.options.limits.memory, 64 * 1024 * 1024);
+        assert_eq!(arguments.options.limits.request, Duration::from_secs(3));
+        assert_eq!(arguments.options.limits.max_body, Some(98_304));
+        assert!(
+            arguments
+                .options
+                .env
+                .contains(&("APP_KEY".into(), "test-key".into()))
+        );
+        assert!(
+            arguments
+                .options
+                .env
+                .contains(&("DATABASE_URL".into(), "test-url".into()))
+        );
     }
 }
