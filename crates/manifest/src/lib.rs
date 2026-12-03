@@ -196,10 +196,11 @@ impl Manifest {
                     format!("database.{name}.url_env is required for the `postgres` driver"),
                 ));
             }
-            if db
-                .path
-                .as_deref()
-                .is_some_and(|path| path.trim().is_empty())
+            if db.driver == DatabaseDriver::Sqlite
+                && db
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.trim().is_empty())
             {
                 return Err(invalid(
                     &["database", name, "path"],
@@ -968,6 +969,14 @@ route_prefix = ""
         )
         .expect("parse");
         assert_eq!(manifest.database["default"].tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn an_empty_path_matters_only_to_sqlite() {
+        Manifest::from_toml_str(
+            "[app]\nname = \"ok\"\n[database.default]\ndriver = \"postgres\"\nurl_env = \"DATABASE_URL\"\npath = \"\"\n",
+        )
+        .expect("a PostgreSQL binding doesn't use `path`");
     }
 
     #[test]
