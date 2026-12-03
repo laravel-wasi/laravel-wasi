@@ -42,115 +42,65 @@
     },
     "laravel-rust-queue": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm"
-        ]
-      },
+      "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
           "getrandom"
         ]
       }
     },
     "laravel-rust-events": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm"
-        ]
-      },
+      "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
           "getrandom"
         ]
       }
     },
     "laravel-rust-notifications": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm"
-        ]
-      },
+      "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
           "getrandom"
         ]
       }
     },
     "laravel-rust-schedule": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm"
-        ]
-      },
+      "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
           "getrandom"
         ]
       }
     },
     "laravel-rust-workflow": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm"
-        ]
-      },
+      "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
           "getrandom"
         ]
       }
     },
     "laravel-rust-feature": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "laravel-rust-feature"
-        ]
-      },
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "laravel-rust-feature"
-        ]
-      }
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-console": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm"
-        ]
-      },
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "crossterm"
-        ]
-      }
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust": {
       "native": "pass",
-      "wasm32-wasip2": {
-        "xfail": [
-          "crossterm",
-          "laravel-rust-feature",
-          "tracing-appender"
-        ]
-      },
+      "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": {
         "xfail": [
-          "crossterm",
-          "getrandom",
-          "laravel-rust-feature",
-          "tracing-appender"
+          "getrandom"
         ]
       }
     }

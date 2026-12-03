@@ -1,0 +1,12 @@
+[package]
+name = "laravel-wasi-app"
+description = "A small application behind `laravel::main!`, run as a wasi:http component under `wasmtime serve` and Spin."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+laravel = { package = "laravel-rust", path = "../../framework" }
+tokio = { version = "1", features = ["time"] }
+
+[workspace]

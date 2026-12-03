@@ -1,0 +1,41 @@
+# Tests of the framework's HTTP suite (`framework/tests/suite_http.rs`) that are not run on
+# `wasm32-wasip2`. `scripts/test-http-suite-wasi.sh` runs every other test under Wasmtime, and fails
+# when a test listed here passes, so the list cannot go stale.
+#
+# One exact test name per line.
+
+# These catch a panic to assert on it. A panic aborts a WebAssembly guest instead of unwinding.
+authentication::responses_assert_who_the_session_logged_in
+authentication::verification_pages_and_the_derive_need_each_other_to_serve_requests
+head::head_assertions_read_only_the_head_of_an_html_document
+head::head_assertions_read_the_tags_of_a_view
+head::merging_outside_a_request_panics_with_the_helpers_name
+http_client::a_transport_that_cant_be_built_fails_requests_as_invalid_with_its_cause
+inertia::panics_render_as_the_error_page
+inertia::reloads_that_respond_without_a_page_show_the_response
+social::fakes_skip_the_provider
+streamed::a_panicking_producer_is_reported_and_cuts_the_response_short
+web::cookies_on_discarded_responses_arent_sent::case_2_panic
+
+# File responses and static files from `public/`. `tower-http` reads them through `tokio::fs`, which
+# needs a thread pool; on WebAssembly the framework answers without the file. Tasks B4 and B5.
+files::checking_download_headers_doesnt_delete_the_file
+files::conditional_responses_dont_delete_a_download
+files::files_are_downloaded_with_a_name
+files::files_are_shown_in_the_browser
+files::files_can_be_the_response_to_any_method
+files::files_may_be_deleted_once_theyre_sent
+files::files_may_say_their_content_type
+files::head_requests_get_a_files_headers
+files::headers_cookies_and_flash_added_to_a_file_response_are_kept
+files::ranges_of_a_file_can_be_requested
+headers::any_response_takes_headers
+routing::domain_fallbacks_are_scoped_and_do_not_hide_generic_routes_or_files
+
+# The HTTP client reads the files it uploads through `tokio::fs`. Task D6.
+http_client_uploads::attachments_are_sent_as_multipart_forms_with_their_fields
+http_client_uploads::files_are_sent_as_raw_bodies_with_their_length
+http_client_uploads::received_uploads_can_be_forwarded
+http_client_uploads::relative_paths_are_in_the_base_path_and_fakes_see_the_files
+http_client_uploads::retries_send_attached_files_again
+http_client_uploads::unreadable_files_line_breaks_in_file_names_and_attachments_on_raw_bodies_are_invalid
