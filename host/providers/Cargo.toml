@@ -1,0 +1,19 @@
+[package]
+name = "laravel-wasi-host-providers"
+description = "The laravel-wasi host's providers: Spin's SQLite, key-value and variables interfaces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { version = "1", features = ["rt"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["component-model", "async", "runtime", "std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

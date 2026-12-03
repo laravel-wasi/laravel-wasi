@@ -50,6 +50,9 @@ pub struct Manifest {
     /// Named database bindings (e.g. `[database.default]`).
     #[serde(default)]
     pub database: BTreeMap<String, DatabaseBinding>,
+    /// Named key-value stores (e.g. `[kv.default]`).
+    #[serde(default)]
+    pub kv: BTreeMap<String, KvBinding>,
     /// Cache store binding.
     #[serde(default)]
     pub cache: Option<CacheBinding>,
@@ -455,6 +458,27 @@ pub enum CacheDriver {
     Redis,
 }
 
+/// Key-value store backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum KvDriver {
+    /// A SQLite file on the host.
+    #[default]
+    Sqlite,
+}
+
+/// `[kv.<label>]` binding, opened by the guest by its label.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KvBinding {
+    /// Store backend.
+    #[serde(default)]
+    pub driver: KvDriver,
+    /// File path for `sqlite` stores, relative to the manifest.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 /// `[cache]` binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -744,6 +768,9 @@ driver = "postgres"
 url_env = "DATABASE_URL"
 max_connections = 2
 tls = "verify-full"
+
+[kv.default]
+path = ".laravel/kv/default.sqlite"
 
 [cache]
 driver = "kv"

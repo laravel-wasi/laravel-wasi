@@ -45,6 +45,34 @@ guest connections. Unresolved references fail before serving, with the manifest 
 and column; resolved values are not included in host diagnostics or debug output. Keep secrets
 in the host environment rather than writing them as literals.
 
+## Providers
+
+The host implements Spin's `fermyon:spin/sqlite`, `key-value` and `variables` interfaces, so a
+component built against them (see `laravel_platform::spin`) runs unchanged on Spin and here.
+
+```toml
+[database.default]
+driver = "sqlite"            # opened by the guest as `default`
+path = "storage/app.sqlite"  # default: .laravel/database/<name>.sqlite
+
+[kv.default]                 # opened by the guest as `default`
+path = "storage/kv.sqlite"   # default: .laravel/kv/<label>.sqlite
+```
+
+- Paths are relative to the manifest. The host creates missing files and directories before
+  serving, and a file it can't open fails startup with the binding's line and column.
+- Each guest `open` of a SQLite database is its own connection, in WAL mode with a 5 second busy
+  timeout, so a transaction spans the statements of one connection. Key-value stores are one
+  table, `spin_key_value`, in their file, shared by every instance.
+- `variables.get` reads the resolved guest variables by their lowercased names: `APP_NAME` is
+  `app_name`. Secrets are readable this way, as they are in the environment.
+- A database, store or variable the manifest doesn't name is `no-such-database`, `no-such-store`
+  or `undefined`. Without `--manifest`, none are provided.
+- PostgreSQL needs no provider: the guest connects over `wasi:sockets` (`--network`).
+
+`scripts/test-platform-host.sh` runs the platform adapter contract suite, built for Spin, under
+the host.
+
 ## Limits
 
 | Option | Without a manifest | What it limits |
@@ -62,7 +90,7 @@ environment resolved from the manifest or named with `--env`, plus `LARAVEL_CLIE
 the header (`laravel-client-addr`) the host writes the peer's address in. Sockets and name lookups
 need `--network`.
 
-The manifest is validated in full, but host providers and the outbound allow-list (E3), cron and
+The manifest is validated in full, but the outbound allow-list (E3b), blob storage (E3c), cron and
 queue triggers (E4), static files from `public/`, the `laravel-wasi` command line (E5, E6), and
 pooling across instances (C4) are not here yet. Requests through `wasi:http`'s outgoing handler
 are not restricted, and `[outbound]` does not grant or restrict sockets yet.

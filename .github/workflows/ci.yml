@@ -130,6 +130,9 @@ jobs:
       - name: Platform adapter contract suite under Spin
         run: ./scripts/test-platform-spin.sh
 
+      - name: Platform adapter contract suite under the laravel-wasi host
+        run: ./scripts/test-platform-host.sh
+
       - name: Lint the Spin adapter and its test crate
         env:
           RUSTFLAGS: --cfg tokio_unstable

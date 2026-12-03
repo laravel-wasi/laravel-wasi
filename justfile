@@ -51,8 +51,9 @@ test-wasi-http:
     ./scripts/install-spin.sh
     ./scripts/test-wasi-http.sh
 
-# Run the platform adapter contract suite under Spin and in workerd (D1, KV, R2).
+# Run the platform adapter contract suite under Spin, the laravel-wasi host, and in workerd (D1, KV, R2).
 test-platform:
     ./scripts/install-spin.sh
     ./scripts/test-platform-spin.sh
+    ./scripts/test-platform-host.sh
     ./scripts/test-rt-workerd.sh crates/platform/tests/workerd

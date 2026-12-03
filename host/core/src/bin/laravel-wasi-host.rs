@@ -93,6 +93,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, Strin
             .map_err(|error| format!("{error:#}"))?;
         component = component.or(config.component);
         options.env = config.options.env;
+        options.providers = config.options.providers;
         let limits = config.options.limits;
         options.limits.memory = limits.memory;
         options.limits.request = limits.request;

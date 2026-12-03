@@ -63,6 +63,8 @@ use wasmtime_wasi_http::{ErrorResponse, WasiBody, WasiHttpCtx, WasiHttpCtxView, 
 pub const CLIENT_ADDR_HEADER: &str = "laravel-client-addr";
 
 mod manifest;
+pub use laravel_wasi_host_providers::Providers;
+use laravel_wasi_host_providers::ProvidersCtx;
 pub use manifest::ManifestConfig;
 
 /// How often the engine's epoch advances: the precision of [`Limits::request`] for a guest that is
@@ -114,6 +116,8 @@ pub struct Options {
     pub network: bool,
     /// See [`Limits`].
     pub limits: Limits,
+    /// The databases, key-value stores and variables behind Spin's interfaces.
+    pub providers: Arc<Providers>,
 }
 
 impl std::fmt::Debug for Options {
@@ -125,6 +129,7 @@ impl std::fmt::Debug for Options {
             )
             .field("network", &self.network)
             .field("limits", &self.limits)
+            .field("providers", &self.providers)
             .finish()
     }
 }
@@ -180,6 +185,12 @@ impl Host {
         let mut linker = Linker::<Guest>::new(engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
+        laravel_wasi_host_providers::add_to_linker(&mut linker, |guest: &mut Guest| {
+            ProvidersCtx {
+                table: &mut guest.table,
+                providers: &guest.providers,
+            }
+        })?;
         let pre = linker
             .instantiate_pre(component)
             .and_then(wasmtime_wasi_http::p2::bindings::ProxyPre::new)
@@ -440,6 +451,7 @@ fn ticks(duration: Duration) -> u64 {
 /// What a store holds for its instance.
 struct Guest {
     table: ResourceTable,
+    providers: Arc<Providers>,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limits: StoreLimits,
@@ -494,6 +506,7 @@ impl HandlerState for Served {
             &self.engine,
             Guest {
                 table: ResourceTable::new(),
+                providers: Arc::clone(&self.options.providers),
                 wasi: wasi.build(),
                 http: WasiHttpCtx::new(),
                 limits: StoreLimitsBuilder::new().memory_size(limits.memory).build(),
