@@ -44,3 +44,9 @@ test-rt:
 test-core-wasm:
     ./scripts/install-wasmtime.sh
     ./scripts/test-core-wasm.sh
+
+# Run the runtime and discovery suites as a wasi:http component under `wasmtime serve` and Spin.
+test-wasi-http:
+    ./scripts/install-wasmtime.sh
+    ./scripts/install-spin.sh
+    ./scripts/test-wasi-http.sh
