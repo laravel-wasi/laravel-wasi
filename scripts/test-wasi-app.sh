@@ -184,6 +184,12 @@ expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
 status_within "a handler that takes more memory than its limit fails: 500" 500 6 /grow
 expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
 
+# A response still streaming at the limit is cut off: the limit covers the body.
+streamed="$(curl -s -N --max-time 20 -o /dev/null -w '%{time_total}' "${BASE}/drip" || true)"
+awk -v s="${streamed}" 'BEGIN { exit !(s > 2.5 && s < 6) }' || fail "a stream past the limit ran for ${streamed}s"
+echo "ok   a stream past the limit is cut off (${streamed}s)"
+expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
+
 # A request in flight when the host is told to stop is answered, and the host exits cleanly.
 slow="$(mktemp)"
 curl -s --max-time 20 "${BASE}/slow" >"${slow}" &

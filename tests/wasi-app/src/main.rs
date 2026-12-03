@@ -135,7 +135,7 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
             });
             route.get("/name", || async { laravel::config().app.name.clone() });
             // What a host's limits are for: a handler that never stops computing, one that never
-            // stops waiting, one that takes more memory than it is allowed, and a slow one.
+            // stops waiting, one that takes more memory than it is allowed, a stream that outlasts them, and a slow one.
             #[cfg(target_os = "wasi")]
             {
                 route.get("/burn", || async {
@@ -153,6 +153,15 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 route.get("/grow", || async {
                     let block = vec![1_u8; 1 << 30];
                     format!("grew by {}", std::hint::black_box(block).len())
+                });
+                route.get("/drip", || async {
+                    Streamed::channel(|sender| async move {
+                        for chunk in 0..120 {
+                            laravel::task::sleep(Duration::from_millis(250)).await;
+                            sender.send(format!("chunk {chunk}\n")).await?;
+                        }
+                        Ok(())
+                    })
                 });
                 route.get("/slow", || async {
                     laravel::task::sleep(Duration::from_secs(2)).await;

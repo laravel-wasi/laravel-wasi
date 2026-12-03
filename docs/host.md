@@ -11,7 +11,7 @@ laravel-wasi-host app.wasm --listen 127.0.0.1:8000 --network --env APP_KEY=base6
 | Option | Default | What it limits |
 |---|---|---|
 | `--memory-limit <MiB>` | 512 | An instance's linear memory. Growth past it is refused, and the request is answered `500`. |
-| `--request-timeout <seconds>` | 30 | A request, its instance's boot included. Past it the request is answered `504` and the instance is dropped, whether the guest was computing or waiting. |
+| `--request-timeout <seconds>` | 30 | A request, its instance's boot included. Past it the request is answered `504` and the instance is dropped, whether the guest was computing or waiting. A streamed response, such as server-sent events, is cut off when it is reached. |
 | `--idle-timeout <seconds>` | 60 | How long an instance waits for its next request. |
 | `--requests-per-instance <n>` | 1 | How many requests an instance answers, one at a time. With more than one, statics such as the booted application and its connection pool are kept between requests. |
 | `--concurrent-requests <n>` | 64 | Requests answered at once. The rest wait, and the wait counts against their timeout. |

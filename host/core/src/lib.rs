@@ -24,7 +24,8 @@
 //! An instance whose memory would grow past [`Limits::memory`] is refused the growth, which a Rust
 //! guest turns into a trap. A request that has no response after [`Limits::request`] is answered
 //! `504`, and its instance is dropped, whether the guest was computing or waiting. A trap is answered
-//! `500`. Neither takes the host down: the next request gets a new instance.
+//! `500`. Neither takes the host down: the next request gets a new instance. The limit on a request
+//! covers its response's body, so a stream such as server-sent events ends when it is reached.
 //!
 //! # The client's address
 //!
@@ -35,6 +36,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -46,7 +48,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
 use wasmtime::error::Context as _;
 use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
@@ -180,7 +182,7 @@ impl Host {
             handler: ProxyHandler::new(Served {
                 engine: engine.clone(),
                 pre: ProxyPre::P2(pre),
-                permits: Semaphore::new(options.limits.concurrent_requests),
+                permits: Arc::new(Semaphore::new(options.limits.concurrent_requests)),
                 options,
                 next_instance: AtomicU64::new(1),
             }),
@@ -256,7 +258,7 @@ impl Host {
     {
         let state = self.handler.state();
         let started = Instant::now();
-        let Ok(_permit) = state.permits.acquire().await else {
+        let Ok(permit) = Arc::clone(&state.permits).acquire_owned().await else {
             return plain(StatusCode::SERVICE_UNAVAILABLE);
         };
         // Time spent waiting for a turn counts against the request.
@@ -274,7 +276,14 @@ impl Host {
         // The handler's own deadline starts when an instance takes the request; this one also covers
         // the instance's boot.
         match tokio::time::timeout(left, self.handler.handle((), request)).await {
-            Ok(Ok(response)) => response,
+            // The request's turn lasts until its response's body has been sent.
+            Ok(Ok(response)) => response.map(|body| {
+                Held {
+                    body,
+                    _permit: permit,
+                }
+                .boxed_unsync()
+            }),
             Ok(Err(error)) => {
                 let status = if error.is::<ExpirationError>() {
                     StatusCode::GATEWAY_TIMEOUT
@@ -288,6 +297,32 @@ impl Host {
             }
             Err(_) => plain(StatusCode::GATEWAY_TIMEOUT),
         }
+    }
+}
+
+/// A response's body, and the turn its request holds while the body is sent.
+struct Held {
+    body: WasiBody,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl http_body::Body for Held {
+    type Data = Bytes;
+    type Error = wasmtime_wasi_http::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -376,7 +411,7 @@ impl WasiHttpView for Guest {
 struct Served {
     engine: Engine,
     pre: ProxyPre<Guest>,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     options: Options,
     next_instance: AtomicU64,
 }
