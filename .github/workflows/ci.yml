@@ -50,6 +50,33 @@ jobs:
           cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --all-targets -- -D warnings
           cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --target wasm32-unknown-unknown -- -D warnings
 
+  runtime-shim:
+    name: Runtime Shim (Wasmtime, workerd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            framework -> target
+            framework/crates/rt/tests/workerd -> target
+
+      - name: laravel_rt suite under Wasmtime
+        run: |
+          ./scripts/install-wasmtime.sh
+          ./scripts/test-rt-wasmtime.sh
+
+      - name: laravel_rt suite in workerd
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          cargo install worker-build --version 0.9.0 --locked
+          ./scripts/test-rt-workerd.sh
+
   framework-native:
     name: Framework (Native Tests)
     runs-on: ubuntu-latest

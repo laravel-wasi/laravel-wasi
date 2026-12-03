@@ -5,3 +5,4 @@
 .wasi-sdk
 .env
 .env.local
+.wasmtime/
