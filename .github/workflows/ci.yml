@@ -188,7 +188,10 @@ jobs:
 
       - name: Framework workspace unit tests
         working-directory: framework
-        run: cargo test --workspace --lib --bins
+        run: |
+          cargo test --workspace --lib --bins
+          # Vendored crates aren't workspace members.
+          cargo test --manifest-path vendor/vite/Cargo.toml
 
       # The schema-dump tests shell out to the SQLite command-line shell.
       - name: Install sqlite3
