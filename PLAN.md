@@ -71,9 +71,21 @@ Evidence classes: **cloud** = real deployment, **local** = ran in the real runti
 
 V5c–V5f prove packaging and the request path only. Account limits, IAM, real cold starts, managed databases and billing behaviour are not covered by an emulator.
 
+**W0-8 follow-up (same date, `wasm32-wasip2`, `--cfg tokio_unstable`, `wasmtime serve` 51.0.0 and Spin 4.3.0, handler inside the per-request Tokio runtime):**
+
+| # | Check | Result |
+|---|---|---|
+| V6a | TLS to Postgres: sqlx 0.9.1 `tls-rustls-ring-webpki` (ring built with wasi-sdk 25), Postgres 16 with `ssl=on`, `sslmode=require` | **Works** on both. `pg_stat_ssl` reports `ssl = true`, `TLSv1.3`; insert and count succeed. Certificate verification (`verify-full`) was not tested. |
+| V6b | Outbound HTTP over a Tokio TCP socket (`tokio::net::TcpStream`, hand-written HTTP/1.0 GET) | **Works** on both, 200 in about 4 ms. |
+| V6c | Outbound HTTP through wstd's `wasi:http` client inside `Runtime::block_on` | **Stalls.** The wstd future is never woken by Tokio; it completed only when a Tokio timer fired (3.00 s with a 3 s timeout, 1.00 s with a 1 s timeout). A wstd timer polled inside the Tokio runtime traps. |
+| V6d | Streamed response body whose chunks wait on Tokio timers, polled by wstd after the handler returned | **Fails.** Panic `there is no reactor running`; the response is cut. |
+| V6e | Same body, with the entry pulling every frame through `Runtime::block_on` | **Works** on both: four chunks, 0.81 s for 4 × 200 ms. Bodies that use no Tokio API also stream fine either way. |
+
+Conclusion: **one executor inside the app.** Everything the framework and app code await runs on Tokio; wstd is used only at the `wasi:http` edge and never awaited from inside the Tokio runtime. This is now the B2 and D6 design.
+
 Still not verified:
-- TLS to Postgres from the guest (`rustls` + `ring` compile with wasi-sdk; no handshake was run).
-- wstd I/O (outbound HTTP, streaming bodies) while the request is inside `RT.block_on`. V1b blocks wstd's reactor for the duration of the handler.
+- Postgres TLS with certificate verification (`verify-full`) and a real managed database.
+- A full HTTP client (hyper + rustls) over Tokio sockets on wasi; only a raw socket GET (V6b) and a rustls handshake (V6a) were run.
 - SQLx MySQL on wasi. Tokio `fs` at run time on wasi.
 - Tokio `net` and `getrandom` on WASIX.
 - Cloudflare Queues and Cron; bindings from inside axum handlers; any non-Cloudflare cloud on a real account (emulator only, V5d–V5f).
@@ -98,7 +110,7 @@ Hard blockers and the fix for each:
 |---|---|
 | Tokio `net/fs/process/signal/rt-multi-thread` (E1) | Feature-gate per target; route all spawn/sleep/timeout through one `rt` shim (track A). |
 | SQLx tokio runtime; sealed `Backend` (E3, E8) | New `sqlx-wasi` driver implementing `sqlx::Database` over a host SQL transport, added as a fourth backend (track C). |
-| `reqwest` on wasip2 (E3) | Swap the HTTP client transport behind `laravel::http` client: wstd on WASI, fetch on Workers (D6). |
+| `reqwest` on wasip2 (E3) | Swap the HTTP client transport behind `laravel::http` client: hyper + rustls over Tokio sockets on WASI (V6a, V6b; not wstd, V6c), fetch on Workers (D6). |
 | `cap-std`, closed storage enum (E3, E8) | Add WASI-filesystem and blob variants in the fork (D5). |
 | `crossterm`/`cliclack`, `signal-hook` (E3) | Console UI is native-only; commands run through a console bridge (E6). |
 | Listener in `src/foundation/console.rs` (E8) | New entry points that call `into_router()` per request (B2, B3). |
@@ -177,7 +189,7 @@ Collision rules:
 | W0-5 | `wit/` world for the `wasi` target (Spin interfaces chosen and version-pinned) and the reserved routes `/__laravel/{console,queue/work,schedule/run,health}` with their signing scheme. | Written spec in `docs/contracts.md`. |
 | W0-6 | `laravel.toml` schema (serde structs + JSON schema) in a small shared crate used by CLI and host. | Schema crate merged with round-trip tests. |
 | W0-7 | CI skeleton: per-crate jobs, three-target matrix, baseline-of-known-failures file so each track can turn its own lines green. | Pipeline green on main. |
-| W0-8 | **Done in v3** (section 2.1). Remaining half-day spike: outbound HTTP and a streamed response body while inside the per-request Tokio runtime, and one TLS connection to Postgres from the guest. | Result recorded; entry-point design in B2 confirmed or changed to a Tokio-driven `wasi:http` loop. |
+| W0-8 | **Done in v3** (section 2.1, V1–V6). | Recorded. B2 uses the per-request Tokio runtime for the handler and for every body frame; no wstd futures inside it. |
 
 Estimate: 4–6 working days. Nothing else starts before W0-3..W0-6 are merged.
 
@@ -199,7 +211,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 | ID | Goal | Needs | Done when | Days |
 |---|---|---|---|---|
 | B1 | `laravel-rust-http` builds on both wasm targets: axum without `tokio` feature, `tower-http` without `fs`, no `cap-std`, no `reqwest`. | A1 | Crate compiles on all three modes; native tests unchanged. | 3–4 |
-| B2 | `laravel::main!` and the `wasi` entry: boot once per instance, dispatch through `into_router()`, streaming bodies, client IP and scheme from headers. | B1 | Upstream HTTP suite (`tests/suite_http.rs`) passes through a Wasmtime runner; same wasm passes on Spin. | 3–4 |
+| B2 | `laravel::main!` and the `wasi` entry: boot once per instance, dispatch through `into_router()` inside a current-thread Tokio runtime, pull every response body frame through the same runtime (V6e), read the request body before entering it or bridge it frame by frame, client IP and scheme from headers. No wstd future may be awaited inside the runtime (V6c). | B1 | Upstream HTTP suite (`tests/suite_http.rs`) passes through a Wasmtime runner; same wasm passes on Spin; a streamed response with Tokio timers between chunks passes. | 3–4 |
 | B3 | `workers` entry, including the `Send` bound gap between axum handlers and Workers' single-threaded futures, and `wait_until` for detached work. | B1, A1 | Same suite passes in workerd. | 3–5 |
 | B4 | Views and assets: MiniJinja templates and Vite manifest embedded at build time; static files served by host/Workers assets; Inertia responses (SSR off in v1). | B2 | Starter welcome page renders on all three targets. | 2–3 |
 | B5 | Uploads and streaming: multipart without temp files on wasm, body size limits, SSE. | B2 | Conformance cases `upload`, `sse`, `large-body` pass on all targets. | 2–3 |
@@ -224,7 +236,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 | D3 | Scheduler tick on `/__laravel/schedule/run` with overlap locks. | `crates/schedule` | D1 | A scheduled closure fires once per minute under the host cron trigger and a Workers Cron trigger. | 2–3 |
 | D4 | Mail and notifications over HTTP APIs (log, Resend, SES HTTP); SMTP stays native-only. | `crates/notifications` | D6 | Mail fake tests pass on wasm; a real send works against a mock HTTP server. | 2–3 |
 | D5 | Storage: WASI filesystem disk and blob disk (host blob, R2) added to the `Store` enum. | `crates/http/src/storage` (carved out of track B) | A4 | Storage tests pass on wasm for put/get/delete/url/stream. | 3–4 |
-| D6 | HTTP client transport: wstd on wasi, fetch on workers, same `laravel::http` client API. | `crates/client` | A1 | Client tests pass against a local mock on all targets. | 3–4 |
+| D6 | HTTP client transport: hyper + rustls over Tokio sockets on wasi (V6a, V6b), fetch on workers, same `laravel::http` client API. Outbound hosts must be granted (`-S inherit-network`, Spin `allowed_outbound_hosts`). | `crates/client` | A1 | Client tests, including HTTPS, pass against a local mock on all targets. | 3–4 |
 | D7 | Events, listeners, queued listeners, workflows, feature flags compile and pass on wasm. | `crates/{events,workflow,feature}` | D2 | Their upstream tests pass on the `wasi` target. | 3–5 |
 
 ### Track E: host and CLI (owner of `host/`, `cli/`)
@@ -252,7 +264,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 
 | ID | Goal | Done when | Days |
 |---|---|---|---|
-| G-W | Wasmer/WASIX port, only if D-6 asks for it: fourth artifact (`wasm32-wasmer-wasi`), socket entry point, `getrandom` backend, framework building on the WASIX toolchain (currently rustc 1.97 vs required 1.99), Tokio `net` check. | Conformance app serves under `wasmer run --net`, or a written no with the blocking crate list. | 6–10 |
+| G-W | Wasmer/WASIX port, not in v1 (D-6): fourth artifact (`wasm32-wasmer-wasi`), socket entry point, `getrandom` backend, framework building on the WASIX toolchain (currently rustc 1.97 vs required 1.99), Tokio `net` check. | Conformance app serves under `wasmer run --net`, or a written no with the blocking crate list. | 6–10 |
 | G1 | Cold start and boot cost: pre-initialisation, instance reuse, size budget. | p50/p95 numbers per target recorded; budget enforced in CI. | 3–4 |
 | G2 | Security review: cookies, CSRF, reserved-route signing, outbound allow-list, limits. | Findings fixed or listed. | 3–4 |
 | G3 | Deploy smoke in CI on emulators: workerd with D1/KV/R2, Lambda RIE + Web Adapter, Cloud Run container contract, Azure Functions Core Tools, Spin CLI (all passed for the spike, V5c–V5f). A real-account run per cloud is optional and needs credentials from the project owner. | Starter deployed and exercised once on each; results in the support matrix. | 4–6 |
@@ -292,9 +304,9 @@ Longest chain to the wasi preview: W0 → B1 → B2 → B6 → F3. Longest chain
 
 Reverb/WebSocket broadcasting, `laravel::process`, full-text search, OpenTelemetry export, Redis drivers on wasm, MySQL on wasm, Inertia SSR on wasm, SMTP, multi-tenant hosting, a plugin system. Each stays available in the native mode.
 
-## 9. Decisions needed before Wave 0
+## 9. Decisions (all accepted by the project owner, 2026-12-03)
 
-| ID | Decision | Recommendation |
+| ID | Decision | Accepted choice |
 |---|---|---|
 | D-1 | Fork-and-port `laravel/rust-framework` vs. rewrite | Fork-and-port (section 2). |
 | D-2 | Name and branding: "Laravel" is a trademark of Laravel LLC, and the crate and CLI names would be public | Check before publishing; the code plan does not depend on the name. |
@@ -302,7 +314,7 @@ Reverb/WebSocket broadcasting, `laravel::process`, full-text search, OpenTelemet
 | D-4 | Host: build on Spin's `spin-factors` crates (Apache-2.0) vs. plain Wasmtime | Plain Wasmtime plus our providers for v1; revisit if E3 grows. |
 | D-5 | First database on wasm | **Changed in v3: Postgres first** on wasi (works today with unmodified SQLx, V3c). SQLite dialect (D1, Spin/host SQLite) second, through `sqlx-wasi`. |
 | D-7 | **New in v3.** Accept `--cfg tokio_unstable` on the wasi target (Tokio documents its WASI support as unstable and subject to change) | Accept, pin the Tokio version, and run the conformance suite on every Tokio bump. |
-| D-6 | Mandatory v1 deploy targets | laravel-wasi host (EC2/Cloud Run), Spin, Cloudflare Workers; Azure/GCP Functions as packagers. **Wasmer (v3):** the wasi artifact does not run there; it needs a separate WASIX port (G-W, 6–10 days). Recommendation: leave it out of v1. |
+| D-6 | Mandatory v1 deploy targets | laravel-wasi host (EC2/Cloud Run), Spin, Cloudflare Workers; Azure/GCP Functions as packagers. **Wasmer (v3):** the wasi artifact does not run there; it needs a separate WASIX port (G-W, 6–10 days). Accepted: left out of v1. |
 
 ## 10. Risks
 
@@ -310,9 +322,9 @@ Reverb/WebSocket broadcasting, `laravel::process`, full-text search, OpenTelemet
 |---|---|---|
 | Workers has no Tokio runtime, timers or `Instant` (V1c); the framework has about 60 spawn and 80 timer sites | A2, B3 | All of them go through `laravel_rt` on the workers target; if too invasive, Workers support narrows to the API surface that passes. |
 | `tokio_unstable` WASI support changes between Tokio releases | CI on Tokio bumps | Pin Tokio; D-7. |
-| Per-request Tokio runtime blocks wstd's reactor; mixing wstd I/O inside it is untested | W0-8 remainder | Drive `wasi:http` from Tokio directly instead of wstd if it fails. |
+| wstd futures stall inside the Tokio runtime (V6c), so any dependency that uses wstd or `wasi:http` client calls directly will hang | B2, D6 | One-executor rule: Tokio only inside the app; lint for `wstd::` outside the entry crate. |
 | One instance per request means one set of Postgres connections per request (V3c) | C4 | Pool outside the guest; cap the guest pool at 1–2. |
-| Wasmer needs its own toolchain, which is behind the framework's Rust version, and `getrandom` 0.4 does not build there (V4e) | G-W | Keep Wasmer out of v1 unless D-6 requires it. |
+| Wasmer needs its own toolchain, which is behind the framework's Rust version, and `getrandom` 0.4 does not build there (V4e) | G-W | Wasmer is out of v1 (D-6). |
 | `Send` bounds vs. Workers' single thread | B3 | Wrap JS futures with `worker::send`; if too invasive, Workers support narrows to the API surface that passes. |
 | D1 semantics (no interactive transactions, size limits) | C3 | Document the supported subset; fail clearly; Workers + Hyperdrive Postgres as a later option. |
 | Per-request boot cost on Spin and `wasmtime serve` | G1 | Pre-initialise the component; our host reuses instances. |
