@@ -23,6 +23,9 @@ worker-build --release
 source "${ROOT_DIR}/scripts/lib/app-checks.sh"
 
 host_checks() {
+    # The console bridge is mounted on a Worker too, and a Worker has no database to record a nonce in yet.
+    expect "an unsigned request to the console bridge is refused" "401" -o /dev/null -w '%{http_code}' \
+        -H "Content-Type: application/json" -d '{"argv":["route:list"]}' "http://localhost:${PORT}/__laravel/console"
     expect "a handler awaits a binding, whose future isn't Send" "stored in KV" "${BASE}/binding"
     expect "the Worker's variables are the application's environment" "Laravel on Workers" "${BASE}/name"
     # Cloudflare's assets answer for a file in `public`, before the Worker is asked.

@@ -16,8 +16,8 @@ WebAssembly targets. This page records what is checked, where, and what password
 | Register, `/me`, logout, wrong password (422), login | yes | yes | not yet |
 
 Registration and login need a `users` table. A Worker has no database until `sqlx-wasi` and the D1
-transport (tasks C2 and C3), so that row is checked on Wasmtime and Spin only. A guest runs no
-migrations yet (task C5): the script creates `users` and `sessions` with `psql`.
+transport (tasks C2 and C3), so that row is checked on Wasmtime and Spin only. The tables are
+made by `migrate`, which the script asks the guest to run over the console bridge.
 
 ## Session stores
 

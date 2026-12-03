@@ -28,6 +28,8 @@ CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}
 
 # shellcheck source=scripts/lib/app-checks.sh
 source "${ROOT_DIR}/scripts/lib/app-checks.sh"
+# shellcheck source=scripts/lib/console.sh
+source "${ROOT_DIR}/scripts/lib/console.sh"
 # shellcheck source=scripts/lib/postgres.sh
 source "${ROOT_DIR}/scripts/lib/postgres.sh"
 # `spin.toml` grants the component the one address the server is started on.
@@ -35,26 +37,35 @@ unset LARAVEL_TEST_POSTGRES_URL
 start_postgres
 trap 'kill "${server}" 2>/dev/null || true; rm -f "${log}"; stop_postgres' EXIT
 
-# What the starter's first migration makes: a guest runs no migrations yet.
-postgres_sql '
-    CREATE TABLE users (
-        id BIGSERIAL PRIMARY KEY,
-        name VARCHAR(255) NOT NULL,
-        email VARCHAR(255) NOT NULL UNIQUE,
-        email_verified_at TIMESTAMP(6) NULL,
-        password VARCHAR(255) NOT NULL,
-        remember_token VARCHAR(100) NULL,
-        created_at TIMESTAMP(6) NULL,
-        updated_at TIMESTAMP(6) NULL
-    );
-    CREATE TABLE sessions (
-        id VARCHAR(255) PRIMARY KEY,
-        user_id BIGINT NULL,
-        ip_address VARCHAR(45) NULL,
-        user_agent TEXT NULL,
-        payload TEXT NOT NULL,
-        last_activity TIMESTAMP(6) NOT NULL
-    );'
+APP_KEY="base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+# The guest's own commands, which its host asks it to run over the signed console bridge: its tables
+# are made by `migrate`, before anything else is asked of it.
+host_setup() {
+    local site="${BASE%/api}" output
+    expect "an unsigned request to the console bridge is refused" "401" -o /dev/null -w '%{http_code}' \
+        -H "Content-Type: application/json" -d '{"argv":["migrate"]}' "${site}/__laravel/console"
+    output="$(console "${site}" "base64:$(printf 'B%.0s' {1..43})=" route:list 2>&1 || true)"
+    [[ "${output}" == *"answered 401"* ]] || fail "a request signed with another key: ${output}"
+    echo "ok   a request signed with another key is refused"
+
+    # Each host starts from an empty database: the one before it left its rows there.
+    output="$(console "${site}" "${APP_KEY}" migrate:fresh --force 2>&1)" || fail "migrate:fresh: ${output}"
+    echo "ok   migrate:fresh runs in the guest"
+    output="$(console "${site}" "${APP_KEY}" migrate --force 2>&1)" || fail "migrate: ${output}"
+    echo "ok   migrate finds nothing left to run"
+    output="$(console "${site}" "${APP_KEY}" migrate:status 2>&1)" || fail "migrate:status: ${output}"
+    [[ "${output}" == *"create_users_table"* ]] || fail "migrate:status doesn't list the migration: ${output}"
+    echo "ok   migrate:status lists what ran"
+    output="$(CONSOLE_REPLAY=1 console "${site}" "${APP_KEY}" route:list 2>&1 || true)"
+    [[ "${output}" == *"answered 401"* ]] || fail "a replayed request: ${output}"
+    echo "ok   a replayed request is refused"
+    output="$(console "${site}" "${APP_KEY}" route:list 2>&1)" || fail "route:list: ${output}"
+    [[ "${output}" == *"/register"* && "${output}" == *"/api/db"* ]] || fail "route:list misses routes: ${output}"
+    echo "ok   route:list shows the application's routes"
+    console "${site}" "${APP_KEY}" no:such-command >/dev/null 2>&1 && fail "an unknown command exited with 0"
+    echo "ok   an unknown command's exit code comes back"
+}
 
 # `expect_as <cookie jar> <what> <expected> curl-arguments...`: `expect`, as a JSON client that keeps its
 # cookies and sends the CSRF token.
@@ -89,6 +100,14 @@ auth_checks() {
     expect_as "${other}" "the right password logs in" "logged in ${email}" \
         -d "email=${email}" -d "password=a-long-password" "${site}/login"
     expect_as "${other}" "and the user is known on the next request" "Taylor <${email}>" "${site}/me"
+
+    # `db:seed` creates a user from the model's factory.
+    local seeded="${jar}" output
+    : >"${seeded}"
+    output="$(console "${site}" "${APP_KEY}" db:seed --force 2>&1)" || fail "db:seed: ${output}"
+    curl -s -o /dev/null -c "${seeded}" -b "${seeded}" "${site}/visits"
+    expect_as "${seeded}" "the user db:seed made logs in" "logged in seeded@example.com" \
+        -d "email=seeded@example.com" -d "password=password" "${site}/login"
     rm -f "${jar}" "${other}"
 }
 

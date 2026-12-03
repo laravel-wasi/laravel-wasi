@@ -54,6 +54,10 @@ run_under() {
         sleep 1
     done
     [[ -n "${ready}" ]] || fail "the host never answered"
+    # What a script's application needs before it can answer, such as its tables.
+    if declare -F host_setup >/dev/null; then
+        host_setup
+    fi
 
     expect "a route answers" "Hello from Laravel" "${BASE}/"
     expect "the application boots once in an instance" "boots=1 requests=1" "${BASE}/instance"
