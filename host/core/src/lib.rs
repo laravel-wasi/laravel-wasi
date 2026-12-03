@@ -278,21 +278,23 @@ impl Host {
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
         let state = self.handler.state();
-        let started = Instant::now();
+        // One deadline covers the wait for a turn, the body, the guest, and the response's body.
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(state.options.limits.request)
+            .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365));
         let Ok(permit) = Arc::clone(&state.permits).acquire_owned().await else {
             return plain(StatusCode::SERVICE_UNAVAILABLE);
         };
-        // Time spent waiting for a turn counts against the request.
         let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         if let Some(limit) = state.options.limits.max_body {
             if http_body::Body::size_hint(request.body()).lower() > limit as u64 {
                 return plain(StatusCode::PAYLOAD_TOO_LARGE);
             }
             let (parts, body) = request.into_parts();
-            let Some(left) = state.options.limits.request.checked_sub(started.elapsed()) else {
-                return plain(StatusCode::GATEWAY_TIMEOUT);
-            };
-            let body = match tokio::time::timeout(left, Limited::new(body, limit).collect()).await {
+            let body = match tokio::time::timeout_at(deadline, Limited::new(body, limit).collect())
+                .await
+            {
                 Ok(Ok(body)) => body,
                 Ok(Err(error)) if error.is::<LengthLimitError>() => {
                     return plain(StatusCode::PAYLOAD_TOO_LARGE);
@@ -305,35 +307,38 @@ impl Host {
                 body.map_err(|never| match never {}).boxed_unsync(),
             );
         }
-        let Some(left) = state.options.limits.request.checked_sub(started.elapsed()) else {
+        if tokio::time::Instant::now() >= deadline {
             return plain(StatusCode::GATEWAY_TIMEOUT);
-        };
+        }
         if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
             request
                 .headers_mut()
                 .insert(HeaderName::from_static(CLIENT_ADDR_HEADER), peer);
         }
 
-        // The handler's own deadline starts when an instance takes the request; this one also covers
-        // the instance's boot.
-        match tokio::time::timeout(left, self.handler.handle((), request)).await {
+        // The instance's boot also counts against the deadline.
+        match tokio::time::timeout_at(deadline, self.handler.handle(deadline, request)).await {
             // The request's turn lasts until its response's body has been sent.
             Ok(Ok(response)) => response.map(|body| {
                 Held {
                     body,
+                    deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
                     _permit: permit,
                 }
                 .boxed_unsync()
             }),
             Ok(Err(error)) => {
-                let status = if error.is::<ExpirationError>() {
-                    StatusCode::GATEWAY_TIMEOUT
-                } else if let Some(response) = error.downcast_ref::<ErrorResponse>() {
-                    response.status()
-                } else {
-                    tracing::error!("a request failed: {error:?}");
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
+                // A guest computing at the deadline is stopped by the epoch, a trap rather than an
+                // expiration.
+                let status =
+                    if error.is::<ExpirationError>() || tokio::time::Instant::now() >= deadline {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else if let Some(response) = error.downcast_ref::<ErrorResponse>() {
+                        response.status()
+                    } else {
+                        tracing::error!("a request failed: {error:?}");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
                 plain(status)
             }
             Err(_) => plain(StatusCode::GATEWAY_TIMEOUT),
@@ -341,9 +346,11 @@ impl Host {
     }
 }
 
-/// A response's body, and the turn its request holds while the body is sent.
+/// A response's body, and the turn its request holds while the body is sent. The body ends with an
+/// error at the request's deadline.
 struct Held {
     body: WasiBody,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -355,11 +362,18 @@ impl http_body::Body for Held {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let Some(deadline) = self.deadline.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if deadline.as_mut().poll(cx).is_ready() {
+            self.deadline = None;
+            return Poll::Ready(Some(Err(wasmtime_wasi_http::Error::HttpResponseTimeout)));
+        }
         Pin::new(&mut self.body).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.deadline.is_none() || self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
@@ -416,8 +430,9 @@ fn plain(status: StatusCode) -> Response<WasiBody> {
     response
 }
 
+/// The epoch ticks that pass `duration` for certain: the next tick may come at any moment.
 fn ticks(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis() / EPOCH.as_millis())
+    u64::try_from(duration.as_millis().div_ceil(EPOCH.as_millis()))
         .unwrap_or(u64::MAX)
         .saturating_add(1)
 }
@@ -502,7 +517,6 @@ impl HandlerState for Served {
             state: Worker {
                 id: self.next_instance.fetch_add(1, Ordering::Relaxed),
                 requests: limits.requests_per_instance,
-                request: limits.request,
             },
         })
     }
@@ -511,12 +525,12 @@ impl HandlerState for Served {
 struct Worker {
     id: u64,
     requests: usize,
-    request: Duration,
 }
 
 impl WorkerState for Worker {
     type StoreData = Guest;
-    type RequestData = ();
+    /// The request's deadline, set when it was admitted.
+    type RequestData = tokio::time::Instant;
 
     fn should_accept_request(&self, concurrent: usize, total: usize) -> ShouldAccept {
         if total >= self.requests {
@@ -532,11 +546,13 @@ impl WorkerState for Worker {
     fn on_request_start(
         &self,
         mut store: StoreContextMut<'_, Guest>,
-        (): (),
+        deadline: tokio::time::Instant,
         _: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>> {
-        store.set_epoch_deadline(ticks(self.request));
-        Box::pin(tokio::time::sleep(self.request))
+        store.set_epoch_deadline(ticks(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        ));
+        Box::pin(tokio::time::sleep_until(deadline))
     }
 
     fn drop(&self, store: Store<Guest>, result: wasmtime::Result<()>) {

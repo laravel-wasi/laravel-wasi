@@ -193,6 +193,14 @@ awk -v s="${streamed}" 'BEGIN { exit !(s > 2.5 && s < 6) }' || fail "a stream pa
 echo "ok   a stream past the limit is cut off (${streamed}s)"
 expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
 
+# The limit runs from admission: two seconds of upload leave the stream about one more.
+streamed="$( (sleep 2; printf x) | curl -s -N --max-time 20 -o /dev/null -w '%{time_total}' \
+    -X GET -T - "${BASE}/drip" || true)"
+awk -v s="${streamed}" 'BEGIN { exit !(s > 2.5 && s < 4.5) }' \
+    || fail "a stream after a slow upload ran for ${streamed}s"
+echo "ok   a slow upload counts against the stream's limit (${streamed}s)"
+expect "and the next request is answered" "Hello from Laravel" "${BASE}/"
+
 # A request in flight when the host is told to stop is answered, and the host exits cleanly.
 slow="$(mktemp)"
 curl -s --max-time 20 "${BASE}/slow" >"${slow}" &

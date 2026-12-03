@@ -50,7 +50,7 @@ in the host environment rather than writing them as literals.
 | Option | Without a manifest | What it limits |
 |---|---|---|
 | `--memory-limit <MiB>` | 512 | An instance's linear memory. Growth past it is refused, and the request is answered `500`. In a manifest, use `limits.max_memory_mb` (default 128). |
-| `--request-timeout <seconds>` | 30 | A request, its instance's boot included. Past it the request is answered `504` and the instance is dropped, whether the guest was computing or waiting. A streamed response, such as server-sent events, is cut off when it is reached. In a manifest, use `limits.request_timeout_ms` (default 30000). |
+| `--request-timeout <seconds>` | 30 | A request, timed from when the host admits it: the wait for a turn, the request body, the instance's boot, and the response body all count. Past it the request is answered `504` and the instance is dropped, whether the guest was computing or waiting. A streamed response, such as server-sent events, is cut off when it is reached. In a manifest, use `limits.request_timeout_ms` (default 30000). |
 | `--idle-timeout <seconds>` | 60 | How long an instance waits for its next request. |
 | `--requests-per-instance <n>` | 1 | How many requests an instance answers, one at a time. With more than one, statics such as the booted application and its connection pool are kept between requests. |
 | `--concurrent-requests <n>` | 64 | Requests answered at once. The rest wait, and the wait counts against their timeout. In a manifest, use `limits.max_concurrent_instances` (default 64). |
