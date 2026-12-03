@@ -29,11 +29,7 @@
     "laravel-rust-client": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-http": {
       "native": "pass",
@@ -43,47 +39,27 @@
     "laravel-rust-queue": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-events": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-notifications": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-schedule": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-workflow": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     },
     "laravel-rust-feature": {
       "native": "pass",
@@ -98,11 +74,7 @@
     "laravel-rust": {
       "native": "pass",
       "wasm32-wasip2": "pass",
-      "wasm32-unknown-unknown": {
-        "xfail": [
-          "getrandom"
-        ]
-      }
+      "wasm32-unknown-unknown": "pass"
     }
   }
 }

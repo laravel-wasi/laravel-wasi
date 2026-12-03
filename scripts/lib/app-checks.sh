@@ -1,0 +1,85 @@
+# Sourced by the scripts that serve `tests/wasi-app` under a host: what the application must answer
+# behind any entry. The caller sets `BASE` and `PORT`.
+
+log="$(mktemp)"
+server=""
+trap 'kill "${server}" 2>/dev/null || true; rm -f "${log}"' EXIT
+
+fail() {
+    cat "${log}" >&2
+    echo "FAILED under ${host}: $*" >&2
+    exit 1
+}
+
+# `expect <what> <expected> curl-arguments...`: the response body must be exactly `<expected>`.
+expect() {
+    local what="$1" expected="$2" actual
+    shift 2
+    actual="$(curl -s --max-time 20 "$@")" || fail "${what}: no response"
+    [[ "${actual}" == "${expected}" ]] || fail "${what}: expected \`${expected}\`, got \`${actual:0:300}\`"
+    echo "ok   ${what}"
+}
+
+# `expect_match <what> <regex> curl-arguments...`
+expect_match() {
+    local what="$1" pattern="$2" actual
+    shift 2
+    actual="$(curl -s --max-time 20 "$@")" || fail "${what}: no response"
+    [[ "${actual}" =~ ${pattern} ]] || fail "${what}: expected to match \`${pattern}\`, got \`${actual:0:300}\`"
+    echo "ok   ${what}"
+}
+
+# `run_under <host> <client-ip> <detached> command...`: serves the application with the command and checks it.
+# `<detached>` is non-empty where a task that a handler leaves behind keeps running after the response.
+run_under() {
+    host="$1"
+    local client_ip="$2" detached="$3"
+    shift 3
+    echo "== ${host}"
+    "$@" >"${log}" 2>&1 &
+    server=$!
+
+    local ready=""
+    for _ in $(seq 1 120); do
+        kill -0 "${server}" 2>/dev/null || fail "the host exited before serving"
+        if curl -s -o /dev/null --max-time 20 "${BASE}/"; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    [[ -n "${ready}" ]] || fail "the host never answered"
+
+    expect "a route answers" "Hello from Laravel" "${BASE}/"
+    expect "the application boots once in an instance" "boots=1 requests=1" "${BASE}/instance"
+    expect "the request body reaches the handler" "hello body" -X POST -d "hello body" "${BASE}/echo"
+    expect "a handler waits on a timer" "slept" "${BASE}/sleep"
+    expect "the status of an unmatched request is 404" "404" -o /dev/null -w '%{http_code}' "${BASE}/missing"
+
+    # The client's address, where the host reports one, and never the header it came in.
+    expect "the scheme, the host and the client's address" \
+        "ip=${client_ip} secure=false url=http://localhost:${PORT}/api/client forwarded=false" "${BASE}/client"
+    expect_match "a client can't choose its own address" "^ip=${client_ip} " \
+        -H "spin-client-addr: 203.0.113.9:1" "${BASE}/client"
+
+    # Four chunks, each after a 200 ms timer that fires once the handler has returned.
+    local stream seconds
+    stream="$(curl -sN --max-time 20 -w '%{time_total}' "${BASE}/stream")" || fail "the stream: no response"
+    seconds="${stream##*$'\n'}"
+    [[ "${stream%$'\n'*}" == $'chunk 0\nchunk 1\nchunk 2\nchunk 3' ]] || fail "the stream: got \`${stream:0:300}\`"
+    awk -v s="${seconds}" 'BEGIN { exit !(s >= 0.8 && s < 10) }' || fail "the stream took ${seconds}s, not about 0.8s"
+    echo "ok   a streamed response waits on timers between chunks (${seconds}s)"
+
+    if [[ -n "${detached}" ]]; then
+        # The task sleeps 500 ms after its response was sent.
+        expect "a handler leaves a task behind" "detached" "${BASE}/detached"
+        sleep 1
+        expect "the task it left behind runs to its end" "true" "${BASE}/detached/done"
+    fi
+    if declare -F host_checks >/dev/null; then
+        host_checks
+    fi
+
+    kill "${server}" 2>/dev/null || true
+    wait "${server}" 2>/dev/null || true
+}

@@ -1,0 +1,13 @@
+name = "laravel-workers-app"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[vars]
+APP_NAME = "Laravel on Workers"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "00000000000000000000000000000000"

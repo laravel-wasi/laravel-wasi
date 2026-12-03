@@ -145,6 +145,15 @@ jobs:
           done
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy --locked -p laravel-wasi-platform --target wasm32-unknown-unknown --no-default-features --features runtime-workers -- -D warnings
 
+      - name: Lint the Workers entry and the application behind it
+        env:
+          RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+        run: |
+          (cd framework && cargo clippy --locked -p laravel-rust -p laravel-workers-entry --target wasm32-unknown-unknown --no-default-features --features runtime-workers -- -D warnings)
+          cd tests/workers-app
+          cargo fmt -- --check
+          cargo clippy --locked --release --target wasm32-unknown-unknown -- -D warnings
+
       - name: Suites in workerd
         env:
           WRANGLER_SEND_METRICS: "false"
@@ -156,6 +165,11 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: "false"
         run: ./scripts/test-rt-workerd.sh crates/platform/tests/workerd
+
+      - name: An application behind laravel::main! in workerd
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: ./scripts/test-workers-app.sh
 
   framework-native:
     name: Framework (Native Tests)
