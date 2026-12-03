@@ -1,0 +1,13 @@
+[package]
+name = "laravel-wasi-platform-spin"
+description = "Runs the platform adapter contract suite as a wasi:http component under Spin."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+laravel-wasi-platform = { path = "../..", default-features = false, features = ["runtime-wasi"] }
+laravel-wasi-rt = { path = "../../../rt", default-features = false, features = ["runtime-wasi"] }
+wstd = "0.6.8"
+
+[workspace]

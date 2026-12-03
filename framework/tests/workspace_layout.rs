@@ -105,7 +105,7 @@ fn crates_that_define_the_same_module_depend_on_each_other() {
 /// because database and HTTP don't depend on each other, and the services above them compile side
 /// by side.
 const GRAPH: &[(&str, &[&str])] = &[
-    ("laravel-wasi-platform", &[]),
+    ("laravel-wasi-platform", &["laravel-wasi-rt"]),
     ("laravel-wasi-rt", &[]),
     ("laravel-rust-macro-support", &[]),
     ("laravel-rust-macros", &["laravel-rust-macro-support"]),

@@ -55,7 +55,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
             &["event"],
         ],
     ),
-    ("platform", &[&["fake"]]),
+    ("platform", &[&["fake"], &["system"], &["spin"], &["workers"]]),
     ("redis", &[&["redis"]]),
     ("reverb", &[&["reverb"]]),
     ("rt", &[&["workers"]]),

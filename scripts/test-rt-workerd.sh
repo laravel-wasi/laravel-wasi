@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs the laravel_rt suite inside workerd (wrangler's local runtime) and prints its report.
+# Runs a suite Worker inside workerd (wrangler's local runtime) and prints its report. The Worker is
+# the directory given, or the laravel_rt one.
 # Needs `worker-build` (cargo install worker-build) and either `npx` or `bun`.
 set -euo pipefail
 
@@ -7,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WRANGLER_VERSION="4.170.0"
 PORT="${PORT:-8791}"
 
-cd "${ROOT_DIR}/framework/crates/rt/tests/workerd"
+cd "${ROOT_DIR}/${1:-framework/crates/rt/tests/workerd}"
 
 if command -v npx >/dev/null; then
     runner=(npx --yes)

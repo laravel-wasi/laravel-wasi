@@ -1,0 +1,16 @@
+[package]
+name = "laravel-wasi-platform-workerd"
+description = "Runs the platform adapter contract suite inside workerd, against D1, KV and R2."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+console_error_panic_hook = "0.1"
+laravel-wasi-platform = { path = "../..", default-features = false, features = ["runtime-workers"] }
+worker = { version = "0.9", features = ["d1"] }
+
+[workspace]
