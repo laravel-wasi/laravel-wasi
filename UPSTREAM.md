@@ -34,6 +34,7 @@ Everything else under `framework/` is byte-identical to upstream, apart from the
 | `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
 | `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
 | `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
+| `crates/database/src/db/migrations/refresh.rs`, `tests/refresh_database.rs` | A test database's slot unlocks its lock file when dropped, so a process another test is spawning can't keep the slot taken; fixes an intermittent upstream test failure |
 | `crates/core/tests/` (new) | Discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `crates/platform/src/{spin.rs,workers.rs,system.rs}` (new), `crates/platform/tests/` (new) | The Spin and Workers adapters, and their contract suite run under Spin and workerd |
 | `Cargo.lock` | Regenerated for the above |
