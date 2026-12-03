@@ -2472,6 +2472,7 @@ dependencies = [
  "laravel-rust-validation-macros",
  "laravel-rust-workflow",
  "laravel-vite-rust",
+ "laravel-wasi-platform",
  "laravel-wasi-rt",
  "libc",
  "log",
@@ -3112,6 +3113,15 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "laravel-wasi-platform"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
