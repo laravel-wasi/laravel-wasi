@@ -22,7 +22,7 @@ test-native:
 # Run the contract tests: manifest, WIT world, laravel_rt and laravel_platform.
 test-contracts:
     cargo test --workspace
-    cd framework && cargo test -p laravel-wasi-rt -p laravel-wasi-platform
+    cd framework && cargo test -p laravel-wasi-rt
 
 # Check all three target modes against ci/target-baseline.json.
 check-targets:
@@ -55,4 +55,4 @@ test-wasi-http:
 test-platform:
     ./scripts/install-spin.sh
     ./scripts/test-platform-spin.sh
-    ./scripts/test-rt-workerd.sh framework/crates/platform/tests/workerd
+    ./scripts/test-rt-workerd.sh crates/platform/tests/workerd

@@ -1,4 +1,0 @@
-/target
-# Written by tests that forget to keep sessions in memory.
-/storage
-/.cargo/config.local.toml

@@ -23,6 +23,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: The framework submodule is pinned to a commit on the fork's wasi branch
+        run: |
+          git -C framework fetch --quiet origin wasi
+          git -C framework merge-base --is-ancestor HEAD FETCH_HEAD
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
@@ -44,17 +51,21 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Contract crates (laravel_rt, laravel_platform)
-        working-directory: framework
         run: |
-          cargo test -p laravel-wasi-rt -p laravel-wasi-platform
-          cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --all-targets -- -D warnings
-          cargo clippy -p laravel-wasi-rt -p laravel-wasi-platform --target wasm32-unknown-unknown -- -D warnings
+          rustup target add wasm32-unknown-unknown
+          cargo clippy -p laravel-wasi-platform --target wasm32-unknown-unknown -- -D warnings
+          cd framework
+          cargo test -p laravel-wasi-rt
+          cargo clippy -p laravel-wasi-rt --all-targets -- -D warnings
+          cargo clippy -p laravel-wasi-rt --target wasm32-unknown-unknown -- -D warnings
 
   runtime-shim:
     name: Runtime & Core (Wasmtime, Spin, workerd)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
@@ -62,11 +73,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
+            . -> target
             framework -> target
             framework/crates/rt/tests/workerd -> target
             framework/crates/rt/tests/wasi-http -> target
-            framework/crates/platform/tests/spin -> target
-            framework/crates/platform/tests/workerd -> target
+            crates/platform/tests/spin -> target
+            crates/platform/tests/workerd -> target
 
       - name: laravel_rt suite under Wasmtime
         run: |
@@ -102,18 +114,17 @@ jobs:
           CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
           AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
         run: |
-          (cd framework && cargo clippy --locked -p laravel-wasi-platform --target wasm32-wasip2 --no-default-features --features runtime-wasi -- -D warnings)
-          cd framework/crates/platform/tests/spin
+          (cargo clippy --locked -p laravel-wasi-platform --target wasm32-wasip2 --no-default-features --features runtime-wasi -- -D warnings)
+          cd crates/platform/tests/spin
           cargo fmt -- --check
           cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
 
       - name: Lint the workerd test crates and the Workers adapter
         run: |
           rustup target add wasm32-unknown-unknown
-          for crate in rt platform; do
-            (cd "framework/crates/${crate}/tests/workerd" && cargo fmt -- --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings)
+          for crate in framework/crates/rt crates/platform; do
+            (cd "${crate}/tests/workerd" && cargo fmt -- --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings)
           done
-          cd framework
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy --locked -p laravel-wasi-platform --target wasm32-unknown-unknown --no-default-features --features runtime-workers -- -D warnings
 
       - name: Suites in workerd
@@ -126,13 +137,15 @@ jobs:
       - name: Platform adapter contract suite in workerd (D1, KV, R2)
         env:
           WRANGLER_SEND_METRICS: "false"
-        run: ./scripts/test-rt-workerd.sh framework/crates/platform/tests/workerd
+        run: ./scripts/test-rt-workerd.sh crates/platform/tests/workerd
 
   framework-native:
     name: Framework (Native Tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
@@ -165,6 +178,8 @@ jobs:
           - wasm32-unknown-unknown
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install

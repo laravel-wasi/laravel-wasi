@@ -14,7 +14,7 @@ else
     spin="$(command -v spin)" || { echo "spin not found; run scripts/install-spin.sh" >&2; exit 1; }
 fi
 
-cd "${ROOT_DIR}/framework/crates/platform/tests/spin"
+cd "${ROOT_DIR}/crates/platform/tests/spin"
 
 CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar" \
     RUSTFLAGS="--cfg tokio_unstable" cargo build --locked --release --target wasm32-wasip2
