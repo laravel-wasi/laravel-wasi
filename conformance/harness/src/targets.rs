@@ -175,9 +175,50 @@ async fn ensure_wasi_component(opts: &RunOptions) -> Result<PathBuf, String> {
     Ok(artifact)
 }
 
-async fn kill_child(child: &mut Child) {
+/// A file for a target server's output, as its stdout and stderr, and where it is.
+fn server_log(target: &str) -> (Stdio, Stdio, PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "laravel-wasi-conformance-{target}-{}.log",
+        std::process::id()
+    ));
+    let pair = std::fs::File::create(&path).and_then(|file| Ok((file.try_clone()?, file)));
+    match pair {
+        Ok((stdout, stderr)) => (stdout.into(), stderr.into(), path),
+        Err(_) => (Stdio::null(), Stdio::null(), path),
+    }
+}
+
+/// Why a target server wasn't ready, after printing the end of what it wrote: the report repeats
+/// its reason for every case, so the output goes to stderr once.
+fn not_ready(target: &str, reason: String, log: &Path) -> String {
+    let output = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.is_empty() {
+        return format!("{reason} (the {target} server wrote nothing)");
+    }
+    eprintln!("--- the {target} server's output ---");
+    for line in &lines[lines.len().saturating_sub(40)..] {
+        eprintln!("{line}");
+    }
+    eprintln!("--- end of the {target} server's output ---");
+    format!("{reason} (the {target} server's output is on stderr)")
+}
+
+/// Stops a target server and removes its log. It is asked to stop first, so a wrapper such as
+/// `npx wrangler dev` stops the processes it started, and killed if it hasn't a few seconds later.
+async fn kill_child(child: &mut Child, log: &Path) {
+    #[cfg(unix)]
+    if let Some(id) = child.id() {
+        let asked = std::process::Command::new("kill")
+            .args(["-TERM", &id.to_string()])
+            .status();
+        if asked.is_ok_and(|status| status.success()) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        }
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
+    let _ = std::fs::remove_file(log);
 }
 
 async fn run_native(opts: &RunOptions) -> TargetReport {
@@ -211,6 +252,7 @@ async fn run_native(opts: &RunOptions) -> TargetReport {
         Err(err) => return TargetReport::failed_target("native", err, &suite::case_ids()),
     };
 
+    let (log_out, log_err, log) = server_log("native");
     let mut child = match Command::new(&bin)
         .current_dir(&app_dir)
         .arg("serve")
@@ -227,8 +269,8 @@ async fn run_native(opts: &RunOptions) -> TargetReport {
         )
         .env("CACHE_STORE", "memory")
         .env("SESSION_DRIVER", "cookie")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log_out)
+        .stderr(log_err)
         .spawn()
     {
         Ok(c) => c,
@@ -250,10 +292,14 @@ async fn run_native(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::failed_target("native", err, &suite::case_ids()),
+        Err(err) => TargetReport::failed_target(
+            "native",
+            not_ready("native", err, &log),
+            &suite::case_ids(),
+        ),
     };
 
-    kill_child(&mut child).await;
+    kill_child(&mut child, &log).await;
     report
 }
 
@@ -363,6 +409,7 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
     };
 
     let app_dir = opts.repo_root.join("conformance/app");
+    let (log_out, log_err, log) = server_log("spin");
     let mut child = match Command::new(&spin_bin)
         .current_dir(&app_dir)
         .args([
@@ -372,8 +419,8 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
             "--listen",
             &format!("127.0.0.1:{port}"),
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log_out)
+        .stderr(log_err)
         .spawn()
     {
         Ok(c) => c,
@@ -395,10 +442,12 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::failed_target("spin", err, &suite::case_ids()),
+        Err(err) => {
+            TargetReport::failed_target("spin", not_ready("spin", err, &log), &suite::case_ids())
+        }
     };
 
-    kill_child(&mut child).await;
+    kill_child(&mut child, &log).await;
     report
 }
 
@@ -462,6 +511,7 @@ async fn run_workerd(opts: &RunOptions) -> TargetReport {
         Err(err) => return TargetReport::failed_target("workerd", err, &suite::case_ids()),
     };
 
+    let (log_out, log_err, log) = server_log("workerd");
     let mut child = match Command::new("npx")
         .current_dir(&workers_dir)
         .args([
@@ -474,8 +524,8 @@ async fn run_workerd(opts: &RunOptions) -> TargetReport {
             "--port",
             &port.to_string(),
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log_out)
+        .stderr(log_err)
         .spawn()
     {
         Ok(c) => c,
@@ -497,9 +547,13 @@ async fn run_workerd(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::failed_target("workerd", err, &suite::case_ids()),
+        Err(err) => TargetReport::failed_target(
+            "workerd",
+            not_ready("workerd", err, &log),
+            &suite::case_ids(),
+        ),
     };
 
-    kill_child(&mut child).await;
+    kill_child(&mut child, &log).await;
     report
 }
