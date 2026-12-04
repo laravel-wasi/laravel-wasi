@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 
 use crate::ConditionalDelete;
@@ -649,8 +650,15 @@ fn directory_list(root: &Path, prefix: &str) -> Result<Vec<Metadata>, Error> {
     Ok(found)
 }
 
-fn s3_error(error: impl std::error::Error) -> Error {
-    Error::Other(aws_sdk_s3::error::DisplayErrorContext(error).to_string())
+/// S3's answer in a few words: its error code and message, or the whole failure when it never
+/// answered.
+fn s3_error(error: impl std::error::Error + ProvideErrorMetadata) -> Error {
+    match (error.code(), error.message()) {
+        (Some("AccessDenied"), _) => Error::AccessDenied,
+        (Some(code), Some(message)) => Error::Other(format!("S3 answered {code}: {message}")),
+        (Some(code), None) => Error::Other(format!("S3 answered {code}")),
+        _ => Error::Other(aws_sdk_s3::error::DisplayErrorContext(error).to_string()),
+    }
 }
 
 fn millis(time: Option<&aws_sdk_s3::primitives::DateTime>) -> Option<u64> {
@@ -707,7 +715,12 @@ impl S3 {
             last_modified: millis(object.last_modified()),
             key,
         };
-        let bytes = object.body.collect().await.map_err(s3_error)?.to_vec();
+        let bytes = object
+            .body
+            .collect()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?
+            .to_vec();
         Ok(Some(Object { metadata, bytes }))
     }
 
@@ -823,7 +836,7 @@ impl S3 {
                     if let Err(error) = cleanup.send().await {
                         tracing::warn!(
                             disk = %self.disk,
-                            error = %s3_error(error),
+                            error = ?s3_error(error),
                             "couldn't remove the conditional-delete probe `{probe}`"
                         );
                     }
@@ -842,10 +855,13 @@ impl S3 {
         probed.copied().map_err(|error| {
             Error::Other(format!(
                 "couldn't find out whether disk `{0}`'s S3 endpoint enforces `If-Match` on \
-                 deletes ({1}). Set `storage.disks.{0}.conditional_delete` to say",
+                 deletes: {1}. Set `storage.disks.{0}.conditional_delete` to say, or allow the \
+                 disk's credentials to write and delete under `{RESERVED}/probe/`",
                 self.disk,
                 match error {
                     Error::Other(why) => why,
+                    Error::AccessDenied =>
+                        format!("its credentials may not write `{RESERVED}/probe/`"),
                     error => format!("{error:?}"),
                 }
             ))
@@ -1408,6 +1424,69 @@ mod tests {
         a_replaced_object_is_kept(&disk).await;
     }
 
+    /// Credentials that `scripts/test-platform-host.sh` lets write only under `uploads/`.
+    #[tokio::test]
+    async fn s3_credentials_kept_from_the_probe_still_delete_when_told_how() {
+        let (Ok(endpoint), Ok(access_key), Ok(secret_key)) = (
+            std::env::var("LARAVEL_WASI_TEST_S3_ENDPOINT"),
+            std::env::var("LARAVEL_WASI_TEST_S3_UPLOADS_KEY"),
+            std::env::var("LARAVEL_WASI_TEST_S3_UPLOADS_SECRET"),
+        ) else {
+            return;
+        };
+        let restricted = |mode| {
+            let mut providers = crate::Providers::default();
+            providers.s3_disk(
+                "uploads",
+                crate::S3Config {
+                    bucket: std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "laravel-wasi".into()),
+                    endpoint: Some(endpoint.clone()),
+                    path_style: true,
+                    access_key: access_key.clone(),
+                    secret_key: secret_key.clone(),
+                    conditional_delete: mode,
+                    ..crate::S3Config::default()
+                },
+            );
+            providers.disks.remove("uploads").unwrap()
+        };
+        let probing = restricted(ConditionalDelete::Probe);
+        let etag = probing
+            .put("uploads/report.csv".into(), b"v1".to_vec(), None, None)
+            .await
+            .unwrap()
+            .etag
+            .unwrap();
+        let refused = probing
+            .delete_if("uploads/report.csv".into(), etag.clone(), None)
+            .await;
+        assert!(
+            matches!(&refused, Err(Error::Other(why))
+                if why.contains("conditional_delete") && why.contains("may not write")),
+            "{refused:?}"
+        );
+        assert!(
+            probing
+                .head("uploads/report.csv".into(), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let told = restricted(ConditionalDelete::Enforced);
+        assert!(
+            told.delete_if("uploads/report.csv".into(), etag, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            told.head("uploads/report.csv".into(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn an_s3_endpoint_that_ignores_if_match_refuses_conditional_deletes() {
         let Some((disk, _)) = minio(ConditionalDelete::Probe) else {
@@ -1490,7 +1569,7 @@ mod tests {
             .client
             .list_objects_v2()
             .bucket(&s3.bucket)
-            .prefix(format!("{RESERVED}/probe/"))
+            .prefix(format!("{RESERVED}/probe/conditional-delete-"))
             .send()
             .await
             .unwrap();
