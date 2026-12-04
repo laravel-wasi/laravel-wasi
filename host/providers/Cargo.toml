@@ -1,6 +1,6 @@
 [package]
 name = "laravel-wasi-host-providers"
-description = "The laravel-wasi host's providers: Spin's SQLite, key-value and variables interfaces."
+description = "The laravel-wasi host's providers: Spin's SQLite, key-value and variables interfaces, and laravel-wasi:blob disks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "http-1x"] }
+aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-ring"] }
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time"] }
 wasmtime = { version = "51.0.0", default-features = false, features = ["component-model", "async", "runtime", "std"] }
 
 [dev-dependencies]

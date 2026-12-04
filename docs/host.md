@@ -73,6 +73,41 @@ path = "storage/kv.sqlite"   # default: .laravel/kv/<label>.sqlite
 - Each guest `open` of a SQLite database is its own connection, in WAL mode with a 5 second busy
   timeout, so a transaction spans the statements of one connection. Key-value stores are one
   table, `spin_key_value`, in their file, shared by every instance.
+
+### Disks
+
+`[storage.disks.<name>]` is served through `laravel-wasi:blob/store` (`wit/deps/blob@0.1.0`), the
+host's own interface: get, head, put, delete and list by key. Spin has none, so a component that
+imports it (`laravel_platform` with the `host-blob` feature, or the `host-app` world in `wit/`)
+starts on this host only.
+
+```toml
+[storage.disks.local]
+driver = "local"             # or "blob"; opened by the guest as `local`
+root = "storage/app"         # default: .laravel/storage/<name>
+
+[storage.disks.uploads]
+driver = "s3"
+bucket = "app-uploads"
+region = "eu-west-1"         # default: us-east-1
+endpoint = "http://127.0.0.1:9000"  # optional, for S3-compatible stores such as MinIO
+path_style = true            # default: false
+access_key_env = "AWS_ACCESS_KEY_ID"
+secret_key_env = "AWS_SECRET_ACCESS_KEY"
+session_token_env = "AWS_SESSION_TOKEN"  # optional
+```
+
+- A key is a `/`-separated relative path: not empty, no leading or trailing `/`, no empty, `.` or
+  `..` segment, no `\` or NUL. Anything else is refused with `invalid-key`.
+- A directory disk keeps each object as a plain file at its key, under `root` (relative to the
+  manifest, created before serving). Its content types and partial writes are kept under
+  `.laravel-wasi/` there, which no key can name and listing skips. A write lands whole: it goes to a
+  new file that is renamed over the old one, and not at all if the request's deadline passes first.
+  A link inside `root` that leads out of it is refused with `access-denied`.
+- An S3 disk is reached by the host, not the guest: its keys are read from the named host
+  variables at startup and never reach the guest, and `[outbound].allowed_hosts` doesn't apply to
+  it. Calls end at the request's deadline.
+- `r2` disks are bound by Workers; this host serves none, so opening one is `no-such-disk`.
 - `variables.get` reads the resolved guest variables by their lowercased names: `APP_NAME` is
   `app_name`. Secrets are readable this way, as they are in the environment.
 - A database, store or variable the manifest doesn't name is `no-such-database`, `no-such-store`
@@ -121,6 +156,6 @@ Explicit limit flags override the corresponding manifest settings. The guest get
 environment resolved from the manifest or named with `--env`, plus `LARAVEL_CLIENT_ADDR_HEADER`, which names
 the header (`laravel-client-addr`) the host writes the peer's address in.
 
-The manifest is validated in full, but blob storage (E3c), cron and queue triggers (E4), static
+The manifest is validated in full, but cron and queue triggers (E4), static
 files from `public/`, the `laravel-wasi` command line (E5, E6), and pooling across instances (C4)
 are not here yet.

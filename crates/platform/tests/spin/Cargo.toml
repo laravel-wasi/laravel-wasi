@@ -10,4 +10,8 @@ laravel-wasi-platform = { path = "../..", default-features = false, features = [
 laravel-wasi-rt = { path = "../../../../framework/crates/rt", default-features = false, features = ["runtime-wasi"] }
 wstd = "0.6.8"
 
+[features]
+# Runs the blob case against the host's `default` disk; the component then starts only on the host.
+host-blob = ["laravel-wasi-platform/host-blob"]
+
 [workspace]

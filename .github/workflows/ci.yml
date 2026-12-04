@@ -140,9 +140,11 @@ jobs:
           AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
         run: |
           (cargo clippy --locked -p laravel-wasi-platform --target wasm32-wasip2 --no-default-features --features runtime-wasi -- -D warnings)
+          (cargo clippy --locked -p laravel-wasi-platform --target wasm32-wasip2 --no-default-features --features host-blob -- -D warnings)
           cd crates/platform/tests/spin
           cargo fmt -- --check
           cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
+          cargo clippy --locked --release --target wasm32-wasip2 --features host-blob -- -D warnings
 
       - name: Lint the workerd test crates and the Workers adapter
         run: |

@@ -7,7 +7,7 @@
 //! | [`Kv`] | `fermyon:spin/key-value` |
 //! | [`Variables`] | `fermyon:spin/variables` |
 //! | [`Clock`], [`Random`] | `wasi:clocks`, `wasi:random` |
-//! | [`Blob`] | nothing: the world has no blob interface, so every disk is [`BlobError::NoSuchBucket`] |
+//! | [`Blob`] | `laravel-wasi:blob/store` with the `host-blob` feature, which only the laravel-wasi host implements; without it every disk is [`BlobError::NoSuchBucket`] |
 //! | [`OutboundHttp`] | nothing yet: every request is [`HttpError::Transport`] until the HTTP client lands |
 //!
 //! # What Spin's SQLite interface changes
@@ -26,6 +26,8 @@ use crate::{
     Blob, BlobError, Clock, HttpError, HttpRequest, HttpResponse, Kv, KvError, OutboundHttp, Platform, Random, Sql,
     SqlError, SqlQueryResult, SqlRow, SqlStatement, SqlValue, Variables, VariablesError,
 };
+#[cfg(feature = "host-blob")]
+use crate::{BlobMetadata, BlobObject};
 
 #[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs, unreachable_pub)]
 mod bindings {
@@ -45,6 +47,27 @@ mod bindings {
 }
 
 use bindings::fermyon::spin::{key_value, sqlite, variables};
+
+/// `laravel-wasi:blob`, imported only with `host-blob`: a component importing it starts on the
+/// laravel-wasi host alone.
+#[cfg(feature = "host-blob")]
+#[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs, unreachable_pub)]
+mod blob_bindings {
+    wit_bindgen::generate!({
+        inline: "
+            package laravel-wasi:platform-blob;
+
+            world imports {
+                import laravel-wasi:blob/store@0.1.0;
+            }
+        ",
+        path: "../../wit/deps/blob@0.1.0",
+        generate_all,
+    });
+}
+
+#[cfg(feature = "host-blob")]
+use blob_bindings::laravel_wasi::blob::store;
 
 /// The capabilities of a `wasm32-wasip2` component whose host implements Spin's interfaces.
 #[derive(Clone, Copy, Debug, Default)]
@@ -75,6 +98,16 @@ impl Platform for SpinPlatform {
         }))
     }
 
+    #[cfg(feature = "host-blob")]
+    fn blob(&self, disk: &str) -> Result<Arc<dyn Blob>, BlobError> {
+        let store = store::Disk::open(disk).map_err(|error| blob_error(disk, error))?;
+        Ok(Arc::new(HostBlob {
+            disk: disk.to_owned(),
+            store,
+        }))
+    }
+
+    #[cfg(not(feature = "host-blob"))]
     fn blob(&self, disk: &str) -> Result<Arc<dyn Blob>, BlobError> {
         Err(BlobError::NoSuchBucket(disk.to_owned()))
     }
@@ -212,6 +245,78 @@ fn sql_error(name: &str, error: sqlite::Error) -> SqlError {
         sqlite::Error::DatabaseFull => SqlError::Io("the database is full".to_owned()),
         // Spin reports a statement SQLite refused, and a failed read or write, the same way.
         sqlite::Error::Io(message) => SqlError::Query(message),
+    }
+}
+
+/// A `laravel-wasi:blob/store` disk.
+#[cfg(feature = "host-blob")]
+struct HostBlob {
+    disk: String,
+    store: store::Disk,
+}
+
+#[cfg(feature = "host-blob")]
+impl std::fmt::Debug for HostBlob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("HostBlob").field("disk", &self.disk).finish()
+    }
+}
+
+#[cfg(feature = "host-blob")]
+fn blob_error(disk: &str, error: store::Error) -> BlobError {
+    match error {
+        store::Error::NoSuchDisk => BlobError::NoSuchBucket(disk.to_owned()),
+        store::Error::AccessDenied => BlobError::AccessDenied(disk.to_owned()),
+        store::Error::InvalidKey(reason) => BlobError::Io(format!("disk `{disk}`: invalid key {reason}")),
+        store::Error::Deadline => BlobError::Io(format!("disk `{disk}`: the request's deadline passed")),
+        store::Error::Other(reason) => BlobError::Io(format!("disk `{disk}`: {reason}")),
+    }
+}
+
+#[cfg(feature = "host-blob")]
+fn blob_metadata(metadata: store::Metadata) -> BlobMetadata {
+    BlobMetadata {
+        key: metadata.key,
+        size: metadata.size,
+        content_type: metadata.content_type,
+        etag: metadata.etag,
+    }
+}
+
+#[cfg(feature = "host-blob")]
+#[async_trait]
+impl Blob for HostBlob {
+    async fn get(&self, key: &str) -> Result<Option<BlobObject>, BlobError> {
+        let object = self.store.get(key).map_err(|error| blob_error(&self.disk, error))?;
+        Ok(object.map(|object| BlobObject {
+            metadata: blob_metadata(object.metadata),
+            bytes: object.bytes,
+        }))
+    }
+
+    async fn put(&self, key: &str, data: Vec<u8>, content_type: Option<String>) -> Result<BlobMetadata, BlobError> {
+        self.store
+            .put(key, &data, content_type.as_deref())
+            .map(blob_metadata)
+            .map_err(|error| blob_error(&self.disk, error))
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.store.delete(key).map_err(|error| blob_error(&self.disk, error))
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<BlobMetadata>, BlobError> {
+        self.store
+            .head(key)
+            .map(|metadata| metadata.map(blob_metadata))
+            .map_err(|error| blob_error(&self.disk, error))
+    }
+
+    async fn list(&self, prefix: Option<&str>) -> Result<Vec<BlobMetadata>, BlobError> {
+        self.store
+            .list(prefix)
+            .map(|list| list.into_iter().map(blob_metadata).collect())
+            .map_err(|error| blob_error(&self.disk, error))
     }
 }
 

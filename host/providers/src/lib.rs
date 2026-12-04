@@ -6,8 +6,10 @@
 //! | `fermyon:spin/sqlite` | A SQLite file per `[database.<name>]` with `driver = "sqlite"`. Each `open` is a new connection to it. |
 //! | `fermyon:spin/key-value` | A SQLite file per `[kv.<label>]`, shared by every instance. |
 //! | `fermyon:spin/variables` | The guest variables the host resolved, by their lowercased names. |
+//! | `laravel-wasi:blob/store` | A directory or an S3 bucket per `[storage.disks.<name>]`. Spin has no such interface. |
 //!
-//! A name the host was not given is refused: `no-such-database`, `no-such-store` or `undefined`.
+//! A name the host was not given is refused: `no-such-database`, `no-such-store`, `undefined` or
+//! `no-such-disk`.
 //!
 //! A connection reaches only its own file: `ATTACH` of a file, `VACUUM INTO` and the pragmas that move
 //! SQLite's files are refused. A call made while answering a request ends at the request's
@@ -23,6 +25,8 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable};
 
+mod blob;
+
 #[allow(clippy::all, missing_docs, missing_debug_implementations)]
 mod bindings {
     wasmtime::component::bindgen!({
@@ -33,18 +37,21 @@ mod bindings {
                 import fermyon:spin/sqlite@2.0.0;
                 import fermyon:spin/key-value@2.0.0;
                 import fermyon:spin/variables@2.0.0;
+                import laravel-wasi:blob/store@0.1.0;
             }
         ",
-        path: "../../wit/deps/spin@2.0.0",
+        path: ["../../wit/deps/spin@2.0.0", "../../wit/deps/blob@0.1.0"],
         imports: { default: async | trappable },
         with: {
             "fermyon:spin/sqlite.connection": super::SqliteConnection,
             "fermyon:spin/key-value.store": super::KvStore,
+            "laravel-wasi:blob/store.disk": super::BlobDisk,
         },
     });
 }
 
 use bindings::fermyon::spin::{key_value, sqlite, variables};
+use bindings::laravel_wasi::blob::store;
 
 /// How long a statement waits for another connection's write to finish.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +62,37 @@ pub struct Providers {
     sqlite: BTreeMap<String, PathBuf>,
     kv: BTreeMap<String, Arc<Mutex<rusqlite::Connection>>>,
     variables: BTreeMap<String, String>,
+    disks: BTreeMap<String, blob::Disk>,
+}
+
+/// How the host reaches an S3 bucket.
+#[derive(Clone, Default)]
+pub struct S3Config {
+    /// The bucket.
+    pub bucket: String,
+    /// The bucket's region; `us-east-1` when only an endpoint is given.
+    pub region: Option<String>,
+    /// An S3-compatible endpoint, such as MinIO's, instead of AWS.
+    pub endpoint: Option<String>,
+    /// Addresses the bucket in the path, not the host name.
+    pub path_style: bool,
+    /// The access key id.
+    pub access_key: String,
+    /// The secret access key.
+    pub secret_key: String,
+    /// A session token, for temporary credentials.
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("path_style", &self.path_style)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Providers {
@@ -63,6 +101,7 @@ impl std::fmt::Debug for Providers {
             .field("sqlite", &self.sqlite)
             .field("kv", &self.kv.keys().collect::<Vec<_>>())
             .field("variables", &self.variables.keys().collect::<Vec<_>>())
+            .field("disks", &self.disks)
             .finish()
     }
 }
@@ -128,6 +167,67 @@ impl Providers {
     pub fn variable(&mut self, name: &str, value: impl Into<String>) {
         self.variables
             .insert(name.to_ascii_lowercase(), value.into());
+    }
+
+    /// Serves the disk `name` from the directory `root`, creating it.
+    ///
+    /// # Errors
+    ///
+    /// If the directory cannot be created.
+    pub fn directory_disk(
+        &mut self,
+        name: &str,
+        root: impl AsRef<Path>,
+    ) -> Result<(), ProviderError> {
+        let root = root.as_ref();
+        let failed = |reason: String| ProviderError {
+            what: format!("disk `{name}` at `{}`", root.display()),
+            reason,
+        };
+        if root.as_os_str().is_empty() {
+            return Err(failed("give the disk a directory".to_owned()));
+        }
+        std::fs::create_dir_all(root).map_err(|error| failed(error.to_string()))?;
+        let root = root
+            .canonicalize()
+            .map_err(|error| failed(error.to_string()))?;
+        self.disks
+            .insert(name.to_owned(), blob::Disk::Directory(Arc::new(root)));
+        Ok(())
+    }
+
+    /// Serves the disk `name` from an S3 bucket. Nothing is sent until the guest uses it.
+    pub fn s3_disk(&mut self, name: &str, config: S3Config) {
+        let credentials = aws_sdk_s3::config::Credentials::new(
+            config.access_key,
+            config.secret_key,
+            config.session_token,
+            None,
+            "laravel.toml",
+        );
+        let mut builder = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .http_client(
+                aws_smithy_http_client::Builder::new()
+                    .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
+                        aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+                    ))
+                    .build_https(),
+            )
+            .region(aws_sdk_s3::config::Region::new(
+                config.region.unwrap_or_else(|| "us-east-1".to_owned()),
+            ))
+            .credentials_provider(credentials)
+            .force_path_style(config.path_style);
+        if let Some(endpoint) = config.endpoint {
+            builder = builder.endpoint_url(endpoint);
+        }
+        let s3 = blob::S3 {
+            bucket: config.bucket,
+            client: aws_sdk_s3::Client::from_conf(builder.build()),
+        };
+        self.disks
+            .insert(name.to_owned(), blob::Disk::S3(Arc::new(s3)));
     }
 }
 
@@ -224,6 +324,10 @@ pub struct SqliteConnection(Arc<Mutex<rusqlite::Connection>>);
 /// A guest's `fermyon:spin/key-value` store.
 #[derive(Debug)]
 pub struct KvStore(Arc<Mutex<rusqlite::Connection>>);
+
+/// A guest's `laravel-wasi:blob/store` disk.
+#[derive(Debug)]
+pub struct BlobDisk(blob::Disk);
 
 /// What the providers need from a store's data.
 #[derive(Debug)]
@@ -479,6 +583,76 @@ impl key_value::HostStore for ProvidersCtx<'_> {
 
     async fn drop(&mut self, store: Resource<KvStore>) -> wasmtime::Result<()> {
         self.table.delete(store)?;
+        Ok(())
+    }
+}
+
+impl store::Host for ProvidersCtx<'_> {}
+
+impl ProvidersCtx<'_> {
+    fn disk(&self, disk: &Resource<BlobDisk>) -> wasmtime::Result<blob::Disk> {
+        Ok(self.table.get(disk)?.0.clone())
+    }
+}
+
+impl store::HostDisk for ProvidersCtx<'_> {
+    async fn open(
+        &mut self,
+        name: String,
+    ) -> wasmtime::Result<Result<Resource<BlobDisk>, store::Error>> {
+        let Some(disk) = self.providers.disks.get(&name) else {
+            return Ok(Err(store::Error::NoSuchDisk));
+        };
+        Ok(Ok(self.table.push(BlobDisk(disk.clone()))?))
+    }
+
+    async fn get(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        key: String,
+    ) -> wasmtime::Result<Result<Option<store::Object>, store::Error>> {
+        Ok(self.disk(&disk)?.get(key, self.deadline).await)
+    }
+
+    async fn head(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        key: String,
+    ) -> wasmtime::Result<Result<Option<store::Metadata>, store::Error>> {
+        Ok(self.disk(&disk)?.head(key, self.deadline).await)
+    }
+
+    async fn put(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        key: String,
+        bytes: Vec<u8>,
+        content_type: Option<String>,
+    ) -> wasmtime::Result<Result<store::Metadata, store::Error>> {
+        Ok(self
+            .disk(&disk)?
+            .put(key, bytes, content_type, self.deadline)
+            .await)
+    }
+
+    async fn delete(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        key: String,
+    ) -> wasmtime::Result<Result<(), store::Error>> {
+        Ok(self.disk(&disk)?.delete(key, self.deadline).await)
+    }
+
+    async fn list(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        prefix: Option<String>,
+    ) -> wasmtime::Result<Result<Vec<store::Metadata>, store::Error>> {
+        Ok(self.disk(&disk)?.list(prefix, self.deadline).await)
+    }
+
+    async fn drop(&mut self, disk: Resource<BlobDisk>) -> wasmtime::Result<()> {
+        self.table.delete(disk)?;
         Ok(())
     }
 }
