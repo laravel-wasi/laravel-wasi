@@ -189,6 +189,8 @@ The answer isn't signed, so only the connection vouches for the output and the e
 `https://` is checked against the system's root certificates. Plain `http://` is sent to a loopback
 host (`127.0.0.0/8`, `::1` or `localhost`) and refused for any other, unless `--allow-plaintext` is
 given, since anyone on the network path could read the command and change its exit code.
+The address is the site's root, with no path: the bridge is at `/__laravel/console` there. An answer
+longer than 64 MiB is refused.
 `console` waits for the answer as long as the request timeout above, and then stops waiting
 without stopping the command, which may still be running there; the serving host's own limit is
 what stops it, so raise both for a long command.

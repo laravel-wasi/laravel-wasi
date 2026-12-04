@@ -11,7 +11,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use http::{Method, Request, StatusCode, Uri, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use sha2::{Digest, Sha256};
 use wasmtime::error::Context as _;
 
@@ -21,6 +21,8 @@ use crate::Host;
 pub const CONSOLE: &str = "/__laravel/console";
 /// What the signing key is derived from `APP_KEY` with.
 const DERIVATION: &[u8] = b"laravel-wasi:internal-route:v1";
+/// The longest answer [`run_at`] reads from a site: 64 MiB, far past any command's output.
+const MAX_ANSWER: usize = 64 * 1024 * 1024;
 
 /// What a command printed, and how it exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,8 +133,9 @@ pub async fn run(host: &Host, argv: &[String]) -> wasmtime::Result<Outcome> {
 ///
 /// # Errors
 ///
-/// When `site` isn't such an address, can't be reached or doesn't answer within `timeout` (the
-/// command may then still be running there), or the bridge doesn't run the command: see [`read`].
+/// When `site` isn't such an address, can't be reached, doesn't answer within `timeout` (the
+/// command may then still be running there) or answers with more than 64 MiB, or the bridge doesn't
+/// run the command: see [`read`].
 pub async fn run_at(
     site: &str,
     key: &[u8],
@@ -160,11 +163,20 @@ pub async fn run_at(
         }
         .with_context(|| format!("couldn't reach `{site}`"))?;
         let status = response.status();
-        let body = response
-            .into_body()
+        let body = Limited::new(response.into_body(), MAX_ANSWER)
             .collect()
             .await
-            .with_context(|| format!("the answer from `{site}` was cut short"))?
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    wasmtime::format_err!(
+                        "the answer from `{site}` is longer than {} MiB, so this client stopped \
+                         reading it, but the command may have run there",
+                        MAX_ANSWER / (1024 * 1024)
+                    )
+                } else {
+                    wasmtime::format_err!("the answer from `{site}` was cut short: {error}")
+                }
+            })?
             .to_bytes();
         wasmtime::Result::<_>::Ok((status, body))
     };
@@ -193,6 +205,14 @@ fn console_uri(site: &str, allow_plaintext: bool) -> wasmtime::Result<Uri> {
                 "`{site}` isn't an address such as https://app.example.com or http://127.0.0.1:3000"
             )
         })?;
+    // The bridge is mounted at the site's root, so a path would be dropped without a word.
+    wasmtime::ensure!(
+        matches!(base.path(), "" | "/") && base.query().is_none(),
+        "`{site}` has a path or a query: the console bridge is at `{CONSOLE}` of the site's root, so \
+         give the address alone, such as {}://{}",
+        base.scheme_str().expect("checked above"),
+        base.authority().expect("checked above")
+    );
     let authority = base.authority().expect("checked above").clone();
     let plaintext = base.scheme_str() == Some("http");
     if plaintext && !allow_plaintext {
@@ -292,7 +312,13 @@ pub fn read(status: StatusCode, body: &[u8]) -> wasmtime::Result<Outcome> {
         let frame: serde_json::Value = serde_json::from_slice(line)
             .context("the console bridge sent a frame that isn't JSON")?;
         if let Some(code) = frame.get("exit_code") {
-            exit_code = code.as_i64().and_then(|code| i32::try_from(code).ok());
+            exit_code = Some(
+                code.as_i64()
+                    .and_then(|code| i32::try_from(code).ok())
+                    .with_context(|| {
+                        format!("the console bridge sent an exit code that isn't one: `{code}`")
+                    })?,
+            );
             continue;
         }
         let data = frame
@@ -373,6 +399,15 @@ mod tests {
                 exit_code: 3,
             }
         );
+        for code in ["4294967296", "\"0\"", "1.5"] {
+            let odd = read(
+                StatusCode::OK,
+                format!("{{\"exit_code\":{code}}}\n").as_bytes(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(odd.contains("isn't one") && odd.contains(code), "{odd}");
+        }
         let cut = read(StatusCode::OK, b"{\"stream\":\"stdout\",\"data\":\"\"}\n").unwrap_err();
         assert!(cut.to_string().contains("without an exit code"), "{cut}");
         let refused = read(StatusCode::UNAUTHORIZED, b"").unwrap_err();
@@ -412,9 +447,17 @@ mod tests {
             assert!(uri(site, false).is_ok(), "{site} was refused");
         }
         assert_eq!(
-            uri("http://127.0.0.1:3000/ignored?path", false).unwrap(),
+            uri("http://127.0.0.1:3000/", false).unwrap(),
             "http://127.0.0.1:3000/__laravel/console"
         );
+        for site in [
+            "http://127.0.0.1:3000/laravel",
+            "https://app.example.com/laravel/",
+            "https://app.example.com/?tenant=1",
+        ] {
+            let refused = uri(site, false).unwrap_err().to_string();
+            assert!(refused.contains("has a path or a query"), "{refused}");
+        }
 
         for site in [
             "http://10.0.0.5:3000",

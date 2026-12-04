@@ -9,7 +9,8 @@ console() {
     local site="$1" key="$2"
     shift 2
     if [[ -n "${laravel_host:-}" && -z "${CONSOLE_REPLAY:-}" ]]; then
-        "${laravel_host}" console --url "${site}" --env "APP_KEY=${key}" -- "$@"
+        # The key goes in the environment, not the arguments, which other users of this machine can read.
+        APP_KEY="${key}" "${laravel_host}" console --url "${site}" --env APP_KEY -- "$@"
         return
     fi
     python3 - "${site}" "${key}" "$@" <<'PYTHON'
