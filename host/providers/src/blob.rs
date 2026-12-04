@@ -43,6 +43,8 @@ pub(crate) struct S3 {
     pub(crate) bucket: String,
     /// The endpoint, or none for AWS's: with the bucket, what makes two disks one.
     pub(crate) endpoint: Option<String>,
+    /// Whether the endpoint honours `If-Match` on a delete; found out on the first `delete-if`.
+    pub(crate) conditional_deletes: tokio::sync::OnceCell<bool>,
     pub(crate) client: aws_sdk_s3::Client,
 }
 
@@ -126,6 +128,26 @@ impl Disk {
                 mutating(deadline, move || directory_delete(&root, &key, deadline)).await
             }
             Self::S3(s3) => sent(deadline, s3.delete(key)).await,
+        }
+    }
+
+    /// Deletes the object at `key` if `etag` still names it, and says whether it did.
+    pub(crate) async fn delete_if(
+        &self,
+        key: String,
+        etag: String,
+        deadline: Option<Instant>,
+    ) -> Result<bool, Error> {
+        check_key(&key)?;
+        match self {
+            Self::Directory(root) => {
+                let root = Arc::clone(root);
+                mutating(deadline, move || {
+                    directory_delete_if(&root, &key, &etag, deadline)
+                })
+                .await
+            }
+            Self::S3(s3) => sent(deadline, s3.delete_if(key, etag)).await,
         }
     }
 
@@ -354,6 +376,20 @@ fn type_file(root: &Path, key: &str) -> PathBuf {
     types(root).join(key)
 }
 
+/// The file's inode, which a write changes: it renames a new file over the old one.
+fn inode(file: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        0
+    }
+}
+
 fn metadata_of(root: &Path, key: &str, file: &std::fs::Metadata) -> Metadata {
     let modified = file
         .modified()
@@ -363,7 +399,14 @@ fn metadata_of(root: &Path, key: &str, file: &std::fs::Metadata) -> Metadata {
         key: key.to_owned(),
         size: file.len(),
         content_type: std::fs::read_to_string(type_file(root, key)).ok(),
-        etag: modified.map(|time| format!("\"{:x}-{:x}\"", time.as_nanos(), file.len())),
+        etag: modified.map(|time| {
+            format!(
+                "\"{:x}-{:x}-{:x}\"",
+                inode(file),
+                time.as_nanos(),
+                file.len()
+            )
+        }),
         last_modified: modified.and_then(|time| u64::try_from(time.as_millis()).ok()),
     }
 }
@@ -490,6 +533,25 @@ fn directory_put(
 
 fn directory_delete(root: &Path, key: &str, deadline: Option<Instant>) -> Result<(), Error> {
     let _held = hold(root, key);
+    delete_held(root, key, deadline)
+}
+
+fn directory_delete_if(
+    root: &Path,
+    key: &str,
+    etag: &str,
+    deadline: Option<Instant>,
+) -> Result<bool, Error> {
+    let _held = hold(root, key);
+    let current = head_held(root, key)?;
+    if current.and_then(|metadata| metadata.etag).as_deref() != Some(etag) {
+        return Ok(false);
+    }
+    delete_held(root, key, deadline)?;
+    Ok(true)
+}
+
+fn delete_held(root: &Path, key: &str, deadline: Option<Instant>) -> Result<(), Error> {
     let path = confined(root, key)?;
     if passed(deadline) {
         return Err(Error::Deadline);
@@ -657,6 +719,69 @@ impl S3 {
             .map_err(s3_error)
     }
 
+    /// Deletes `key` if `etag` still names it. An endpoint that ignores `If-Match` on a delete,
+    /// like MinIO, gets a `head` before an unconditional delete instead, so a write landing
+    /// between the two is lost there.
+    async fn delete_if(&self, key: String, etag: String) -> Result<bool, Error> {
+        if !self.deletes_conditionally().await? {
+            let current = self.head(key.clone()).await?;
+            if current.and_then(|metadata| metadata.etag).as_deref() != Some(etag.as_str()) {
+                return Ok(false);
+            }
+            return self.delete(key).await.map(|()| true);
+        }
+        match self
+            .client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(etag)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|response| matches!(response.status().as_u16(), 404 | 412)) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(s3_error(error)),
+        }
+    }
+
+    /// Whether a delete whose `If-Match` names another object leaves the object there.
+    async fn deletes_conditionally(&self) -> Result<bool, Error> {
+        self.conditional_deletes
+            .get_or_try_init(|| async {
+                let probe = format!("{RESERVED}/probe/conditional-delete");
+                self.put(probe.clone(), b"probe".to_vec(), None).await?;
+                let refused = self
+                    .client
+                    .delete_object()
+                    .bucket(&self.bucket)
+                    .key(&probe)
+                    .if_match("\"laravel-wasi-probe\"")
+                    .send()
+                    .await
+                    .is_err();
+                let kept = self.head(probe.clone()).await?.is_some();
+                self.delete(probe).await?;
+                let honoured = refused && kept;
+                if !honoured {
+                    tracing::warn!(
+                        bucket = %self.bucket,
+                        "the S3 endpoint ignores If-Match on deletes: a move can delete a write \
+                         that replaced its source while it ran"
+                    );
+                }
+                Ok(honoured)
+            })
+            .await
+            .copied()
+    }
+
     async fn list(&self, prefix: String) -> Result<Vec<Metadata>, Error> {
         let mut found = Vec::new();
         let mut pages = self
@@ -668,7 +793,10 @@ impl S3 {
             .send();
         while let Some(page) = pages.next().await {
             for object in page.map_err(s3_error)?.contents() {
-                let Some(key) = object.key() else { continue };
+                // A key ending in `/` is a folder marker, which other S3 tools make: not an object.
+                let Some(key) = object.key().filter(|key| !key.ends_with('/')) else {
+                    continue;
+                };
                 found.push(Metadata {
                     key: key.to_owned(),
                     size: object
@@ -967,6 +1095,117 @@ mod tests {
         assert!(!same("real/file.txt", &elsewhere, "real/file.txt").await);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(elsewhere_root).unwrap();
+    }
+
+    /// A move's delete of its source, after a write replaced what the move read.
+    async fn a_replaced_object_is_kept(disk: &Disk) {
+        let read = disk
+            .put("moving/q1.csv".into(), b"v1".to_vec(), None, None)
+            .await
+            .unwrap()
+            .etag
+            .unwrap();
+        let replaced = disk
+            .put("moving/q1.csv".into(), b"v2".to_vec(), None, None)
+            .await
+            .unwrap()
+            .etag
+            .unwrap();
+        assert_ne!(read, replaced);
+        assert!(
+            !disk
+                .delete_if("moving/q1.csv".into(), read.clone(), None)
+                .await
+                .unwrap()
+        );
+        let kept = disk
+            .get("moving/q1.csv".into(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.bytes, b"v2");
+        assert!(
+            disk.delete_if("moving/q1.csv".into(), replaced, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            disk.get("moving/q1.csv".into(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !disk
+                .delete_if("moving/q1.csv".into(), read, None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_directory_deletes_only_the_object_it_was_shown() {
+        let (disk, root) = disk("delete-if");
+        a_replaced_object_is_kept(&disk).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The bucket `scripts/test-platform-host.sh` starts in MinIO, when it sets
+    /// `LARAVEL_WASI_TEST_S3_ENDPOINT`.
+    fn minio() -> Option<(Disk, Arc<S3>)> {
+        let endpoint = std::env::var("LARAVEL_WASI_TEST_S3_ENDPOINT").ok()?;
+        let mut providers = crate::Providers::default();
+        providers.s3_disk(
+            "minio",
+            crate::S3Config {
+                bucket: std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "laravel-wasi".into()),
+                region: None,
+                endpoint: Some(endpoint),
+                path_style: true,
+                access_key: std::env::var("MINIO_ACCESS_KEY").unwrap(),
+                secret_key: std::env::var("MINIO_SECRET_KEY").unwrap(),
+                session_token: None,
+            },
+        );
+        let disk = providers.disks.remove("minio")?;
+        let Disk::S3(s3) = &disk else { return None };
+        let s3 = Arc::clone(s3);
+        Some((disk, s3))
+    }
+
+    #[tokio::test]
+    async fn s3_deletes_only_the_object_it_was_shown() {
+        let Some((disk, _)) = minio() else { return };
+        a_replaced_object_is_kept(&disk).await;
+    }
+
+    #[tokio::test]
+    async fn s3_folder_markers_are_not_objects() {
+        let Some((disk, s3)) = minio() else { return };
+        for key in ["marked/", "marked/a.txt"] {
+            s3.client
+                .put_object()
+                .bucket(&s3.bucket)
+                .key(key)
+                .body(ByteStream::from_static(b""))
+                .send()
+                .await
+                .unwrap();
+        }
+        let listed = disk.list(Some("marked/".into()), None).await.unwrap();
+        let keys: Vec<_> = listed
+            .iter()
+            .map(|metadata| metadata.key.as_str())
+            .collect();
+        assert_eq!(keys, ["marked/a.txt"]);
+        disk.delete("marked/a.txt".into(), None).await.unwrap();
+        s3.client
+            .delete_object()
+            .bucket(&s3.bucket)
+            .key("marked/")
+            .send()
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -95,6 +95,9 @@ echo "ok   objects are plain files in the disk's directory"
 
 echo "== an S3 disk"
 start_minio
+# The S3 provider's own tests, which need a bucket: conditional deletes and folder markers.
+LARAVEL_WASI_TEST_S3_ENDPOINT="${MINIO_ENDPOINT}" MINIO_BUCKET="${MINIO_BUCKET}" \
+    cargo test --locked -q -p laravel-wasi-host-providers --manifest-path "${ROOT_DIR}/Cargo.toml" s3_
 suite "${work}/s3" "${work}/host-blob.wasm" "
 [storage.disks.default]
 driver = \"s3\"
