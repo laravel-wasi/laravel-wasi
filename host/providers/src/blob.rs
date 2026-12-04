@@ -2,11 +2,14 @@
 //!
 //! A directory disk keeps each object as a plain file at its key. Content types and files being
 //! written live under `.laravel-wasi/` in the directory, a name no key may start with. A write lands
-//! whole or not at all: it is written beside its target, then renamed over it.
+//! whole or not at all: it is written beside its target, then renamed over it. Reads, writes and
+//! deletes of one key take turns within the host, so an object's bytes and type always match; two
+//! hosts should not share a directory.
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::primitives::ByteStream;
@@ -104,12 +107,12 @@ impl Disk {
         match self {
             Self::Directory(root) => {
                 let root = Arc::clone(root);
-                blocking(deadline, move || {
+                mutating(deadline, move || {
                     directory_put(&root, &key, &bytes, content_type.as_deref(), deadline)
                 })
                 .await
             }
-            Self::S3(s3) => within(deadline, s3.put(key, bytes, content_type)).await,
+            Self::S3(s3) => sent(deadline, s3.put(key, bytes, content_type)).await,
         }
     }
 
@@ -118,9 +121,9 @@ impl Disk {
         match self {
             Self::Directory(root) => {
                 let root = Arc::clone(root);
-                blocking(deadline, move || directory_delete(&root, &key)).await
+                mutating(deadline, move || directory_delete(&root, &key, deadline)).await
             }
-            Self::S3(s3) => within(deadline, s3.delete(key)).await,
+            Self::S3(s3) => sent(deadline, s3.delete(key)).await,
         }
     }
 
@@ -140,12 +143,12 @@ impl Disk {
     }
 }
 
-/// Runs `work` on a blocking thread, giving up waiting for it at `deadline`.
+/// Runs a read on a blocking thread, giving up waiting for it at `deadline`.
 async fn blocking<R: Send + 'static>(
     deadline: Option<Instant>,
     work: impl FnOnce() -> Result<R, Error> + Send + 'static,
 ) -> Result<R, Error> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    if passed(deadline) {
         return Err(Error::Deadline);
     }
     let task = async {
@@ -154,6 +157,53 @@ async fn blocking<R: Send + 'static>(
             .unwrap_or_else(|error| Err(Error::Other(error.to_string())))
     };
     within(deadline, task).await
+}
+
+/// Runs a change on a blocking thread and waits for it, whatever the time: `work` checks `deadline`
+/// itself before it commits, so a change that reports [`Error::Deadline`] has not landed.
+async fn mutating<R: Send + 'static>(
+    deadline: Option<Instant>,
+    work: impl FnOnce() -> Result<R, Error> + Send + 'static,
+) -> Result<R, Error> {
+    if passed(deadline) {
+        return Err(Error::Deadline);
+    }
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(Error::Other(error.to_string())))
+}
+
+/// Sends a change to S3, unless `deadline` has passed. S3 may apply a change whose answer comes too
+/// late, so that is not [`Error::Deadline`], which promises nothing landed.
+async fn sent<R>(
+    deadline: Option<Instant>,
+    work: impl Future<Output = Result<R, Error>>,
+) -> Result<R, Error> {
+    if passed(deadline) {
+        return Err(Error::Deadline);
+    }
+    within(deadline, work).await.map_err(|error| match error {
+        Error::Deadline => Error::Other(
+            "the deadline passed before S3 answered, so the change may have landed; compare the \
+             object's etag before trying again"
+                .to_owned(),
+        ),
+        error => error,
+    })
+}
+
+fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Holds `key` on the disk at `root` against other reads, writes and deletes of it in this host.
+fn hold(root: &Path, key: &str) -> MutexGuard<'static, ()> {
+    static STRIPES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let mut hasher = std::hash::DefaultHasher::new();
+    (root, key).hash(&mut hasher);
+    STRIPES[(hasher.finish() % 64) as usize]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 async fn within<R>(
@@ -175,12 +225,12 @@ fn io(error: &std::io::Error) -> Error {
     }
 }
 
-/// `path`, unless one of its directories inside `root` is a link that leads outside it.
+/// `path`, unless it, or one of its directories inside `root`, is a link that leads outside it.
 fn confined(root: &Path, key: &str) -> Result<PathBuf, Error> {
     let path = root.join(key);
-    let mut ancestor = path.parent();
-    while let Some(directory) = ancestor {
-        match directory.canonicalize() {
+    let mut existing = Some(path.as_path());
+    while let Some(nearest) = existing {
+        match nearest.canonicalize() {
             Ok(real) => {
                 let root = root.canonicalize().map_err(|e| io(&e))?;
                 return if real.starts_with(&root) {
@@ -189,13 +239,42 @@ fn confined(root: &Path, key: &str) -> Result<PathBuf, Error> {
                     Err(Error::AccessDenied)
                 };
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ancestor = directory.parent();
+            // Nothing is there, or a file stands where a directory would: try the one above.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                existing = nearest.parent();
             }
             Err(error) => return Err(io(&error)),
         }
     }
     Ok(path)
+}
+
+/// Removes the empty directories from `directory` up to, not including, `stop`.
+fn prune(stop: &Path, directory: Option<&Path>) {
+    let mut directory = directory;
+    while let Some(current) = directory {
+        if current == stop || !current.starts_with(stop) || std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        directory = current.parent();
+    }
+}
+
+/// Removes `directory` if it holds nothing but directories.
+fn clear(directory: &Path) {
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                clear(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(directory);
 }
 
 /// No file is there: nothing is, or a directory is, or a segment of the path is a file.
@@ -208,8 +287,12 @@ fn absent(error: &std::io::Error) -> bool {
     )
 }
 
+fn types(root: &Path) -> PathBuf {
+    root.join(RESERVED).join("types")
+}
+
 fn type_file(root: &Path, key: &str) -> PathBuf {
-    root.join(RESERVED).join("types").join(key)
+    types(root).join(key)
 }
 
 fn metadata_of(root: &Path, key: &str, file: &std::fs::Metadata) -> Metadata {
@@ -227,6 +310,11 @@ fn metadata_of(root: &Path, key: &str, file: &std::fs::Metadata) -> Metadata {
 }
 
 fn directory_head(root: &Path, key: &str) -> Result<Option<Metadata>, Error> {
+    let _held = hold(root, key);
+    head_held(root, key)
+}
+
+fn head_held(root: &Path, key: &str) -> Result<Option<Metadata>, Error> {
     let path = confined(root, key)?;
     match std::fs::metadata(&path) {
         Ok(file) if file.is_file() => Ok(Some(metadata_of(root, key, &file))),
@@ -237,7 +325,8 @@ fn directory_head(root: &Path, key: &str) -> Result<Option<Metadata>, Error> {
 }
 
 fn directory_get(root: &Path, key: &str) -> Result<Option<Object>, Error> {
-    let Some(metadata) = directory_head(root, key)? else {
+    let _held = hold(root, key);
+    let Some(metadata) = head_held(root, key)? else {
         return Ok(None);
     };
     match std::fs::read(confined(root, key)?) {
@@ -247,14 +336,8 @@ fn directory_get(root: &Path, key: &str) -> Result<Option<Object>, Error> {
     }
 }
 
-/// Writes `bytes` to a new file under the reserved directory, then renames it to `target`, unless
-/// `deadline` passed first.
-fn replace(
-    root: &Path,
-    target: &Path,
-    bytes: &[u8],
-    deadline: Option<Instant>,
-) -> Result<(), Error> {
+/// Writes `bytes` to a new file under the reserved directory, to be renamed into place.
+fn stage(root: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let staging = root.join(RESERVED).join("tmp");
     std::fs::create_dir_all(&staging).map_err(|e| io(&e))?;
@@ -263,20 +346,26 @@ fn replace(
         std::process::id(),
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = (|| {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io(&e))?;
-        }
-        std::fs::write(&temporary, bytes).map_err(|e| io(&e))?;
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(Error::Deadline);
-        }
-        std::fs::rename(&temporary, target).map_err(|e| io(&e))
-    })();
-    if written.is_err() {
+    if let Err(error) = std::fs::write(&temporary, bytes) {
         let _ = std::fs::remove_file(&temporary);
+        return Err(io(&error));
     }
-    written
+    Ok(temporary)
+}
+
+/// Renames a staged file to `target`, making its directories. Another key's delete may remove an
+/// emptied directory in between, so that is tried once more.
+fn publish(staged: &Path, target: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::rename(staged, target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && tries == 0 => tries += 1,
+            result => return result,
+        }
+    }
 }
 
 fn directory_put(
@@ -286,35 +375,76 @@ fn directory_put(
     content_type: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<Metadata, Error> {
+    let _held = hold(root, key);
     let path = confined(root, key)?;
+    // A directory left by deleted objects is no object's prefix any more.
     if path.is_dir() {
-        return Err(Error::InvalidKey(format!(
-            "`{key}`: other objects' keys start with `{key}/`"
-        )));
+        clear(&path);
+        if path.exists() {
+            return Err(Error::InvalidKey(format!(
+                "`{key}`: other objects' keys start with `{key}/`"
+            )));
+        }
     }
-    replace(root, &path, bytes, deadline)?;
-    // The object has landed, so its type follows it whatever the time.
-    let types = type_file(root, key);
-    match content_type {
-        Some(content_type) => replace(root, &types, content_type.as_bytes(), None)?,
-        None => match std::fs::remove_file(&types) {
-            Ok(()) => {}
-            Err(error) if absent(&error) => {}
-            Err(error) => return Err(io(&error)),
+    let type_path = type_file(root, key);
+    if type_path.is_dir() {
+        clear(&type_path);
+    }
+    let staged_bytes = stage(root, bytes)?;
+    let staged_type = match content_type.map(|content_type| stage(root, content_type.as_bytes())) {
+        Some(Err(error)) => {
+            let _ = std::fs::remove_file(&staged_bytes);
+            return Err(error);
+        }
+        staged => staged.transpose()?,
+    };
+    let discard = || {
+        let _ = std::fs::remove_file(&staged_bytes);
+        if let Some(staged) = &staged_type {
+            let _ = std::fs::remove_file(staged);
+        }
+    };
+    if passed(deadline) {
+        discard();
+        return Err(Error::Deadline);
+    }
+    if let Err(error) = publish(&staged_bytes, &path) {
+        discard();
+        return Err(io(&error));
+    }
+    // The bytes have landed, so their type follows whatever the time.
+    let typed = match &staged_type {
+        Some(staged) => publish(staged, &type_path),
+        None => match std::fs::remove_file(&type_path) {
+            Err(error) if absent(&error) => Ok(()),
+            result => result,
         },
-    }
+    };
+    typed.map_err(|error| {
+        Error::Other(format!(
+            "`{key}` was written, but its content type was not: {error}"
+        ))
+    })?;
     let file = std::fs::metadata(&path).map_err(|e| io(&e))?;
     Ok(metadata_of(root, key, &file))
 }
 
-fn directory_delete(root: &Path, key: &str) -> Result<(), Error> {
-    for path in [confined(root, key)?, type_file(root, key)] {
-        match std::fs::remove_file(&path) {
+fn directory_delete(root: &Path, key: &str, deadline: Option<Instant>) -> Result<(), Error> {
+    let _held = hold(root, key);
+    let path = confined(root, key)?;
+    if passed(deadline) {
+        return Err(Error::Deadline);
+    }
+    let type_path = type_file(root, key);
+    for file in [&path, &type_path] {
+        match std::fs::remove_file(file) {
             Ok(()) => {}
             Err(error) if absent(&error) => {}
             Err(error) => return Err(io(&error)),
         }
     }
+    prune(root, path.parent());
+    prune(&types(root), type_path.parent());
     Ok(())
 }
 
@@ -352,7 +482,12 @@ fn directory_list(root: &Path, prefix: &str) -> Result<Vec<Metadata>, Error> {
             if kind.is_dir() {
                 walk(root, &entry.path(), &path, prefix, found)?;
             } else if kind.is_file() && path.starts_with(prefix) {
-                found.push(metadata_of(root, &path, &entry.metadata()?));
+                let _held = hold(root, &path);
+                match entry.metadata() {
+                    Ok(file) => found.push(metadata_of(root, &path, &file)),
+                    Err(error) if absent(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
@@ -599,7 +734,7 @@ mod tests {
             .put("late.txt".into(), b"x".to_vec(), None, Some(passed))
             .await;
         assert!(matches!(result, Err(Error::Deadline)));
-        assert!(replace(&root, &root.join("late.txt"), b"x", Some(passed)).is_err());
+        assert!(directory_put(&root, "late.txt", b"x", Some("text/plain"), Some(passed)).is_err());
         assert!(!root.join("late.txt").exists());
         assert_eq!(
             std::fs::read_dir(root.join(RESERVED).join("tmp"))
@@ -629,5 +764,169 @@ mod tests {
         assert!(!outside.join("new.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_link_out_of_the_directory_is_not_followed() {
+        let (disk, root) = disk("file-link");
+        let (_, outside) = self::disk("file-link-outside");
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("leak")).unwrap();
+        std::fs::write(root.join("inside.txt"), b"inside").unwrap();
+        std::os::unix::fs::symlink(root.join("inside.txt"), root.join("alias")).unwrap();
+        assert!(matches!(
+            disk.get("leak".into(), None).await,
+            Err(Error::AccessDenied)
+        ));
+        assert!(matches!(
+            disk.head("leak".into(), None).await,
+            Err(Error::AccessDenied)
+        ));
+        assert!(matches!(
+            disk.put("leak".into(), b"x".to_vec(), None, None).await,
+            Err(Error::AccessDenied)
+        ));
+        assert!(matches!(
+            disk.delete("leak".into(), None).await,
+            Err(Error::AccessDenied)
+        ));
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt")).unwrap(),
+            b"secret"
+        );
+        let alias = disk.get("alias".into(), None).await.unwrap().unwrap();
+        assert_eq!(alias.bytes, b"inside");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delete_after_the_deadline_never_lands() {
+        let (disk, root) = disk("late-delete");
+        disk.put(
+            "kept.txt".into(),
+            b"x".to_vec(),
+            Some("text/plain".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let result = disk.delete("kept.txt".into(), Some(Instant::now())).await;
+        assert!(matches!(result, Err(Error::Deadline)));
+        let kept = directory_delete(&root, "kept.txt", Some(Instant::now()));
+        assert!(matches!(kept, Err(Error::Deadline)));
+        let head = disk.head("kept.txt".into(), None).await.unwrap().unwrap();
+        assert_eq!(head.content_type.as_deref(), Some("text/plain"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_former_prefix_is_a_key_again_once_its_objects_are_deleted() {
+        let (disk, root) = disk("former-prefix");
+        disk.put(
+            "report/drafts/one.txt".into(),
+            b"1".to_vec(),
+            Some("text/plain".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        disk.delete("report/drafts/one.txt".into(), None)
+            .await
+            .unwrap();
+        assert!(!root.join("report").exists());
+        assert!(!type_file(&root, "report").exists());
+        let put = disk
+            .put(
+                "report".into(),
+                b"r".to_vec(),
+                Some("text/csv".into()),
+                None,
+            )
+            .await;
+        assert_eq!(put.unwrap().content_type.as_deref(), Some("text/csv"));
+
+        // A prefix emptied by hand is reclaimed by the put too, and one still in use is not.
+        std::fs::create_dir_all(root.join("left/over")).unwrap();
+        disk.put("left".into(), b"l".to_vec(), None, None)
+            .await
+            .unwrap();
+        disk.put("used/file".into(), b"u".to_vec(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            disk.put("used".into(), b"x".to_vec(), None, None).await,
+            Err(Error::InvalidKey(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_key_below_a_file_is_missing() {
+        let (disk, root) = disk("below-a-file");
+        disk.put("report".into(), b"r".to_vec(), None, None)
+            .await
+            .unwrap();
+        for key in ["report/drafts", "report/drafts/current"] {
+            assert!(disk.get(key.into(), None).await.unwrap().is_none(), "{key}");
+            assert!(
+                disk.head(key.into(), None).await.unwrap().is_none(),
+                "{key}"
+            );
+            disk.delete(key.into(), None).await.unwrap();
+        }
+        assert!(disk.get("report".into(), None).await.unwrap().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_replacements_keep_bytes_and_type_together() {
+        let (disk, root) = disk("concurrent");
+        let writer = |bytes: &'static [u8], content_type: &'static str| {
+            let disk = disk.clone();
+            tokio::spawn(async move {
+                for _ in 0..100 {
+                    disk.put(
+                        "avatar".into(),
+                        bytes.to_vec(),
+                        Some(content_type.into()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+        };
+        let writers = [writer(b"png", "image/png"), writer(b"jpeg", "image/jpeg")];
+        let reader = {
+            let disk = disk.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if let Some(object) = disk.get("avatar".into(), None).await.unwrap() {
+                        let expected = format!("image/{}", String::from_utf8_lossy(&object.bytes));
+                        assert_eq!(object.metadata.content_type, Some(expected));
+                    }
+                }
+            })
+        };
+        for task in writers.into_iter().chain([reader]) {
+            task.await.unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_s3_change_answered_too_late_is_not_reported_as_not_landed() {
+        let late = sent(
+            Some(Instant::now() + std::time::Duration::from_millis(10)),
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(())
+            },
+        );
+        assert!(matches!(late.await, Err(Error::Other(_))));
+        let unsent = sent(Some(Instant::now()), async { Ok(()) });
+        assert!(matches!(unsent.await, Err(Error::Deadline)));
     }
 }

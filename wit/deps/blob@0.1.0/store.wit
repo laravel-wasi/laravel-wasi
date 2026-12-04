@@ -13,7 +13,9 @@ interface store {
         access-denied,
         /// The key is not a valid key.
         invalid-key(string),
-        /// The request's deadline passed first. A write that reports it did not land.
+        /// The request's deadline passed first. A write that reports it did not land. A write that
+        /// reached S3 but was answered too late reports `other` instead: it may have landed, so
+        /// compare the object's etag (`head`) before writing it again.
         deadline,
         /// Anything else, in words.
         other(string),

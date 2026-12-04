@@ -102,11 +102,15 @@ session_token_env = "AWS_SESSION_TOKEN"  # optional
 - A directory disk keeps each object as a plain file at its key, under `root` (relative to the
   manifest, created before serving). Its content types and partial writes are kept under
   `.laravel-wasi/` there, which no key can name and listing skips. A write lands whole: it goes to a
-  new file that is renamed over the old one, and not at all if the request's deadline passes first.
-  A link inside `root` that leads out of it is refused with `access-denied`.
+  new file that is renamed over the old one, and not at all if the request's deadline passes first;
+  a delete likewise. Calls on one key take turns, so an object's bytes and type always match; don't
+  point two hosts at one directory. Deleting a key's last object removes its emptied directories,
+  so the prefix can be a key again. A link inside `root`, to a file or a directory, that leads out
+  of it is refused with `access-denied`.
 - An S3 disk is reached by the host, not the guest: its keys are read from the named host
   variables at startup and never reach the guest, and `[outbound].allowed_hosts` doesn't apply to
-  it. Calls end at the request's deadline.
+  it. Calls end at the request's deadline. A write that S3 answers after the deadline reports
+  `other`, not `deadline`, since it may have landed: compare the object's etag before retrying.
 - `r2` disks are bound by Workers; this host serves none, so opening one is `no-such-disk`.
 - `variables.get` reads the resolved guest variables by their lowercased names: `APP_NAME` is
   `app_name`. Secrets are readable this way, as they are in the environment.
