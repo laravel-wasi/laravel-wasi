@@ -1433,14 +1433,21 @@ dependencies = [
 name = "laravel-wasi-host-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "laravel-wasi-host-providers",
  "laravel-wasi-manifest",
+ "serde_json",
+ "sha2 0.11.3",
  "tokio",
  "tracing",
  "tracing-subscriber",
