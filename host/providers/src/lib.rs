@@ -327,22 +327,15 @@ fn within<R>(
     if left.is_zero() {
         return Err(abandon(connection));
     }
-    connection.busy_timeout(left.min(BUSY_TIMEOUT))?;
+    // SQLite waits for a lock in whole milliseconds, rounded down: one more keeps it waiting until
+    // the deadline has passed, not just before it.
+    connection.busy_timeout((left + Duration::from_millis(1)).min(BUSY_TIMEOUT))?;
     connection.progress_handler(1_000, Some(move || Instant::now() >= deadline));
     connection.commit_hook(Some(move || Instant::now() >= deadline));
-    // SQLite counts its lock wait in whole milliseconds, so a wait cut short by the deadline can
-    // give up just before it.
-    let waits_until_deadline = left < BUSY_TIMEOUT;
     match work(connection) {
-        Err(error) if Instant::now() >= deadline || (waits_until_deadline && busy(&error)) => {
-            Err(abandon(connection))
-        }
+        Err(_) if Instant::now() >= deadline => Err(abandon(connection)),
         result => result,
     }
-}
-
-fn busy(error: &rusqlite::Error) -> bool {
-    error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
 
 /// Rolls back what `connection` had begun when its deadline passed.
@@ -810,6 +803,45 @@ mod tests {
             .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0, "the timed-out write landed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_snapshot_is_not_mistaken_for_the_deadline() {
+        let dir = scratch("snapshot");
+        let file = dir.join("app.sqlite");
+        let reader = connect(&file).unwrap();
+        reader
+            .execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let count = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        within(&reader, Some(deadline), |c| {
+            c.execute_batch("BEGIN")?;
+            Ok(count(c))
+        })
+        .unwrap();
+        connect(&file)
+            .unwrap()
+            .execute("INSERT INTO t VALUES (2)", [])
+            .unwrap();
+
+        let started = Instant::now();
+        let stale = within(&reader, Some(deadline), |c| {
+            c.execute("INSERT INTO t VALUES (3)", [])
+        })
+        .unwrap_err();
+        assert!(!stale.to_string().contains("deadline"), "{stale}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !reader.is_autocommit(),
+            "the read transaction was rolled back"
+        );
+        assert_eq!(count(&reader), 1);
+        reader.execute_batch("ROLLBACK").unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
