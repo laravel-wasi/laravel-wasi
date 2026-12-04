@@ -16,6 +16,16 @@ DATABASE_URL = { env = "LARAVEL_WASI_FIXTURE_DATABASE_URL", secret = true }
 [outbound]
 allowed_hosts = ["postgres://localhost:55435", "http://127.0.0.1:55436", "tcp://localhost:55436"]
 
+# Files, for the build with `--features host-blob`, which only the laravel-wasi host serves. The
+# directory defaults to `.laravel/storage/uploads`.
+[storage.disks.uploads]
+driver = "local"
+
+# The same directory under another name.
+[storage.disks.mirror]
+driver = "local"
+root = ".laravel/storage/uploads"
+
 [limits]
 max_memory_mb = 256
 max_body_bytes = 98304

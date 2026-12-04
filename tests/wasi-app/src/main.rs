@@ -105,6 +105,9 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 format!("boots={} requests={requests}", BOOTS.load(Ordering::SeqCst))
             });
             route.post("/echo", |body: String| async move { body });
+            // Files on the host's `uploads` disk, which only the laravel-wasi host serves.
+            #[cfg(feature = "host-blob")]
+            storage_routes(route);
             // A password hashed and checked at the configured cost, and a value encrypted and read back.
             route.get("/hash", || async {
                 let hash = laravel::hash::make("secret-password").await?;
@@ -340,6 +343,115 @@ async fn binding(request: Request) -> String {
     })
     .await
     .unwrap_or_else(|error: worker::Error| error.to_string())
+}
+
+#[cfg(feature = "host-blob")]
+fn storage_routes(route: &mut Router) {
+    use laravel::routing::Params;
+    use laravel::storage;
+
+    route.put(
+        "/files/{*path}",
+        |Params(path): Params<String>, body: String| async move {
+            storage::disk("uploads")?.put(&path, body).await?;
+            laravel::Result::<String>::Ok(format!("stored {path}"))
+        },
+    );
+    route.get(
+        "/files/{*path}",
+        |Params(path): Params<String>| async move {
+            let disk = storage::disk("uploads")?;
+            if !disk.exists(&path).await? {
+                return laravel::Result::<String>::Ok("missing".to_owned());
+            }
+            let contents = disk.get(&path).await?;
+            let kind = disk.mime_type(&path).await?.unwrap_or_default();
+            Ok(format!("{} ({kind})", String::from_utf8_lossy(&contents)))
+        },
+    );
+    route.delete(
+        "/files/{*path}",
+        |Params(path): Params<String>| async move {
+            storage::disk("uploads")?.delete(&path).await?;
+            laravel::Result::<String>::Ok(format!("deleted {path}"))
+        },
+    );
+    route.delete(
+        "/directories/{*path}",
+        |Params(path): Params<String>| async move {
+            storage::disk("uploads")?.delete_directory(&path).await?;
+            laravel::Result::<String>::Ok(format!("deleted {path}/"))
+        },
+    );
+    // A copy, then a move of the copy: the original stays, the copy ends up renamed.
+    route.post("/shuffle", || async {
+        let disk = storage::disk("uploads")?;
+        disk.copy("notes/a.txt", "archive/a.txt").await?;
+        disk.move_to("archive/a.txt", "archive/b.txt").await?;
+        laravel::Result::<String>::Ok(format!(
+            "original={} copy={} moved={}",
+            disk.exists("notes/a.txt").await?,
+            disk.exists("archive/a.txt").await?,
+            disk.exists("archive/b.txt").await?
+        ))
+    });
+    // A move onto the same file must fail and keep it: through a second manager's handle to the
+    // disk, and through `mirror`, a second disk on the same directory or bucket.
+    route.post("/alias-move", || async {
+        let disk = storage::disk("uploads")?;
+        disk.put("reports/q1.csv", "q1").await?;
+        let manager = storage::StorageManager::new(
+            &laravel::config::filesystems::Filesystems::default(),
+            std::path::Path::new("."),
+        );
+        let mut outcomes = Vec::new();
+        for alias in [manager.disk("uploads")?, storage::disk("mirror")?] {
+            let refused = disk.move_to_disk(&alias, "reports/q1.csv").await.is_err();
+            outcomes.push(format!("refused={refused}"));
+        }
+        let kept = disk.get("reports/q1.csv").await?;
+        disk.delete_directory("reports").await?;
+        laravel::Result::<String>::Ok(format!(
+            "{} kept={}",
+            outcomes.join(" "),
+            String::from_utf8_lossy(&kept)
+        ))
+    });
+    route.get("/too-large", || async {
+        match storage::disk("uploads")?
+            .get_with_limit("notes/a.txt", 2)
+            .await
+        {
+            Ok(_) => laravel::Result::<String>::Ok("read past the limit".to_owned()),
+            Err(error) if error.is::<storage::TooLarge>() => Ok("too large".to_owned()),
+            Err(error) => Err(error),
+        }
+    });
+    route.get("/listing", || async {
+        use laravel::stream::TryStreamExt as _;
+
+        let disk = storage::disk("uploads")?;
+        let files: Vec<String> = disk.all_files("").try_collect().await?;
+        let directories: Vec<String> = disk.directories("").try_collect().await?;
+        laravel::Result::<String>::Ok(format!(
+            "files={} directories={}",
+            files.join(","),
+            directories.join(",")
+        ))
+    });
+    route.get("/escape", || async {
+        match storage::disk("uploads")?.get("../laravel.toml").await {
+            Ok(_) => laravel::Result::<String>::Ok("read outside the disk".to_owned()),
+            Err(error) if error.is::<storage::InvalidPath>() => Ok("refused".to_owned()),
+            Err(error) => Err(error),
+        }
+    });
+    route.get("/unbound-disk", || async {
+        match storage::disk("nowhere") {
+            Ok(_) => "opened".to_owned(),
+            Err(_) => "no such disk".to_owned(),
+        }
+    });
 }
 
 laravel::main!(configure());

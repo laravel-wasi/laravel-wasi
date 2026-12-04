@@ -14,3 +14,8 @@ serde = { version = "1", features = ["derive"] }
 worker = "0.9"
 
 [workspace]
+
+# `tests/wasi-app`'s source gates its storage routes on its own `host-blob` feature, which a Worker
+# never has.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("host-blob"))'] }
