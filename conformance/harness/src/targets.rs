@@ -306,7 +306,7 @@ async fn run_host(opts: &RunOptions) -> TargetReport {
     let port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "host",
                 format!("failed to get local_addr: {err}"),
                 &suite::case_ids(),
@@ -332,7 +332,7 @@ async fn run_host(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::skipped("host", err, &suite::case_ids()),
+        Err(err) => TargetReport::failed_target("host", err, &suite::case_ids()),
     };
 
     let _ = shutdown_tx.send(());
