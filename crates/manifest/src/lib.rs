@@ -166,6 +166,14 @@ impl Manifest {
                 ));
             }
             if disk.driver != DiskDriver::S3 {
+                if disk.conditional_delete.is_some() {
+                    return Err(invalid(
+                        &["storage", "disks", name, "conditional_delete"],
+                        format!(
+                            "storage.disks.{name}.conditional_delete applies to the `s3` driver only"
+                        ),
+                    ));
+                }
                 continue;
             }
             for (field, value) in [
@@ -609,6 +617,22 @@ pub struct DiskBinding {
     /// Host environment variable holding an `s3` disk's session token, if it has one.
     #[serde(default)]
     pub session_token_env: Option<String>,
+    /// How an `s3` disk's endpoint treats `If-Match` on deletes; found out on the first
+    /// conditional delete when left out.
+    #[serde(default)]
+    pub conditional_delete: Option<ConditionalDelete>,
+}
+
+/// How an `s3` disk deletes an object only if it is still the version a move copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConditionalDelete {
+    /// The endpoint enforces `If-Match` on deletes, as AWS S3 does; nothing is probed.
+    Enforced,
+    /// The endpoint ignores it, as MinIO does: a `head` comes before an unconditional delete, so a
+    /// write landing between the two is lost. Without this, such a disk refuses conditional
+    /// deletes.
+    BestEffort,
 }
 
 /// Queue driver selection.
@@ -1058,6 +1082,10 @@ route_prefix = ""
             (
                 "an s3 disk without a secret key",
                 "[app]\nname = \"ok\"\n[storage.disks.s3]\ndriver = \"s3\"\nbucket = \"b\"\naccess_key_env = \"K\"\n",
+            ),
+            (
+                "a local disk with a conditional delete mode",
+                "[app]\nname = \"ok\"\n[storage.disks.files]\ndriver = \"local\"\nconditional_delete = \"enforced\"\n",
             ),
             (
                 "a disk with an empty root",

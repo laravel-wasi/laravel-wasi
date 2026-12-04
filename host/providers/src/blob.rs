@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::primitives::ByteStream;
 
+use crate::ConditionalDelete;
 use crate::bindings::laravel_wasi::blob::store::{Error, Metadata, Object};
 
 /// The directory, inside a directory disk, that holds what is not an object.
@@ -40,11 +41,16 @@ impl std::fmt::Debug for Disk {
 
 /// An S3 bucket, and the client that reaches it.
 pub(crate) struct S3 {
+    /// The disk's name in the manifest.
+    pub(crate) disk: String,
     pub(crate) bucket: String,
-    /// The endpoint, or none for AWS's: with the bucket, what makes two disks one.
+    /// With no endpoint, the region's partition holds the bucket.
+    pub(crate) region: String,
+    /// The endpoint, or none for AWS's.
     pub(crate) endpoint: Option<String>,
-    /// Whether the endpoint honours `If-Match` on a delete; found out on the first `delete-if`.
-    pub(crate) conditional_deletes: tokio::sync::OnceCell<bool>,
+    pub(crate) conditional_delete: crate::ConditionalDelete,
+    /// Whether the endpoint honours `If-Match` on a delete, when it is to be probed.
+    pub(crate) honours_if_match: tokio::sync::OnceCell<bool>,
     pub(crate) client: aws_sdk_s3::Client,
 }
 
@@ -172,9 +178,12 @@ impl Disk {
                 })
                 .await
             }
-            (Self::S3(here), Self::S3(there)) => Ok(here.bucket == there.bucket
-                && here.endpoint == there.endpoint
-                && key == other_key),
+            (Self::S3(here), Self::S3(there)) => {
+                if here.bucket != there.bucket || key != other_key {
+                    return Ok(false);
+                }
+                within(deadline, here.shares_buckets_with(there)).await
+            }
             _ => Ok(false),
         }
     }
@@ -248,14 +257,29 @@ fn passed(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
-/// Holds `key` on the disk at `root` against other reads, writes and deletes of it in this host.
+/// Holds `key` on the disk at `root` against other reads, writes and deletes of the file it names
+/// in this host, by any key or disk that reaches it.
 fn hold(root: &Path, key: &str) -> MutexGuard<'static, ()> {
     static STRIPES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let mut hasher = std::hash::DefaultHasher::new();
-    (root, key).hash(&mut hasher);
-    STRIPES[(hasher.finish() % 64) as usize]
+    STRIPES[stripe(root, key)]
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn stripe(root: &Path, key: &str) -> usize {
+    let mut hasher = std::hash::DefaultHasher::new();
+    entry(root, key).hash(&mut hasher);
+    (hasher.finish() % 64) as usize
+}
+
+/// The directory entry `key` names: its directory resolved through links, then its own name, which
+/// a write renames over and a delete unlinks.
+fn entry(root: &Path, key: &str) -> PathBuf {
+    let path = root.join(key);
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved(parent).join(name),
+        _ => path,
+    }
 }
 
 async fn within<R>(
@@ -372,8 +396,14 @@ fn types(root: &Path) -> PathBuf {
     root.join(RESERVED).join("types")
 }
 
+/// Where the content type of the file `key` names is kept: by that file's own key, so every key
+/// that reaches it through a link shares it.
 fn type_file(root: &Path, key: &str) -> PathBuf {
-    types(root).join(key)
+    let entry = entry(root, key);
+    let own = entry
+        .strip_prefix(resolved(root))
+        .unwrap_or_else(|_| Path::new(key));
+    types(root).join(own)
 }
 
 /// The file's inode, which a write changes: it renames a new file over the old one.
@@ -720,10 +750,26 @@ impl S3 {
     }
 
     /// Deletes `key` if `etag` still names it. An endpoint that ignores `If-Match` on a delete,
-    /// like MinIO, gets a `head` before an unconditional delete instead, so a write landing
-    /// between the two is lost there.
+    /// like MinIO, can't do that atomically, so the delete is refused there unless the disk is
+    /// configured to `head` before deleting.
     async fn delete_if(&self, key: String, etag: String) -> Result<bool, Error> {
-        if !self.deletes_conditionally().await? {
+        let enforced = match self.conditional_delete {
+            ConditionalDelete::Enforced => true,
+            ConditionalDelete::BestEffort => false,
+            ConditionalDelete::Probe => {
+                if !self.honours_if_match().await? {
+                    return Err(Error::Other(format!(
+                        "`{key}` was kept: disk `{0}`'s S3 endpoint ignores `If-Match` on deletes, \
+                         so it can't delete only the version it was shown. Set \
+                         `storage.disks.{0}.conditional_delete = \"best-effort\"` to `head` before \
+                         deleting, which loses a write landing in between",
+                        self.disk
+                    )));
+                }
+                true
+            }
+        };
+        if !enforced {
             let current = self.head(key.clone()).await?;
             if current.and_then(|metadata| metadata.etag).as_deref() != Some(etag.as_str()) {
                 return Ok(false);
@@ -751,12 +797,14 @@ impl S3 {
         }
     }
 
-    /// Whether a delete whose `If-Match` names another object leaves the object there.
-    async fn deletes_conditionally(&self) -> Result<bool, Error> {
-        self.conditional_deletes
+    /// Whether a delete whose `If-Match` names another version leaves the object there, found out
+    /// with a probe object under `.laravel-wasi/`, which listings skip.
+    async fn honours_if_match(&self) -> Result<bool, Error> {
+        let probed = self
+            .honours_if_match
             .get_or_try_init(|| async {
                 let probe = format!("{RESERVED}/probe/conditional-delete");
-                self.put(probe.clone(), b"probe".to_vec(), None).await?;
+                let written = self.put(probe.clone(), b"probe".to_vec(), None).await?;
                 let refused = self
                     .client
                     .delete_object()
@@ -767,19 +815,76 @@ impl S3 {
                     .await
                     .is_err();
                 let kept = self.head(probe.clone()).await?.is_some();
-                self.delete(probe).await?;
+                if kept {
+                    let mut cleanup = self.client.delete_object().bucket(&self.bucket).key(&probe);
+                    if let Some(etag) = written.etag {
+                        cleanup = cleanup.if_match(etag);
+                    }
+                    if let Err(error) = cleanup.send().await {
+                        tracing::warn!(
+                            disk = %self.disk,
+                            error = %s3_error(error),
+                            "couldn't remove the conditional-delete probe `{probe}`"
+                        );
+                    }
+                }
                 let honoured = refused && kept;
                 if !honoured {
                     tracing::warn!(
-                        bucket = %self.bucket,
-                        "the S3 endpoint ignores If-Match on deletes: a move can delete a write \
-                         that replaced its source while it ran"
+                        disk = %self.disk,
+                        "the S3 endpoint ignores If-Match on deletes, so conditional deletes are \
+                         refused; see `conditional_delete`"
                     );
                 }
                 Ok(honoured)
             })
-            .await
-            .copied()
+            .await;
+        probed.copied().map_err(|error| {
+            Error::Other(format!(
+                "couldn't find out whether disk `{0}`'s S3 endpoint enforces `If-Match` on \
+                 deletes ({1}). Set `storage.disks.{0}.conditional_delete` to say",
+                self.disk,
+                match error {
+                    Error::Other(why) => why,
+                    error => format!("{error:?}"),
+                }
+            ))
+        })
+    }
+
+    /// Whether a bucket name here and there is one bucket: on one endpoint, or with none, in one
+    /// AWS partition. Two endpoints are one when they name the same host and port, or their names
+    /// share an address.
+    async fn shares_buckets_with(&self, other: &Self) -> Result<bool, Error> {
+        let (here, there) = match (&self.endpoint, &other.endpoint) {
+            (None, None) => return Ok(partition(&self.region) == partition(&other.region)),
+            (Some(here), Some(there)) => (Endpoint::parse(here), Endpoint::parse(there)),
+            _ => return Ok(false),
+        };
+        let (Some(here), Some(there)) = (here, there) else {
+            return Ok(self.endpoint == other.endpoint);
+        };
+        if here.path != there.path || here.port != there.port {
+            return Ok(false);
+        }
+        if here.host == there.host {
+            return Ok(true);
+        }
+        let addresses = |endpoint: Endpoint| async move {
+            tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+                .await
+                .map(|found| found.map(|address| address.ip()).collect::<Vec<_>>())
+                .map_err(|error| {
+                    Error::Other(format!(
+                        "couldn't tell whether disks `{}` and `{}` share bucket `{}`: `{}`: \
+                         {error}",
+                        self.disk, other.disk, self.bucket, endpoint.host
+                    ))
+                })
+        };
+        let here = addresses(here).await?;
+        let there = addresses(there).await?;
+        Ok(here.iter().any(|address| there.contains(address)))
     }
 
     async fn list(&self, prefix: String) -> Result<Vec<Metadata>, Error> {
@@ -793,8 +898,12 @@ impl S3 {
             .send();
         while let Some(page) = pages.next().await {
             for object in page.map_err(s3_error)?.contents() {
-                // A key ending in `/` is a folder marker, which other S3 tools make: not an object.
-                let Some(key) = object.key().filter(|key| !key.ends_with('/')) else {
+                // A key ending in `/` is a folder marker, which other S3 tools make, and the host's
+                // own keys are under `.laravel-wasi/`: neither is an object.
+                let Some(key) = object
+                    .key()
+                    .filter(|key| !key.ends_with('/') && key.split('/').next() != Some(RESERVED))
+                else {
                     continue;
                 };
                 found.push(Metadata {
@@ -811,6 +920,56 @@ impl S3 {
         }
         found.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(found)
+    }
+}
+
+/// The AWS partition a region is in: a bucket name is unique within one.
+fn partition(region: &str) -> &str {
+    [
+        "cn-", "us-gov-", "us-iso-", "us-isob-", "eu-isoe-", "us-isof-",
+    ]
+    .into_iter()
+    .find(|prefix| region.starts_with(prefix))
+    .unwrap_or("aws")
+}
+
+/// An endpoint URL's host, port and path, as compared between disks.
+#[derive(Debug, PartialEq, Eq)]
+struct Endpoint {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl Endpoint {
+    fn parse(url: &str) -> Option<Self> {
+        let (scheme, rest) = url.split_once("://")?;
+        let default_port = match scheme.to_ascii_lowercase().as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let authority = authority.rsplit('@').next()?;
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed.split_once(']')?;
+                (host, after.strip_prefix(':'))
+            }
+            None => match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            },
+        };
+        let port = match port {
+            Some(port) => port.parse().ok()?,
+            None => default_port,
+        };
+        Some(Self {
+            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            port,
+            path: path.trim_end_matches('/').to_owned(),
+        })
     }
 }
 
@@ -1097,6 +1256,49 @@ mod tests {
         std::fs::remove_dir_all(elsewhere_root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keys_through_a_linked_directory_share_the_files_turn_and_type() {
+        let (disk, root) = disk("linked-turns");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        let nested = root.join("real");
+        assert_eq!(
+            stripe(&root, "alias/report.csv"),
+            stripe(&root, "real/report.csv")
+        );
+        assert_eq!(
+            stripe(&root, "real/report.csv"),
+            stripe(&nested, "report.csv")
+        );
+        assert_eq!(
+            type_file(&root, "alias/new/a.txt"),
+            type_file(&root, "real/new/a.txt")
+        );
+
+        disk.put(
+            "alias/report.csv".into(),
+            b"v2".to_vec(),
+            Some("text/csv".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let read = disk
+            .head("real/report.csv".into(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.content_type.as_deref(), Some("text/csv"));
+        assert!(
+            disk.delete_if("alias/report.csv".into(), read.etag.unwrap(), None)
+                .await
+                .unwrap()
+        );
+        assert!(!root.join("real/report.csv").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A move's delete of its source, after a write replaced what the move read.
     async fn a_replaced_object_is_kept(disk: &Disk) {
         let read = disk
@@ -1150,24 +1352,34 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The bucket `scripts/test-platform-host.sh` starts in MinIO, when it sets
-    /// `LARAVEL_WASI_TEST_S3_ENDPOINT`.
-    fn minio() -> Option<(Disk, Arc<S3>)> {
-        let endpoint = std::env::var("LARAVEL_WASI_TEST_S3_ENDPOINT").ok()?;
+    fn s3(
+        name: &str,
+        endpoint: Option<&str>,
+        region: Option<&str>,
+        mode: ConditionalDelete,
+    ) -> Disk {
         let mut providers = crate::Providers::default();
         providers.s3_disk(
-            "minio",
+            name,
             crate::S3Config {
                 bucket: std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "laravel-wasi".into()),
-                region: None,
-                endpoint: Some(endpoint),
+                region: region.map(str::to_owned),
+                endpoint: endpoint.map(str::to_owned),
                 path_style: true,
-                access_key: std::env::var("MINIO_ACCESS_KEY").unwrap(),
-                secret_key: std::env::var("MINIO_SECRET_KEY").unwrap(),
+                access_key: std::env::var("MINIO_ACCESS_KEY").unwrap_or_default(),
+                secret_key: std::env::var("MINIO_SECRET_KEY").unwrap_or_default(),
                 session_token: None,
+                conditional_delete: mode,
             },
         );
-        let disk = providers.disks.remove("minio")?;
+        providers.disks.remove(name).unwrap()
+    }
+
+    /// The bucket `scripts/test-platform-host.sh` starts in MinIO, when it sets
+    /// `LARAVEL_WASI_TEST_S3_ENDPOINT`.
+    fn minio(mode: ConditionalDelete) -> Option<(Disk, Arc<S3>)> {
+        let endpoint = std::env::var("LARAVEL_WASI_TEST_S3_ENDPOINT").ok()?;
+        let disk = s3("minio", Some(&endpoint), None, mode);
         let Disk::S3(s3) = &disk else { return None };
         let s3 = Arc::clone(s3);
         Some((disk, s3))
@@ -1175,14 +1387,39 @@ mod tests {
 
     #[tokio::test]
     async fn s3_deletes_only_the_object_it_was_shown() {
-        let Some((disk, _)) = minio() else { return };
+        let Some((disk, _)) = minio(ConditionalDelete::BestEffort) else {
+            return;
+        };
         a_replaced_object_is_kept(&disk).await;
     }
 
     #[tokio::test]
-    async fn s3_folder_markers_are_not_objects() {
-        let Some((disk, s3)) = minio() else { return };
-        for key in ["marked/", "marked/a.txt"] {
+    async fn an_s3_endpoint_that_ignores_if_match_refuses_conditional_deletes() {
+        let Some((disk, _)) = minio(ConditionalDelete::Probe) else {
+            return;
+        };
+        let etag = disk
+            .put("refused/q1.csv".into(), b"v1".to_vec(), None, None)
+            .await
+            .unwrap()
+            .etag
+            .unwrap();
+        let refused = disk.delete_if("refused/q1.csv".into(), etag, None).await;
+        assert!(
+            matches!(&refused, Err(Error::Other(why)) if why.contains("conditional_delete")),
+            "{refused:?}"
+        );
+        let kept = disk.get("refused/q1.csv".into(), None).await.unwrap();
+        assert_eq!(kept.unwrap().bytes, b"v1");
+        disk.delete("refused/q1.csv".into(), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn s3_folder_markers_and_host_keys_are_not_objects() {
+        let Some((disk, s3)) = minio(ConditionalDelete::Probe) else {
+            return;
+        };
+        for key in ["marked/", "marked/a.txt", ".laravel-wasi/probe/left-over"] {
             s3.client
                 .put_object()
                 .bucket(&s3.bucket)
@@ -1198,14 +1435,63 @@ mod tests {
             .map(|metadata| metadata.key.as_str())
             .collect();
         assert_eq!(keys, ["marked/a.txt"]);
+        let everything = disk.list(None, None).await.unwrap();
+        assert!(
+            everything
+                .iter()
+                .all(|metadata| !metadata.key.starts_with(RESERVED)),
+            "{everything:?}"
+        );
         disk.delete("marked/a.txt".into(), None).await.unwrap();
-        s3.client
-            .delete_object()
-            .bucket(&s3.bucket)
-            .key("marked/")
-            .send()
-            .await
-            .unwrap();
+        for key in ["marked/", ".laravel-wasi/probe/left-over"] {
+            s3.client
+                .delete_object()
+                .bucket(&s3.bucket)
+                .key(key)
+                .send()
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_disks_are_one_bucket_by_the_storage_they_reach() {
+        let same = |a: &Disk, b: &Disk| {
+            let (a, b) = (a.clone(), b.clone());
+            async move {
+                a.same_object("k".into(), &b, "k".into(), None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let mode = ConditionalDelete::Probe;
+        let by_name = s3("a", Some("http://localhost:9000"), None, mode);
+        let by_address = s3("b", Some("http://127.0.0.1:9000/"), None, mode);
+        let other_port = s3("c", Some("http://127.0.0.1:9001"), None, mode);
+        let explicit_port = s3("d", Some("HTTP://LOCALHOST:9000"), None, mode);
+        assert!(same(&by_name, &by_address).await);
+        assert!(same(&by_name, &explicit_port).await);
+        assert!(!same(&by_address, &other_port).await);
+
+        let virginia = s3("e", None, None, mode);
+        let ireland = s3("f", None, Some("eu-west-1"), mode);
+        let beijing = s3("g", None, Some("cn-north-1"), mode);
+        assert!(same(&virginia, &ireland).await);
+        assert!(!same(&virginia, &beijing).await);
+        assert!(!same(&virginia, &by_name).await);
+    }
+
+    #[test]
+    fn endpoints_are_compared_by_host_port_and_path() {
+        let parsed = |url| Endpoint::parse(url).unwrap();
+        assert_eq!(
+            parsed("https://user@S3.Example.com./"),
+            parsed("https://s3.example.com:443")
+        );
+        assert_eq!(parsed("http://[::1]:9000").host, "::1");
+        assert_eq!(parsed("http://[::1]:9000").port, 9000);
+        assert_eq!(parsed("http://minio/store/").path, "/store");
+        assert!(Endpoint::parse("minio:9000").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -95,6 +95,7 @@ path_style = true            # default: false
 access_key_env = "AWS_ACCESS_KEY_ID"
 secret_key_env = "AWS_SECRET_ACCESS_KEY"
 session_token_env = "AWS_SESSION_TOKEN"  # optional
+conditional_delete = "enforced"  # optional: "enforced" or "best-effort"; probed when left out
 ```
 
 - A key is a `/`-separated relative path: not empty, no leading or trailing `/`, no empty, `.` or
@@ -114,12 +115,23 @@ session_token_env = "AWS_SESSION_TOKEN"  # optional
   Keys ending in `/`, the folder markers other S3 tools create, are not listed.
 - `delete-if` deletes an object only if its etag is still the one given, which is how a move
   deletes its source without losing a write that replaced it meanwhile. A directory disk checks
-  this under the key's turn. An S3 disk sends `If-Match`; an endpoint that ignores it on deletes,
-  such as MinIO, is found out on the first `delete-if` and gets a `head` before the delete
-  instead, which a write landing in between can still race. The host logs a warning when that
-  happens.
+  this under the file's turn, which every key reaching that file through a linked directory
+  shares, as it shares the file's content type. An S3 disk sends `If-Match`. S3 derives an
+  ordinary upload's etag from its bytes, so a replacement with the same bytes passes and is
+  deleted: its bytes are the ones the move copied, though a new content type is lost.
+- Whether an S3 endpoint enforces `If-Match` on deletes is `conditional_delete`. `"enforced"`
+  trusts it. Left out, the first `delete-if` finds out by writing and conditionally deleting a
+  probe object under `.laravel-wasi/probe/`, which needs permission to do both there; listings
+  skip `.laravel-wasi/`. An endpoint that ignores it, such as MinIO, then refuses `delete-if` with
+  `other`, keeping the object, so a move there fails after copying. `"best-effort"` makes such an
+  endpoint `head` before an unconditional delete instead, so a write landing between the two is
+  lost; the host logs a warning at startup.
 - `same-object` tells whether two keys, on one disk or two, are one object: the same file
-  (through a link or another disk on its directory), or the same key of one bucket at one endpoint.
+  (through a link or another disk on its directory), or the same key of one bucket. Two S3 disks
+  share a bucket name's bucket when their endpoints have the same host, or host names sharing an
+  address, with the same port and path; with no endpoint, when their regions are in one AWS
+  partition. If a name can't be looked up, `same-object` fails rather than guess. Endpoints that
+  reach one store through unrelated addresses, such as two proxies, aren't recognized.
 - `r2` disks are bound by Workers; this host serves none, so opening one is `no-such-disk`.
 - `variables.get` reads the resolved guest variables by their lowercased names: `APP_NAME` is
   `app_name`. Secrets are readable this way, as they are in the environment.

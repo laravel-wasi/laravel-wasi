@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use laravel_wasi_host_providers::S3Config;
+use laravel_wasi_host_providers::{ConditionalDelete, S3Config};
 use laravel_wasi_manifest::{
     AllowedHost, DatabaseDriver, DiskDriver, Manifest, ManifestError, VariableSpec,
 };
@@ -174,6 +174,15 @@ impl ManifestConfig {
                                 .as_deref()
                                 .map(|source| secret("session_token_env", source))
                                 .transpose()?,
+                            conditional_delete: match disk.conditional_delete {
+                                None => ConditionalDelete::Probe,
+                                Some(laravel_wasi_manifest::ConditionalDelete::Enforced) => {
+                                    ConditionalDelete::Enforced
+                                }
+                                Some(laravel_wasi_manifest::ConditionalDelete::BestEffort) => {
+                                    ConditionalDelete::BestEffort
+                                }
+                            },
                         },
                     );
                 }
