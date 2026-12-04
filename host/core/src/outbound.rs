@@ -8,7 +8,7 @@
 //! name and port.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel_wasi_manifest::AllowedHost;
@@ -93,11 +93,18 @@ impl Reach {
             tracing::debug!("refused to resolve `{name}`: it is not in [outbound].allowed_hosts");
             return Err(ErrorCode::PermanentResolverFailure);
         }
-        let ips: Vec<IpAddr> = tokio::net::lookup_host((name, 0))
-            .await
-            .map_err(|_| ErrorCode::NameUnresolvable)?
-            .map(|addr| addr.ip().to_canonical())
-            .collect();
+        let ips: Vec<IpAddr> =
+            if name.ends_with('.') && (key == "localhost" || key.ends_with(".localhost")) {
+                // A rooted `localhost.` would miss the undotted hosts-file entry. RFC 6761 makes every
+                // such name loopback, so it is answered here and never sent to a resolver.
+                vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+            } else {
+                tokio::net::lookup_host((name, 0))
+                    .await
+                    .map_err(|_| ErrorCode::NameUnresolvable)?
+                    .map(|addr| addr.ip().to_canonical())
+                    .collect()
+            };
         let mut granted = self.granted.lock().unwrap_or_else(PoisonError::into_inner);
         for ip in &ips {
             granted.entry(*ip).or_default().extend(&ports);
@@ -241,8 +248,21 @@ mod tests {
             reach.resolve("example.org").await,
             Err(ErrorCode::PermanentResolverFailure)
         ));
-        // An absolute name is checked without its root, and looked up with it.
-        assert!(reach.resolve("localhost.").await.is_ok());
+        // A rooted localhost is loopback without a lookup, on the listed ports only.
+        let rooted = reach.resolve("localhost.").await.unwrap();
+        assert_eq!(
+            rooted,
+            [
+                IpAddr::from(Ipv4Addr::LOCALHOST),
+                IpAddr::from(Ipv6Addr::LOCALHOST)
+            ]
+        );
+        assert!(reach.allows("[::1]:5432".parse().unwrap(), SocketAddrUse::TcpConnect));
+        assert!(!reach.allows("[::1]:5433".parse().unwrap(), SocketAddrUse::TcpConnect));
+        assert!(matches!(
+            reach.resolve("db.localhost.").await,
+            Err(ErrorCode::PermanentResolverFailure)
+        ));
         // Another instance has resolved nothing.
         let other = Reach::new(false, Arc::clone(&reach.hosts));
         assert!(!other.allows(SocketAddr::new(ip, 5432), SocketAddrUse::TcpConnect));
