@@ -205,6 +205,16 @@ fn console_uri(site: &str, allow_plaintext: bool) -> wasmtime::Result<Uri> {
                 "`{site}` isn't an address such as https://app.example.com or http://127.0.0.1:3000"
             )
         })?;
+    // Not quoted: it may hold a password, which the `Host` header would also carry.
+    wasmtime::ensure!(
+        !base
+            .authority()
+            .expect("checked above")
+            .as_str()
+            .contains('@'),
+        "the address has a user name or password before its host, which the console bridge has no \
+         use for: it checks the request's signature. Give the address without them"
+    );
     // The bridge is mounted at the site's root, so a path would be dropped without a word.
     wasmtime::ensure!(
         matches!(base.path(), "" | "/") && base.query().is_none(),
@@ -450,6 +460,16 @@ mod tests {
             uri("http://127.0.0.1:3000/", false).unwrap(),
             "http://127.0.0.1:3000/__laravel/console"
         );
+        for site in [
+            "https://user:secret@app.example.com",
+            "http://user@127.0.0.1:3000",
+        ] {
+            let refused = uri(site, true).unwrap_err().to_string();
+            assert!(
+                refused.contains("user name or password") && !refused.contains("secret"),
+                "{refused}"
+            );
+        }
         for site in [
             "http://127.0.0.1:3000/laravel",
             "https://app.example.com/laravel/",

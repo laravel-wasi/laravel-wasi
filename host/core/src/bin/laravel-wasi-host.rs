@@ -3,6 +3,7 @@
 //! run.
 
 use std::env::VarError;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -112,6 +113,10 @@ fn given(mut arguments: impl Iterator<Item = String>, read_env: ReadEnv) -> Resu
                         (value, given)
                     }
                 };
+                // The guest would read the first and `console` sign with the last.
+                if options.env.iter().any(|(name, _)| *name == variable.0) {
+                    return Err(format!("`--env {}` is given twice", variable.0));
+                }
                 options.env.push(variable);
             }
             "--network" => options.network = true,
@@ -189,8 +194,20 @@ impl Given {
 
     /// With only what sending a command to a component served elsewhere needs from the manifest:
     /// the guest's key variables and the request limit, so a binding only the serving host needs
-    /// can't fail it.
+    /// can't fail it. What only a host that runs the component uses is refused, not dropped.
     fn resolve_remote(self, read_env: ReadEnv) -> Result<Arguments, String> {
+        let unused = [
+            (self.component.is_some(), "a component path"),
+            (self.options.network, "`--network`"),
+            (self.memory.is_some(), "`--memory-limit`"),
+            (self.concurrency.is_some(), "`--concurrent-requests`"),
+        ];
+        if let Some((_, what)) = unused.iter().find(|(given, _)| *given) {
+            return Err(format!(
+                "{what} has no effect with `--url`: the command runs in the component served there, \
+                 under that host's settings"
+            ));
+        }
         let mut options = self.options;
         if let Some(manifest) = self.manifest {
             let config = RemoteConsoleConfig::from_file(&manifest, &options.env, read_env)
@@ -234,6 +251,7 @@ fn parse_console(
                 argv = Some(arguments.by_ref().collect::<Vec<_>>());
                 break;
             }
+            "--url" if site.is_some() => return Err("`--url` is given twice".to_owned()),
             "--url" => site = Some(arguments.next().ok_or("`--url` needs a value")?),
             "--allow-plaintext" => allow_plaintext = true,
             // Only before `--`: after it, `--help` is the command's.
@@ -244,6 +262,12 @@ fn parse_console(
     let argv = argv
         .filter(|argv| !argv.is_empty())
         .ok_or("name the command after `--`, as in `console -- route:list`")?;
+    if allow_plaintext && site.is_none() {
+        return Err(
+            "`--allow-plaintext` is for a plain http:// `--url`, and there is no `--url`"
+                .to_owned(),
+        );
+    }
     let given = given(options.into_iter(), read_env)?;
     let arguments = if site.is_some() {
         given.resolve_remote(read_env)?
@@ -309,8 +333,10 @@ async fn main() -> ExitCode {
         };
         return match run_console(command).await {
             Ok(outcome) => {
-                print!("{}", outcome.stdout);
-                eprint!("{}", outcome.stderr);
+                // A reader that has gone, as in `console -- route:list | head -1`, is no failure of
+                // the command: `print!` would panic on it.
+                let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
+                let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
                 // An exit code outside 0..=255 is reported as a failure.
                 u8::try_from(outcome.exit_code).map_or(ExitCode::FAILURE, ExitCode::from)
             }
@@ -534,6 +560,45 @@ mod tests {
         assert_eq!(
             command.arguments.options.limits.request,
             Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn console_refuses_options_that_would_have_no_effect() {
+        let refused = |arguments: &[&str]| {
+            parse_console(
+                arguments.iter().map(|argument| (*argument).to_owned()),
+                &no_env,
+            )
+            .err()
+            .unwrap()
+        };
+        let remote = |extra: &[&str]| {
+            let mut arguments = vec!["--url", "https://app.example.com", "--env", "APP_KEY=k"];
+            arguments.extend(extra);
+            arguments.extend(["--", "route:list"]);
+            refused(&arguments)
+        };
+        assert!(remote(&["app.wasm"]).contains("a component path has no effect"));
+        assert!(remote(&["--memory-limit", "64"]).contains("`--memory-limit` has no effect"));
+        assert!(remote(&["--concurrent-requests", "2"]).contains("`--concurrent-requests`"));
+        assert!(remote(&["--network"]).contains("`--network` has no effect"));
+        assert!(remote(&["--url", "https://other.example.com"]).contains("`--url` is given twice"));
+        assert!(
+            refused(&["app.wasm", "--allow-plaintext", "--", "route:list"])
+                .contains("there is no `--url`")
+        );
+        assert!(
+            refused(&[
+                "app.wasm",
+                "--env",
+                "APP_KEY=a",
+                "--env",
+                "APP_KEY=b",
+                "--",
+                "route:list"
+            ])
+            .contains("`--env APP_KEY` is given twice")
         );
     }
 
