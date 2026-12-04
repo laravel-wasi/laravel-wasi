@@ -20,6 +20,8 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+# The TLS stack the S3 client already builds: ring, and this system's root certificates.
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio", "server-auto", "server-graceful"] }
 laravel-wasi-host-providers = { path = "../providers" }
 laravel-wasi-manifest = { path = "../../crates/manifest" }

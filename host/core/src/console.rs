@@ -4,8 +4,8 @@
 //! [`run`] sends the request to a [`Host`] in this process; [`run_at`] sends it to a component served
 //! elsewhere, such as under `spin up` or `wasmtime serve`.
 
-use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -122,42 +122,101 @@ pub async fn run(host: &Host, argv: &[String]) -> wasmtime::Result<Outcome> {
     read(parts.status, &body)
 }
 
-/// Runs `argv` in the component served at `site`, a plain `http://` address such as
-/// `http://127.0.0.1:3000`, signed with `key`.
+/// Runs `argv` in the component served at `site`, such as `https://app.example.com` or
+/// `http://127.0.0.1:3000`, signed with `key`, waiting at most `timeout` for the whole exchange.
+///
+/// The answer isn't signed, so only the transport vouches for the exit code. `https://` is checked
+/// against this system's root certificates. Plain `http://` is sent to a loopback host (`127.0.0.0/8`,
+/// `::1` or `localhost`), and to any other only with `allow_plaintext`.
 ///
 /// # Errors
 ///
-/// When `site` can't be reached, or the bridge doesn't run the command: see [`read`].
-pub async fn run_at(site: &str, key: &[u8], argv: &[String]) -> wasmtime::Result<Outcome> {
+/// When `site` isn't such an address, can't be reached or doesn't answer within `timeout` (the
+/// command may then still be running there), or the bridge doesn't run the command: see [`read`].
+pub async fn run_at(
+    site: &str,
+    key: &[u8],
+    argv: &[String],
+    timeout: Duration,
+    allow_plaintext: bool,
+) -> wasmtime::Result<Outcome> {
+    let uri = console_uri(site, allow_plaintext)?;
+    let authority = uri.authority().expect("console_uri has an authority");
+    let mut request = signed(key, argv, authority.as_str())?;
+    let https = uri.scheme_str() == Some("https");
+    *request.uri_mut() = uri;
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+    let exchange = async {
+        let response = if https {
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .context("couldn't load this system's root certificates")?
+                .https_only()
+                .enable_http1()
+                .build();
+            client.build(connector).request(request).await
+        } else {
+            client.build_http().request(request).await
+        }
+        .with_context(|| format!("couldn't reach `{site}`"))?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .with_context(|| format!("the answer from `{site}` was cut short"))?
+            .to_bytes();
+        wasmtime::Result::<_>::Ok((status, body))
+    };
+    let (status, body) = tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| {
+            wasmtime::format_err!(
+                "`{site}` didn't answer within {timeout:?}, so this client stopped waiting, but the \
+                 command may still be running there: check before running it again, and raise \
+                 `--request-timeout` for a command that takes longer"
+            )
+        })??;
+    read(status, &body)
+}
+
+/// Where [`run_at`] sends a command for `site`, if its transport is allowed.
+fn console_uri(site: &str, allow_plaintext: bool) -> wasmtime::Result<Uri> {
     let base = site
         .parse::<Uri>()
-        .with_context(|| format!("`{site}` isn't an address such as http://127.0.0.1:3000"))?;
-    wasmtime::ensure!(
-        base.scheme_str() == Some("http") && base.authority().is_some(),
-        "`{site}` isn't a plain http:// address: the console bridge is reached over loopback or a \
-         private network, not https"
-    );
+        .ok()
+        .filter(|base| {
+            matches!(base.scheme_str(), Some("http" | "https")) && base.authority().is_some()
+        })
+        .with_context(|| {
+            format!(
+                "`{site}` isn't an address such as https://app.example.com or http://127.0.0.1:3000"
+            )
+        })?;
     let authority = base.authority().expect("checked above").clone();
-    let mut request = signed(key, argv, authority.as_str())?;
-    *request.uri_mut() = Uri::builder()
-        .scheme("http")
+    let plaintext = base.scheme_str() == Some("http");
+    if plaintext && !allow_plaintext {
+        let host = authority.host();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        wasmtime::ensure!(
+            loopback,
+            "`{site}` is plain http:// to a host that isn't loopback: the command, and the exit code \
+             it answers with, would cross the network unencrypted and unauthenticated, for anyone on \
+             the path to read or change. Use https://, or pass `--allow-plaintext` to send it anyway"
+        );
+    }
+    Ok(Uri::builder()
+        .scheme(if plaintext { "http" } else { "https" })
         .authority(authority)
         .path_and_query(CONSOLE)
-        .build()?;
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build_http::<Full<Bytes>>();
-    let response = client
-        .request(request)
-        .await
-        .with_context(|| format!("couldn't reach `{site}`"))?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .with_context(|| format!("the answer from `{site}` was cut short"))?
-        .to_bytes();
-    read(status, &body)
+        .build()?)
 }
 
 fn signed(key: &[u8], argv: &[String], host: &str) -> wasmtime::Result<Request<Full<Bytes>>> {
@@ -178,8 +237,9 @@ fn signed(key: &[u8], argv: &[String], host: &str) -> wasmtime::Result<Request<F
 /// # Errors
 ///
 /// On a status other than `200 OK` (`401` for a bad signature, a replay or a clock more than a minute
-/// off; `404` when the bridge is off or missing; `503` with no key or no database to record nonces
-/// in), or frames that don't end with an exit code.
+/// off; `404` when the bridge is off or missing; `413` for arguments past the body limit; `503` with
+/// no key or no database to record nonces in; `504` for a command that ran past the request limit),
+/// or frames that don't end with an exit code.
 pub fn read(status: StatusCode, body: &[u8]) -> wasmtime::Result<Outcome> {
     let why = match status {
         StatusCode::OK => None,
@@ -194,6 +254,15 @@ pub fn read(status: StatusCode, body: &[u8]) -> wasmtime::Result<Outcome> {
         StatusCode::SERVICE_UNAVAILABLE => Some(
             "the bridge can't check signed requests: the guest has no key, or no default database \
              to record their nonces in",
+        ),
+        StatusCode::GATEWAY_TIMEOUT => Some(
+            "the command ran past the request timeout of the host running it, which stopped it: \
+             raise it with `--request-timeout` or `limits.request_timeout_ms`, on the serving host \
+             when the command was sent with `--url`",
+        ),
+        StatusCode::PAYLOAD_TOO_LARGE => Some(
+            "the command's request is larger than the host running it accepts: its arguments \
+             exceed `limits.max_body_bytes`",
         ),
         _ => Some(""),
     };
@@ -311,5 +380,103 @@ mod tests {
             refused.to_string().contains("signature was refused"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn a_command_past_the_host_limits_is_explained() {
+        let late = read(StatusCode::GATEWAY_TIMEOUT, b"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            late.contains("request timeout") && late.contains("`--request-timeout`"),
+            "{late}"
+        );
+        let large = read(StatusCode::PAYLOAD_TOO_LARGE, b"")
+            .unwrap_err()
+            .to_string();
+        assert!(large.contains("`limits.max_body_bytes`"), "{large}");
+    }
+
+    #[test]
+    fn plain_http_is_sent_only_to_loopback_unless_allowed() {
+        let uri = |site: &str, allow_plaintext| {
+            console_uri(site, allow_plaintext).map(|uri| uri.to_string())
+        };
+        for site in [
+            "http://127.0.0.1:3000",
+            "http://127.8.9.10",
+            "http://[::1]:3000",
+            "http://localhost:3000",
+            "http://LOCALHOST",
+        ] {
+            assert!(uri(site, false).is_ok(), "{site} was refused");
+        }
+        assert_eq!(
+            uri("http://127.0.0.1:3000/ignored?path", false).unwrap(),
+            "http://127.0.0.1:3000/__laravel/console"
+        );
+
+        for site in [
+            "http://10.0.0.5:3000",
+            "http://app.example.com",
+            "http://[::ffff:10.0.0.5]",
+            "http://localhost.example.com",
+        ] {
+            let refused = uri(site, false).unwrap_err().to_string();
+            assert!(
+                refused.contains("isn't loopback") && refused.contains("`--allow-plaintext`"),
+                "{refused}"
+            );
+            assert!(
+                uri(site, true).is_ok(),
+                "{site} was refused with --allow-plaintext"
+            );
+        }
+
+        assert_eq!(
+            uri("https://app.example.com", false).unwrap(),
+            "https://app.example.com/__laravel/console"
+        );
+        for site in [
+            "",
+            "not an address",
+            "app.example.com:3000",
+            "ftp://app.example.com",
+            "/path",
+        ] {
+            let error = uri(site, true).unwrap_err().to_string();
+            assert!(
+                error.contains("isn't an address such as"),
+                "{site}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_site_that_never_answers_times_out_saying_the_command_may_still_run() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        // Accepts connections and holds them open without a word.
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let error = run_at(
+            &site,
+            b"key",
+            &["migrate".into()],
+            Duration::from_millis(200),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("didn't answer within 200ms") && error.contains("may still be running"),
+            "{error}"
+        );
+        silent.abort();
     }
 }

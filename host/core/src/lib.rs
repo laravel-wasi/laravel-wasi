@@ -68,7 +68,7 @@ mod outbound;
 pub use laravel_wasi_host_providers::Providers;
 use laravel_wasi_host_providers::ProvidersCtx;
 pub use laravel_wasi_manifest::AllowedHost;
-pub use manifest::ManifestConfig;
+pub use manifest::{ManifestConfig, RemoteConsoleConfig};
 
 /// How often the engine's epoch advances: the precision of [`Limits::request`] for a guest that is
 /// computing.

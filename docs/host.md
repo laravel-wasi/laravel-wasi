@@ -5,8 +5,13 @@
 
 ```sh
 cargo build --release -p laravel-wasi-host-core
-laravel-wasi-host app.wasm --listen 127.0.0.1:8000 --network --env APP_KEY=base64:... --env DATABASE_URL=postgres://...
+# With APP_KEY and DATABASE_URL in this process's environment:
+laravel-wasi-host app.wasm --listen 127.0.0.1:8000 --network --env APP_KEY --env DATABASE_URL
 ```
+
+`--env NAME` gives the guest this process's `NAME`; `--env NAME=value` gives it `value`, which then
+sits in the process's arguments, where other users of the machine can often read it, so don't use
+that form for secrets.
 
 ## Run with a manifest
 
@@ -41,7 +46,8 @@ it and is relative to the current directory. Without `--manifest`, the host does
 manifest and requires a positional path.
 
 `[variables]` sets guest environment variables from literals, named host variables, or defaults
-used when a host variable is unset. `--env NAME=value` overrides the named binding. For a PostgreSQL
+used when a host variable is unset. `--env NAME=value`, or `--env NAME` with this process's value,
+overrides the named binding. For a PostgreSQL
 binding, the host passes `url_env` to the guest using the already resolved guest variable of that
 name, or by reading the host variable of the same name. Supply TLS options in the URL for direct
 guest connections. Unresolved references fail before serving, with the manifest filename, line
@@ -161,12 +167,31 @@ signs the request with the guest's `LARAVEL_WASI_INTERNAL_KEY` or, without it, a
 output and exits with its exit code. Commands run without prompts, so one that asks for
 confirmation needs `--force`.
 
+A command runs under the same [limits](#limits) as a request: past the request timeout (30
+seconds unless the manifest or `--request-timeout` says otherwise) it is stopped and `console`
+reports a `504`. Give a long migration more time with `--request-timeout`, as in
+`console --manifest ./laravel.toml --request-timeout 600 -- migrate --force`, or with
+`limits.request_timeout_ms`.
+
 `--url` sends the request to a component that is already served, under `spin up`, `wasmtime serve`
-or another host, over plain `http://`; the key still comes from the manifest or `--env`:
+or another host. Only the key comes from the manifest, its `LARAVEL_WASI_INTERNAL_KEY` and
+`APP_KEY` variables, or from `--env`; the database and other bindings are the serving host's, and
+aren't resolved here:
 
 ```sh
-laravel-wasi-host console --url http://127.0.0.1:3000 --env APP_KEY=base64:... -- migrate --force
+# APP_KEY is in this process's environment, where the manifest's `[variables]` reads it.
+laravel-wasi-host console --url https://app.example.com --manifest ./laravel.toml -- migrate --force
+# Or without a manifest: `--env APP_KEY` takes the value from the environment.
+laravel-wasi-host console --url http://127.0.0.1:3000 --env APP_KEY -- migrate --force
 ```
+
+The answer isn't signed, so only the connection vouches for the output and the exit code.
+`https://` is checked against the system's root certificates. Plain `http://` is sent to a loopback
+host (`127.0.0.0/8`, `::1` or `localhost`) and refused for any other, unless `--allow-plaintext` is
+given, since anyone on the network path could read the command and change its exit code.
+`console` waits for the answer as long as the request timeout above, and then stops waiting
+without stopping the command, which may still be running there; the serving host's own limit is
+what stops it, so raise both for a long command.
 
 The bridge refuses a request whose clock is more than a minute off the guest's, and records each
 request's nonce in the guest's default database, so it needs one.
