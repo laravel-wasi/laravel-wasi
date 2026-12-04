@@ -226,8 +226,8 @@ impl ManifestConfig {
 /// variables the console bridge's signing key comes from, and the request limit. Nothing else is
 /// resolved, so a binding only the serving host needs can't fail it.
 pub struct RemoteConsoleConfig {
-    /// The explicit overrides, then `LARAVEL_WASI_INTERNAL_KEY` and `APP_KEY` from `[variables]`
-    /// where they aren't overridden.
+    /// The explicit overrides, then `LARAVEL_WASI_INTERNAL_KEY` from `[variables]`, or `APP_KEY`
+    /// when neither has the former.
     pub env: Vec<(String, String)>,
     /// `limits.request_timeout_ms`.
     pub request: Duration,
@@ -246,13 +246,15 @@ impl std::fmt::Debug for RemoteConsoleConfig {
 }
 
 impl RemoteConsoleConfig {
-    /// Loads a manifest and resolves only its `LARAVEL_WASI_INTERNAL_KEY` and `APP_KEY` variables,
-    /// as [`ManifestConfig::from_file`] would, reading host environment variables with `read_env`.
-    /// Explicit guest environment overrides take precedence over manifest variables.
+    /// Loads a manifest and resolves only its `LARAVEL_WASI_INTERNAL_KEY` variable, or its `APP_KEY`
+    /// when that one is neither overridden nor in the manifest, as [`ManifestConfig::from_file`]
+    /// would, reading host environment variables with `read_env`. Explicit guest environment
+    /// overrides take precedence over manifest variables.
     ///
     /// # Errors
     ///
-    /// If the file cannot be read or parsed, or either variable can't be resolved.
+    /// If the file cannot be read or parsed, or the variable can't be resolved: an internal key
+    /// that can't be is an error, not a reason to sign with `APP_KEY`.
     pub fn from_file(
         path: impl AsRef<Path>,
         env_overrides: &[(String, String)],
@@ -272,15 +274,17 @@ impl RemoteConsoleConfig {
     ) -> Result<Self, ManifestError> {
         let mut manifest = Manifest::from_toml_str(input)?;
         let mut env = env_overrides.to_vec();
-        // The variables `console::signing_key` reads.
+        // The variables `console::signing_key` reads, in its order: with the first, the request is
+        // signed without `APP_KEY`, so that one isn't resolved and can't fail.
         for name in ["LARAVEL_WASI_INTERNAL_KEY", "APP_KEY"] {
-            if env.iter().any(|(variable, _)| variable == name) {
-                continue;
-            }
-            if let Some(variable) = manifest.variables.remove(name) {
+            if !env.iter().any(|(variable, _)| variable == name) {
+                let Some(variable) = manifest.variables.remove(name) else {
+                    continue;
+                };
                 let value = resolve_variable(input, name, variable, &read_env)?;
                 env.push((name.to_owned(), value));
             }
+            break;
         }
         Ok(Self {
             env,
@@ -502,19 +506,23 @@ request_timeout_ms = 1250
             "KEY" => Err(VarError::NotPresent),
             _ => panic!("unexpected environment lookup: {name}"),
         };
-        let config = RemoteConsoleConfig::resolve(source, &[], only_key).unwrap();
+        // With an internal key, `APP_KEY` isn't looked up at all.
+        let config = RemoteConsoleConfig::resolve(source, &[], |name| {
+            panic!("unexpected environment lookup: {name}")
+        })
+        .unwrap();
         assert_eq!(config.request, Duration::from_millis(1250));
         assert_eq!(
             config.env,
-            [
-                (
-                    "LARAVEL_WASI_INTERNAL_KEY".into(),
-                    "literal-internal-key".into()
-                ),
-                ("APP_KEY".into(), "default-key".into()),
-            ]
+            [(
+                "LARAVEL_WASI_INTERNAL_KEY".into(),
+                "literal-internal-key".into()
+            )]
         );
-        assert!(!format!("{config:?}").contains("default-key"));
+        assert!(!format!("{config:?}").contains("literal-internal-key"));
+        let without_internal = source.replace("LARAVEL_WASI_INTERNAL_KEY = ", "OTHER = ");
+        let config = RemoteConsoleConfig::resolve(&without_internal, &[], only_key).unwrap();
+        assert_eq!(config.env, [("APP_KEY".into(), "default-key".into())]);
 
         let overrides = [("APP_KEY".to_owned(), "override-key".to_owned())];
         let config = RemoteConsoleConfig::resolve(source, &overrides, |name| {
@@ -538,6 +546,23 @@ request_timeout_ms = 1250
         assert_eq!(
             error.to_string(),
             "invalid laravel.toml: line 4, column 19: variable `APP_KEY` requires host environment variable `UNSET`"
+        );
+        // An internal key given with `--env` signs the request, whatever `APP_KEY` requires.
+        let overrides = [("LARAVEL_WASI_INTERNAL_KEY".to_owned(), "k".repeat(32))];
+        let config = RemoteConsoleConfig::resolve(required, &overrides, |name| {
+            panic!("unexpected environment lookup: {name}")
+        })
+        .unwrap();
+        assert_eq!(config.env, overrides);
+        // One the manifest requires and can't resolve is an error, not a reason to use `APP_KEY`.
+        let both = "[app]\nname = 'test'\n[variables]\nAPP_KEY = 'key'\nLARAVEL_WASI_INTERNAL_KEY = { env = 'UNSET' }\n";
+        let error =
+            RemoteConsoleConfig::resolve(both, &[], |_| Err(VarError::NotPresent)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`LARAVEL_WASI_INTERNAL_KEY` requires host environment variable `UNSET`"),
+            "{error}"
         );
     }
 
