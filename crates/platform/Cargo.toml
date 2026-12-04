@@ -21,6 +21,7 @@ runtime-workers = ["laravel_rt/runtime-workers", "dep:js-sys", "dep:serde", "dep
 async-trait = "0.1"
 getrandom = "0.4"
 laravel_rt = { package = "laravel-wasi-rt", path = "../../framework/crates/rt", default-features = false }
+sqlx-wasi = { path = "../../framework/crates/sqlx-wasi" }
 thiserror = "2"
 
 # The Spin adapter speaks `fermyon:spin@2.0.0`, read from the repository's `wit/` directory.

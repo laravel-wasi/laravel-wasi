@@ -84,6 +84,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "redirect_302",
             run: case_redirect_302,
         },
+        ConformanceCase {
+            id: "database_wasi_memory",
+            run: case_database_wasi_memory,
+        },
     ]
 }
 
@@ -336,6 +340,25 @@ fn case_redirect_302(
             return Err(format!(
                 "expected Location ending with /json, got {location:?}"
             ));
+        }
+        Ok(())
+    })
+}
+
+fn case_database_wasi_memory(
+    client: HttpClient,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/db/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["first_id"] != 1
+            || json["unique_detected"] != true
+            || json["count"] != 2
+            || json["names"] != serde_json::json!(["alpha", "beta"])
+        {
+            return Err(format!("unexpected /db/wasi JSON: {json}"));
         }
         Ok(())
     })

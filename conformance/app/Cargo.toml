@@ -15,17 +15,17 @@ name = "laravel-wasi-conformance-app"
 path = "src/main.rs"
 
 [dependencies]
-laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["minijinja"] }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["minijinja", "database-wasi"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["minijinja", "database-sqlite"] }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["minijinja", "database-sqlite", "database-wasi"] }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
-laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "minijinja"] }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "minijinja", "database-wasi"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "minijinja"] }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "minijinja", "database-wasi"] }
 
 [workspace]
