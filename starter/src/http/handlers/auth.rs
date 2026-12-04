@@ -12,7 +12,7 @@ pub struct Register {
     #[validate(required, max_length(255))]
     pub name: String,
     #[transform(lowercase)]
-    #[validate(required, email)]
+    #[validate(required, email, unique("users", "email"))]
     pub email: String,
     #[validate(required, min_length(8))]
     pub password: Password,

@@ -89,3 +89,34 @@ async fn register_login_logout_and_post_crud(app: Application) {
         .await
         .assert_ok();
 }
+
+#[laravel::test]
+async fn registering_a_taken_email_is_a_validation_error(app: Application) {
+    let form = json!({
+        "name": "Ada Lovelace",
+        "email": "ada@example.com",
+        "password": "secret-password",
+    });
+    app.post("/register")
+        .json(form.clone())
+        .await
+        .assert_redirect();
+
+    // The same address in another case is the same account.
+    let mut again = form;
+    again["email"] = json!("Ada@Example.com");
+    app.post("/register")
+        .json(again)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["email"]);
+    app.assert_database_count("users", 1).await;
+}
+
+#[laravel::test]
+async fn the_default_seeder_creates_the_demo_user_in_testing(app: Application) {
+    app.seed(app::seeders::database).await;
+    app.assert_database_has("users", json!({ "email": "test@example.com" }))
+        .await;
+    app.assert_database_count("posts", 1).await;
+}
