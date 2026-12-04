@@ -37,6 +37,8 @@ source "${ROOT_DIR}/scripts/lib/app-checks.sh"
 source "${ROOT_DIR}/scripts/lib/console.sh"
 # shellcheck source=scripts/lib/postgres.sh
 source "${ROOT_DIR}/scripts/lib/postgres.sh"
+# shellcheck source=scripts/lib/minio.sh
+source "${ROOT_DIR}/scripts/lib/minio.sh"
 # `spin.toml` grants the component the one address the server is started on.
 unset LARAVEL_TEST_POSTGRES_URL
 start_postgres
@@ -156,7 +158,7 @@ python3 -m http.server 55436 --bind 127.0.0.1 --directory "${served}" >/dev/null
 listed=$!
 python3 -m http.server 55437 --bind 127.0.0.1 --directory "${served}" >/dev/null 2>&1 &
 unlisted=$!
-trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}"; stop_postgres' EXIT
+trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}"; stop_postgres; stop_minio' EXIT
 host_arguments=(--manifest "${ROOT_DIR}/tests/wasi-app/laravel.toml" --listen "127.0.0.1:${PORT}")
 run_under "the laravel-wasi host" "127.0.0.1" "" "${laravel_host}" "${host_arguments[@]}"
 
@@ -230,3 +232,71 @@ rm -f "${slow}"
 wait "${server}" || fail "the host exited with $? after a graceful shutdown"
 curl -s -o /dev/null --max-time 5 "${BASE}/" && fail "the host still answers after shutdown"
 echo "ok   a request in flight at shutdown is answered, and the host exits with 0"
+
+# The build that imports `laravel-wasi:blob`, whose `laravel::storage` disks the host serves: the
+# manifest's directory disk, then the same disk name on an S3 bucket.
+CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar" \
+    RUSTFLAGS="--cfg tokio_unstable" cargo build --locked --release --target wasm32-wasip2 \
+    --features host-blob --target-dir target/host-blob
+disk_component="${PWD}/target/host-blob/wasm32-wasip2/release/laravel-wasi-app.wasm"
+start_minio
+# Each disk gets a manifest of its own in a temporary directory, so the checks never touch the
+# fixture's own `.laravel/storage`. A manifest's relative disk roots resolve against its directory.
+local_manifest="$(mktemp -d)"
+s3_manifest="$(mktemp -d)"
+trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}" "${local_manifest}" "${s3_manifest}"; stop_postgres; stop_minio' EXIT
+cp laravel.toml "${local_manifest}/laravel.toml"
+sed -e '/^\[storage.disks.uploads\]/,/^$/d' -e '/^# The same directory/,/^$/d' laravel.toml \
+    >"${s3_manifest}/laravel.toml"
+for disk in uploads mirror; do
+    cat >>"${s3_manifest}/laravel.toml" <<TOML
+
+[storage.disks.${disk}]
+driver = "s3"
+bucket = "${MINIO_BUCKET}"
+endpoint = "${MINIO_ENDPOINT}"
+path_style = true
+access_key_env = "MINIO_ACCESS_KEY"
+secret_key_env = "MINIO_SECRET_KEY"
+# MinIO ignores `If-Match` on deletes, so a move's source is deleted after a `head`.
+conditional_delete = "best-effort"
+TOML
+done
+files="${local_manifest}/.laravel/storage/uploads"
+
+storage_checks() {
+    host="the laravel-wasi host, with $1"
+    echo "== ${host}"
+    "${laravel_host}" "${disk_component}" --manifest "$2" --listen "127.0.0.1:${PORT}" >"${log}" 2>&1 &
+    server=$!
+    for _ in $(seq 1 120); do
+        kill -0 "${server}" 2>/dev/null || fail "the host exited before serving"
+        curl -s -o /dev/null --max-time 20 "${BASE}/" && break
+        sleep 1
+    done
+    expect "a file is stored" "stored notes/a.txt" -X PUT --data-binary "hello disk" "${BASE}/files/notes/a.txt"
+    if [[ -n "${3:-}" ]]; then
+        [[ "$(cat "$3/notes/a.txt" 2>/dev/null)" == "hello disk" ]] || fail "the file is not a plain file on disk"
+        echo "ok   as a plain file in the disk's directory"
+    fi
+    expect "and read back, with the type its name implies" "hello disk (text/plain)" "${BASE}/files/notes/a.txt"
+    expect "a missing file is missing" "missing" "${BASE}/files/notes/b.txt"
+    expect "a read past its limit is refused" "too large" "${BASE}/too-large"
+    expect "a file is copied, and the copy moved" "original=true copy=false moved=true" -X POST "${BASE}/shuffle"
+    expect "a move onto the same file, through another handle or disk, fails and keeps it" \
+        "refused=true refused=true kept=q1" -X POST "${BASE}/alias-move"
+    expect "the disk lists its files and directories" \
+        "files=archive/b.txt,notes/a.txt directories=archive,notes" "${BASE}/listing"
+    expect "a file is deleted" "deleted notes/a.txt" -X DELETE "${BASE}/files/notes/a.txt"
+    expect "a directory is deleted" "deleted archive/" -X DELETE "${BASE}/directories/archive"
+    expect "and the disk is empty" "files= directories=" "${BASE}/listing"
+    expect "a path out of the disk is refused" "refused" "${BASE}/escape"
+    expect "a disk the manifest doesn't name doesn't open" "no such disk" "${BASE}/unbound-disk"
+    kill "${server}" && wait "${server}" 2>/dev/null || true
+}
+
+storage_checks "a directory disk" "${local_manifest}/laravel.toml" "${files}"
+# The directory disk keeps plain files; the last check above emptied it.
+[[ -d "${files}" && -z "$(find "${files}" -type f -not -path '*/.laravel-wasi/*')" ]] \
+    || fail "the directory disk was not emptied: $(find "${files}" -type f)"
+storage_checks "an S3 disk" "${s3_manifest}/laravel.toml"
