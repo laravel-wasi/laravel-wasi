@@ -1,0 +1,29 @@
+[package]
+name = "laravel-wasi-cli"
+description = "The laravel-wasi CLI: scaffold, build, serve, diagnose, generate, and run console commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "laravel_wasi_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laravel-wasi"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.4"
+laravel-wasi-host-core = { path = "../host/core" }
+laravel-wasi-manifest = { path = "../crates/manifest" }
+pluralizer = "0.6"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }

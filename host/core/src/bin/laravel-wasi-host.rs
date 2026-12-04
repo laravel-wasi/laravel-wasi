@@ -170,6 +170,7 @@ impl Given {
             options.env = config.options.env;
             options.providers = config.options.providers;
             options.allowed_hosts = config.options.allowed_hosts;
+            options.assets_dir = config.options.assets_dir;
             let limits = config.options.limits;
             options.limits.memory = limits.memory;
             options.limits.request = limits.request;
@@ -452,6 +453,28 @@ mod tests {
                 .env
                 .contains(&("DATABASE_URL".into(), "test-url".into()))
         );
+    }
+
+    #[test]
+    fn the_manifest_s_assets_directory_is_served_beside_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-host-assets-dir-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("laravel.toml");
+        std::fs::write(
+            &manifest,
+            "[app]\nname = 'assets'\nassets_dir = 'public/build'\n",
+        )
+        .unwrap();
+        let arguments = parse(
+            strings(&["app.wasm", "--manifest", manifest.to_str().unwrap()]),
+            &no_env,
+        )
+        .unwrap();
+        assert_eq!(arguments.options.assets_dir, Some(dir.join("public/build")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

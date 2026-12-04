@@ -1,0 +1,31 @@
+[app]
+name = "laravel-wasi-starter"
+component = "target/wasm32-wasip2/release/laravel-wasi-starter.wasm"
+assets_dir = "public/build"
+
+[build]
+default_target = "wasi"
+profile = "release"
+watch = ["src", "database", "resources", "Cargo.toml", "laravel.toml"]
+
+[database.default]
+driver = "postgres"
+url_env = "DATABASE_URL"
+
+[variables]
+APP_NAME = "Laravel WASI Starter"
+# Safe when unset, as on a deployment that forgets them. For development, set `APP_ENV=local` and
+# `APP_DEBUG=true` in `.env`: only `local` and `testing` seed the demo login.
+APP_ENV = { env = "APP_ENV", default = "production" }
+APP_DEBUG = { env = "APP_DEBUG", default = "false" }
+APP_KEY = { env = "APP_KEY", secret = true }
+SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
+DATABASE_URL = { env = "DATABASE_URL", secret = true }
+
+[outbound]
+allowed_hosts = ["postgres://localhost:5432", "postgres://127.0.0.1:5432"]
+
+[limits]
+max_memory_mb = 256
+request_timeout_ms = 30000
+max_body_bytes = 10485760

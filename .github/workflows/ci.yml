@@ -185,6 +185,20 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: ./scripts/test-workers-app.sh
 
+      - name: Starter app tests (native) and cross-target checks (WASI, Workers)
+        env:
+          WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
+        run: |
+          (cd starter && cargo test)
+          (cd starter && CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar" RUSTFLAGS="--cfg tokio_unstable" cargo check --target wasm32-wasip2)
+          (cd starter/workers && RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check --target wasm32-unknown-unknown)
+
+      - name: Conformance matrix (native, host, spin, workerd)
+        env:
+          WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
+          WRANGLER_SEND_METRICS: "false"
+        run: cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict
+
   framework-native:
     name: Framework (Native Tests)
     runs-on: ubuntu-latest

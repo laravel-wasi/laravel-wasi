@@ -1,0 +1,18 @@
+name = "laravel-wasi-starter"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[assets]
+directory = "../public"
+
+[vars]
+APP_NAME = "Laravel WASI Starter"
+# What `wrangler deploy` ships. For `wrangler dev`, set `APP_ENV=local` in `.dev.vars`: only `local`
+# and `testing` seed the demo login.
+APP_ENV = "production"
+APP_DEBUG = "false"
+LOG_FORMAT = "json"
+# Configure APP_KEY as a secret (`wrangler secret put APP_KEY`) or in `.dev.vars` for local dev.

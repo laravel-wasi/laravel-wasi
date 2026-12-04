@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "cli",
+    "conformance/harness",
     "crates/manifest",
     "crates/platform",
     "crates/wit-check",
@@ -8,8 +10,13 @@ members = [
     "host/providers",
 ]
 exclude = [
+    "conformance/app",
+    "conformance/workers",
     "framework",
     "starter",
+    "starter/workers",
+    "tests/wasi-app",
+    "tests/workers-app",
 ]
 
 [workspace.package]

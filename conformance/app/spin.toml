@@ -1,0 +1,21 @@
+spin_manifest_version = 2
+
+[application]
+name = "laravel-wasi-conformance-app"
+version = "0.1.0"
+authors = ["laravel-wasi"]
+description = "Conformance test app for laravel-wasi"
+
+[[trigger.http]]
+route = "/..."
+component = "conformance"
+
+[component.conformance]
+source = "target/wasm32-wasip2/release/laravel-wasi-conformance-app.wasm"
+[component.conformance.environment]
+APP_NAME = "Laravel WASI Conformance"
+APP_ENV = "testing"
+APP_DEBUG = "false"
+APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+CACHE_STORE = "memory"
+SESSION_DRIVER = "cookie"

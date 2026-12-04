@@ -24,7 +24,8 @@ pub struct ManifestConfig {
 
 impl ManifestConfig {
     /// Loads a manifest and resolves its bindings. Explicit guest environment overrides take
-    /// precedence over manifest variables. Only named host environment variables are read.
+    /// precedence over manifest variables. Only named host environment variables are read, from
+    /// this process's environment.
     ///
     /// # Errors
     ///
@@ -33,10 +34,24 @@ impl ManifestConfig {
         path: impl AsRef<Path>,
         env_overrides: &[(String, String)],
     ) -> wasmtime::Result<Self> {
+        Self::from_file_with_env(path, env_overrides, |name| std::env::var(name))
+    }
+
+    /// As [`ManifestConfig::from_file`], reading host environment variables with `read_env`, such
+    /// as one that falls back to a project's `.env`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ManifestConfig::from_file`].
+    pub fn from_file_with_env(
+        path: impl AsRef<Path>,
+        env_overrides: &[(String, String)],
+        read_env: impl Fn(&str) -> Result<String, VarError>,
+    ) -> wasmtime::Result<Self> {
         let path = path.as_ref();
         let input = std::fs::read_to_string(path)
             .with_context(|| format!("couldn't read manifest `{}`", path.display()))?;
-        Self::resolve(path, &input, env_overrides, |name| std::env::var(name))
+        Self::resolve(path, &input, env_overrides, read_env)
             .with_context(|| format!("manifest `{}`", path.display()))
     }
 
@@ -203,6 +218,7 @@ impl ManifestConfig {
             options: Options {
                 env: env.into_iter().collect(),
                 providers: Arc::new(providers),
+                assets_dir: manifest.app.assets_dir.map(|dir| base.join(dir)),
                 allowed_hosts: manifest
                     .outbound
                     .allowed_hosts
@@ -226,8 +242,8 @@ impl ManifestConfig {
 /// variables the console bridge's signing key comes from, and the request limit. Nothing else is
 /// resolved, so a binding only the serving host needs can't fail it.
 pub struct RemoteConsoleConfig {
-    /// The explicit overrides, then `LARAVEL_WASI_INTERNAL_KEY` from `[variables]`, or `APP_KEY`
-    /// when neither has the former.
+    /// The explicit overrides and, when they have neither key, `LARAVEL_WASI_INTERNAL_KEY` from
+    /// `[variables]`, or `APP_KEY` when that isn't there.
     pub env: Vec<(String, String)>,
     /// `limits.request_timeout_ms`.
     pub request: Duration,
@@ -247,9 +263,10 @@ impl std::fmt::Debug for RemoteConsoleConfig {
 
 impl RemoteConsoleConfig {
     /// Loads a manifest and resolves only its `LARAVEL_WASI_INTERNAL_KEY` variable, or its `APP_KEY`
-    /// when that one is neither overridden nor in the manifest, as [`ManifestConfig::from_file`]
-    /// would, reading host environment variables with `read_env`. Explicit guest environment
-    /// overrides take precedence over manifest variables.
+    /// when that one isn't in the manifest, as [`ManifestConfig::from_file`] would, reading host
+    /// environment variables with `read_env`. Explicit guest environment overrides take precedence
+    /// over manifest variables, and one of either key over both of the manifest's: an explicit
+    /// `APP_KEY` signs the request though the manifest has an internal key.
     ///
     /// # Errors
     ///
@@ -275,8 +292,12 @@ impl RemoteConsoleConfig {
         let mut manifest = Manifest::from_toml_str(input)?;
         let mut env = env_overrides.to_vec();
         // The variables `console::signing_key` reads, in its order: with the first, the request is
-        // signed without `APP_KEY`, so that one isn't resolved and can't fail.
-        for name in ["LARAVEL_WASI_INTERNAL_KEY", "APP_KEY"] {
+        // signed without `APP_KEY`, so that one isn't resolved and can't fail. Either given
+        // explicitly is the key of the host the command goes to, which this manifest's own, for
+        // the component served from it, must not replace.
+        let keys = ["LARAVEL_WASI_INTERNAL_KEY", "APP_KEY"];
+        let explicit = env.iter().any(|(name, _)| keys.contains(&name.as_str()));
+        for name in keys.into_iter().filter(|_| !explicit) {
             if !env.iter().any(|(variable, _)| variable == name) {
                 let Some(variable) = manifest.variables.remove(name) else {
                     continue;
@@ -524,11 +545,14 @@ request_timeout_ms = 1250
         let config = RemoteConsoleConfig::resolve(&without_internal, &[], only_key).unwrap();
         assert_eq!(config.env, [("APP_KEY".into(), "default-key".into())]);
 
+        // An explicit `APP_KEY` is the remote host's: the manifest's internal key doesn't replace it.
         let overrides = [("APP_KEY".to_owned(), "override-key".to_owned())];
         let config = RemoteConsoleConfig::resolve(source, &overrides, |name| {
             panic!("unexpected environment lookup: {name}")
         })
         .unwrap();
+        assert_eq!(config.env, overrides);
+        assert_eq!(config.request, Duration::from_millis(1250));
         assert!(
             config
                 .env
