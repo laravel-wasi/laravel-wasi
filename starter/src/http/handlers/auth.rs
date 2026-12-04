@@ -1,5 +1,6 @@
 use laravel::auth::{Auth, Authenticated};
 use laravel::hash::Password;
+use laravel::http::Redirect;
 use laravel::model::create;
 use laravel::prelude::*;
 
@@ -45,11 +46,7 @@ pub async fn register(
     .await?;
     auth.login(&user).await?;
 
-    Ok(laravel::http::Json(serde_json::json!({
-        "id": user.id,
-        "name": user.name,
-        "email": user.email,
-    })))
+    Ok(Redirect::to("/dashboard"))
 }
 
 pub async fn show_login() -> impl IntoResponse {
@@ -60,16 +57,12 @@ pub async fn login(
     auth: Auth<User>,
     Valid(form): Valid<Login>,
 ) -> laravel::Result<impl IntoResponse> {
-    let user = auth
+    let _user = auth
         .attempt(&form.email, &form.password)
         .remember(form.remember)
         .await?;
 
-    Ok(laravel::http::Json(serde_json::json!({
-        "id": user.id,
-        "name": user.name,
-        "email": user.email,
-    })))
+    Ok(Redirect::to("/dashboard"))
 }
 
 pub async fn dashboard(user: Authenticated<User>) -> impl IntoResponse {
@@ -87,5 +80,5 @@ pub async fn dashboard(user: Authenticated<User>) -> impl IntoResponse {
 
 pub async fn logout(auth: Auth<User>) -> laravel::Result<impl IntoResponse> {
     auth.logout().await?;
-    Ok(laravel::http::StatusCode::NO_CONTENT)
+    Ok(Redirect::to("/"))
 }

@@ -34,7 +34,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,6 +123,9 @@ pub struct Options {
     pub limits: Limits,
     /// The databases, key-value stores and variables behind Spin's interfaces.
     pub providers: Arc<Providers>,
+    /// Optional local directory containing built frontend assets (from `app.assets_dir`) served
+    /// under `/build/...` before falling through to the guest.
+    pub assets_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Options {
@@ -136,6 +139,7 @@ impl std::fmt::Debug for Options {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("limits", &self.limits)
             .field("providers", &self.providers)
+            .field("assets_dir", &self.assets_dir)
             .finish()
     }
 }
@@ -298,6 +302,12 @@ impl Host {
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
         let state = self.handler.state();
+        if let Some(assets_dir) = &state.options.assets_dir
+            && let Some(response) =
+                try_serve_asset(assets_dir, request.method(), request.uri().path())
+        {
+            return response;
+        }
         // One deadline covers the wait for a turn, the body, the guest, and the response's body.
         let now = tokio::time::Instant::now();
         let deadline = now
@@ -433,6 +443,78 @@ fn engine() -> wasmtime::Result<Engine> {
         config.cache(Some(cache));
     }
     Engine::new(&config)
+}
+
+fn try_serve_asset(
+    assets_dir: &Path,
+    method: &http::Method,
+    uri_path: &str,
+) -> Option<Response<WasiBody>> {
+    if *method != http::Method::GET && *method != http::Method::HEAD {
+        return None;
+    }
+    let rel = uri_path.strip_prefix("/build/")?;
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(assets_dir).ok()?;
+    let candidate = std::fs::canonicalize(canonical_root.join(rel_path)).ok()?;
+    if !candidate.starts_with(&canonical_root) || !candidate.is_file() {
+        return None;
+    }
+    let bytes = if *method == http::Method::HEAD {
+        Vec::new()
+    } else {
+        std::fs::read(&candidate).ok()?
+    };
+    let len = std::fs::metadata(&candidate)
+        .map(|m| m.len())
+        .unwrap_or(bytes.len() as u64);
+    let content_type = match candidate.extension().and_then(|e| e.to_str()) {
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("map") => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    let mut response = Response::new(
+        Full::new(Bytes::from(bytes))
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, len_val);
+    }
+    if rel.starts_with("assets/") {
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    Some(response)
 }
 
 fn plain(status: StatusCode) -> Response<WasiBody> {
@@ -661,5 +743,36 @@ mod tests {
         assert_eq!(ticks(Duration::ZERO), 1);
         assert_eq!(ticks(Duration::from_secs(1)), 21);
         assert_eq!(ticks(Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn assets_dir_serves_build_files_and_blocks_traversal() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-host-assets-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/app.js"), b"console.log('ok');").unwrap();
+
+        let resp = try_serve_asset(&dir, &http::Method::GET, "/build/assets/app.js").unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+        assert!(
+            try_serve_asset(&dir, &http::Method::GET, "/build/../secret.txt").is_none(),
+            "path traversal must be rejected"
+        );
+        assert!(
+            try_serve_asset(&dir, &http::Method::POST, "/build/assets/app.js").is_none(),
+            "non-GET/HEAD requests must fall through to guest"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

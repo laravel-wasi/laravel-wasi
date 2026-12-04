@@ -139,11 +139,19 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
                  APP_NAME = \"{bin_name}\"\n\
                  APP_ENV = {{ env = \"APP_ENV\", default = \"local\" }}\n\
                  APP_DEBUG = {{ env = \"APP_DEBUG\", default = \"true\" }}\n\
-                 APP_KEY = {{ env = \"APP_KEY\", default = \"{app_key}\", secret = true }}\n\n\
+                 APP_KEY = {{ env = \"APP_KEY\", secret = true }}\n\n\
                  [limits]\n\
                  max_memory_mb = 256\n\
                  request_timeout_ms = 30000\n"
             ),
+        ),
+        (
+            ".env",
+            format!("APP_KEY={app_key}\n"),
+        ),
+        (
+            ".env.example",
+            "APP_KEY=\n".to_owned(),
         ),
         (
             ".gitignore",

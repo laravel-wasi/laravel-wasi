@@ -11,5 +11,5 @@ directory = "../public"
 [vars]
 APP_NAME = "Laravel WASI Starter"
 APP_ENV = "local"
-APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 LOG_FORMAT = "json"
+# Configure APP_KEY as a secret (`wrangler secret put APP_KEY`) or in `.dev.vars` for local dev.

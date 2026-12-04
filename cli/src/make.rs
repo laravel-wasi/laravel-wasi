@@ -173,7 +173,7 @@ fn make_model(
     out.push(model_path);
 
     if with_migration {
-        let table = pluralize(&module_name);
+        let table = model_table_name(&type_name);
         let mig = make_migration(root, &format!("create_{table}_table"), Some(&table), force)?;
         out.push(mig);
     }
@@ -429,16 +429,25 @@ fn to_snake_case(input: &str) -> String {
     out.trim_matches('_').to_owned()
 }
 
-fn pluralize(word: &str) -> String {
-    if let Some(stem) = word.strip_suffix('y')
-        && !stem.ends_with(['a', 'e', 'i', 'o', 'u'])
-    {
-        return format!("{stem}ies");
+/// Matches `framework/macros/model/src/model.rs` (`snake_case` + `plural`) so generated
+/// migrations always create the exact table name inferred by `#[model]`.
+fn model_table_name(type_name: &str) -> String {
+    let mut snake = String::with_capacity(type_name.len() + 4);
+    for (index, ch) in type_name.chars().enumerate() {
+        if ch.is_uppercase() && index > 0 {
+            snake.push('_');
+        }
+        snake.extend(ch.to_lowercase());
     }
-    if word.ends_with(['s', 'x', 'z']) || word.ends_with("ch") || word.ends_with("sh") {
-        return format!("{word}es");
+    let (stem, word) = snake
+        .rsplit_once('_')
+        .map_or(("", snake.as_str()), |(s, w)| (s, w));
+    let word = pluralizer::pluralize(word, 2, false);
+    if stem.is_empty() {
+        word
+    } else {
+        format!("{stem}_{word}")
     }
-    format!("{word}s")
 }
 
 /// Returns a UTC timestamp formatted as `YYYY_MM_DD_HHMMSS` using Howard Hinnant's civil-from-days algorithm.
@@ -469,7 +478,7 @@ fn migration_timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pluralize, to_pascal_case, to_snake_case};
+    use super::{model_table_name, to_pascal_case, to_snake_case};
 
     #[test]
     fn case_conversions() {
@@ -480,8 +489,10 @@ mod tests {
         );
         assert_eq!(to_snake_case("BlogPost"), "blog_post");
         assert_eq!(to_snake_case("create-posts-table"), "create_posts_table");
-        assert_eq!(pluralize("post"), "posts");
-        assert_eq!(pluralize("category"), "categories");
-        assert_eq!(pluralize("box"), "boxes");
+        assert_eq!(model_table_name("Post"), "posts");
+        assert_eq!(model_table_name("Category"), "categories");
+        assert_eq!(model_table_name("Box"), "boxes");
+        assert_eq!(model_table_name("Person"), "people");
+        assert_eq!(model_table_name("HTTPRequest"), "h_t_t_p_requests");
     }
 }

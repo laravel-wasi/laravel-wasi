@@ -143,18 +143,36 @@ pub fn resolve_plan(
     };
 
     let expected_artifact = match target {
-        TargetKind::Wasi => manifest
-            .as_ref()
-            .and_then(|m| m.app.component.as_deref())
-            .map(|c| project_dir.join(c))
+        TargetKind::Wasi => {
+            let use_manifest_component = custom_command.is_some()
+                || manifest
+                    .as_ref()
+                    .is_some_and(|m| profile == m.build.profile);
+            if use_manifest_component {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.app.component.as_deref())
+                    .map(|c| project_dir.join(c))
+            } else {
+                None
+            }
             .or_else(|| {
                 manifest.as_ref().map(|m| {
+                    let file_name = m
+                        .app
+                        .component
+                        .as_deref()
+                        .and_then(|c| Path::new(c).file_name())
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("{}.wasm", m.app.name));
                     project_dir
                         .join("target/wasm32-wasip2")
                         .join(profile_dir)
-                        .join(format!("{}.wasm", m.app.name))
+                        .join(file_name)
                 })
-            }),
+            })
+        }
         TargetKind::Native => manifest.as_ref().map(|m| {
             project_dir
                 .join("target")

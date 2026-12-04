@@ -203,6 +203,7 @@ impl ManifestConfig {
             options: Options {
                 env: env.into_iter().collect(),
                 providers: Arc::new(providers),
+                assets_dir: manifest.app.assets_dir.map(|dir| base.join(dir)),
                 allowed_hosts: manifest
                     .outbound
                     .allowed_hosts

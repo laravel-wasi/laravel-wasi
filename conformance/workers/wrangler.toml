@@ -2,9 +2,6 @@ name = "laravel-wasi-conformance-workers"
 main = "build/worker/shim.mjs"
 compatibility_date = "2025-05-01"
 
-[build]
-command = "RUSTFLAGS='--cfg getrandom_backend=\"wasm_js\"' worker-build --release"
-
 [vars]
 APP_NAME = "Laravel WASI Conformance"
 APP_ENV = "testing"

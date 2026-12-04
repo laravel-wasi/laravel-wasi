@@ -88,13 +88,28 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         features,
     )?;
 
+    let mut effective_env = load_dotenv(&plan.project_dir);
+    for (k, v) in env {
+        if let Some(existing) = effective_env.iter_mut().find(|(ek, _)| ek == &k) {
+            existing.1 = v;
+        } else {
+            effective_env.push((k, v));
+        }
+    }
+
     if initial_build {
         println!("Building WASI component...");
         build::execute(&plan)?;
     }
 
     if !watch_enabled {
-        let host = load_host(&manifest_path, &plan, &env, network)?;
+        let host = load_host(
+            &manifest_path,
+            &plan,
+            &effective_env,
+            network,
+            initial_build,
+        )?;
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|e| format!("couldn't bind `{listen}`: {e}"))?;
@@ -108,7 +123,15 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{e:#}"));
     }
 
-    serve_with_watch(&manifest_path, &plan, listen, &env, network).await
+    serve_with_watch(
+        &manifest_path,
+        &plan,
+        listen,
+        &effective_env,
+        network,
+        initial_build,
+    )
+    .await
 }
 
 async fn serve_with_watch(
@@ -117,6 +140,7 @@ async fn serve_with_watch(
     listen: SocketAddr,
     env: &[(String, String)],
     network: bool,
+    mut built_artifact: bool,
 ) -> Result<(), String> {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -132,7 +156,7 @@ async fn serve_with_watch(
             return Ok(());
         }
 
-        let host = match load_host(manifest_path, plan, env, network) {
+        let host = match load_host(manifest_path, plan, env, network, built_artifact) {
             Ok(h) => h,
             Err(err) => {
                 eprintln!("laravel-wasi serve: {err}");
@@ -198,7 +222,11 @@ async fn serve_with_watch(
             if !wait_for_change(&watch_paths, &mut last_snapshot, &mut shutdown_rx).await {
                 return Ok(());
             }
-            let _ = rebuild(plan).await;
+            if rebuild(plan).await.is_ok() {
+                built_artifact = true;
+            }
+        } else {
+            built_artifact = true;
         }
     }
 }
@@ -215,21 +243,53 @@ fn load_host(
     plan: &BuildPlan,
     env: &[(String, String)],
     network: bool,
+    use_built_artifact: bool,
 ) -> Result<Host, String> {
     let mut config = ManifestConfig::from_file(manifest_path, env).map_err(|e| format!("{e:#}"))?;
     if network {
         config.options.network = true;
     }
-    let component = config
-        .component
-        .or_else(|| plan.expected_artifact.clone())
-        .ok_or_else(|| {
-            format!(
-                "no `app.component` configured in `{}`",
-                manifest_path.display()
-            )
-        })?;
+    let component = if use_built_artifact && plan.custom_command.is_none() {
+        plan.expected_artifact.clone().or(config.component)
+    } else {
+        config.component.or_else(|| plan.expected_artifact.clone())
+    }
+    .ok_or_else(|| {
+        format!(
+            "no `app.component` configured in `{}`",
+            manifest_path.display()
+        )
+    })?;
     Host::load(&component, config.options).map_err(|e| format!("{e:#}"))
+}
+
+fn load_dotenv(project_dir: &Path) -> Vec<(String, String)> {
+    let Ok(contents) = fs::read_to_string(project_dir.join(".env")) else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || std::env::var_os(key).is_some() {
+            continue;
+        }
+        let val = val.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val);
+        vars.push((key.to_owned(), val.to_owned()));
+    }
+    vars
 }
 
 fn read_watch_paths(manifest_path: &Path, project_dir: &Path) -> Vec<PathBuf> {

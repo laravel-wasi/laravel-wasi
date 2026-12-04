@@ -23,6 +23,7 @@ base64 = "0.22"
 getrandom = "0.4"
 laravel-wasi-host-core = { path = "../host/core" }
 laravel-wasi-manifest = { path = "../crates/manifest" }
+pluralizer = "0.6"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }

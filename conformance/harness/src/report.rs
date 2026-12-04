@@ -50,6 +50,28 @@ impl TargetReport {
         }
     }
 
+    pub fn failed_target(
+        target: impl Into<String>,
+        reason: impl Into<String>,
+        case_ids: &[&str],
+    ) -> Self {
+        let reason = reason.into();
+        Self {
+            target: target.into(),
+            skipped: false,
+            skip_reason: None,
+            cases: case_ids
+                .iter()
+                .map(|id| CaseResult {
+                    id: (*id).to_string(),
+                    status: CaseStatus::Fail,
+                    duration_ms: 0,
+                    message: Some(reason.clone()),
+                })
+                .collect(),
+        }
+    }
+
     pub fn passed(&self) -> usize {
         self.cases
             .iter()

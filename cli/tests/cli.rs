@@ -39,6 +39,14 @@ fn new_scaffolds_valid_manifest_and_layout() {
     let manifest = Manifest::from_toml_str(&toml).unwrap();
     assert_eq!(manifest.app.name, "demo-app");
     assert_eq!(manifest.build.default_target, TargetKind::Wasi);
+    assert!(
+        !toml.contains("base64:"),
+        "APP_KEY default should live in .env, not committed laravel.toml"
+    );
+
+    let dotenv = fs::read_to_string(project.join(".env")).unwrap();
+    assert!(dotenv.starts_with("APP_KEY=base64:"));
+    assert!(project.join(".env.example").is_file());
 
     let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap();
     assert!(cargo.contains("path = \"/tmp/framework\""));
@@ -75,6 +83,46 @@ fn make_generators_create_expected_files() {
     assert_eq!(migrations.len(), 1);
     let mig_text = fs::read_to_string(migrations[0].path()).unwrap();
     assert!(mig_text.contains(".create(\"blog_posts\""));
+
+    // Irregular plural (`Person` -> `people`) and acronym (`HTTPRequest` -> `h_t_t_p_requests`)
+    // match `framework/macros/model/src/model.rs`.
+    make::run(
+        "make:model",
+        &[
+            "Person".into(),
+            "--migration".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
+    make::run(
+        "make:model",
+        &[
+            "HTTPRequest".into(),
+            "--migration".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
+    let mig_contents: Vec<String> = fs::read_dir(dir.join("database/migrations"))
+        .unwrap()
+        .flatten()
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert!(
+        mig_contents
+            .iter()
+            .any(|s| s.contains(".create(\"people\"")),
+        "expected irregular plural table `people`"
+    );
+    assert!(
+        mig_contents
+            .iter()
+            .any(|s| s.contains(".create(\"h_t_t_p_requests\"")),
+        "expected framework-compatible acronym table `h_t_t_p_requests`"
+    );
 
     make::run(
         "make:handler",
@@ -164,6 +212,27 @@ fn build_plan_builds_correct_command_specs() {
         spec.env
             .iter()
             .any(|(k, v)| k == "RUSTFLAGS" && v.contains("tokio_unstable"))
+    );
+    assert!(
+        wasi.expected_artifact
+            .as_ref()
+            .unwrap()
+            .ends_with("target/wasm32-wasip2/release/sample.wasm")
+    );
+
+    let wasi_dev = build::resolve_plan(
+        Some(&manifest),
+        Some(TargetKind::Wasi),
+        Some(BuildProfile::Dev),
+        None,
+    )
+    .unwrap();
+    assert!(
+        wasi_dev
+            .expected_artifact
+            .as_ref()
+            .unwrap()
+            .ends_with("target/wasm32-wasip2/debug/sample.wasm")
     );
 
     let workers = build::resolve_plan(

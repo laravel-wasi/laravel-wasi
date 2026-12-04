@@ -251,5 +251,16 @@ mod tests {
 
         let json = matrix.to_json_pretty().unwrap();
         assert!(json.contains("\"target\": \"native\""));
+
+        let broken = ConformanceMatrix {
+            case_ids: vec!["root_text".into()],
+            targets: vec![TargetReport::failed_target(
+                "host",
+                "WASI build failed",
+                &["root_text"],
+            )],
+        };
+        assert!(broken.has_failures(false));
+        assert!(broken.has_failures(true));
     }
 }

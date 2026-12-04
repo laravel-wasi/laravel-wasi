@@ -136,8 +136,14 @@ fn which(bin: &str) -> bool {
 async fn ensure_wasi_component(opts: &RunOptions) -> Result<PathBuf, String> {
     let app_dir = opts.repo_root.join("conformance/app");
     let artifact = app_dir.join("target/wasm32-wasip2/release/laravel-wasi-conformance-app.wasm");
-    if opts.no_build && artifact.exists() {
-        return Ok(artifact);
+    if opts.no_build {
+        if artifact.exists() {
+            return Ok(artifact);
+        }
+        return Err(format!(
+            "--no-build requested, but WASI component not found at {}",
+            artifact.display()
+        ));
     }
 
     let mut cmd = Command::new("cargo");
@@ -177,11 +183,22 @@ async fn kill_child(child: &mut Child) {
 async fn run_native(opts: &RunOptions) -> TargetReport {
     let app_dir = opts.repo_root.join("conformance/app");
     let bin = app_dir.join("target/release/laravel-wasi-conformance-app");
-    if !(opts.no_build && bin.exists()) {
+    if opts.no_build {
+        if !bin.exists() {
+            return TargetReport::failed_target(
+                "native",
+                format!(
+                    "--no-build requested, but native binary not found at {}",
+                    bin.display()
+                ),
+                &suite::case_ids(),
+            );
+        }
+    } else {
         let mut build = Command::new("cargo");
         build.current_dir(&app_dir).args(["build", "--release"]);
         if let Err(err) = run_command(build, "cargo build --release (native)").await {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "native",
                 format!("build failed: {err}"),
                 &suite::case_ids(),
@@ -191,7 +208,7 @@ async fn run_native(opts: &RunOptions) -> TargetReport {
 
     let port = match free_port() {
         Ok(p) => p,
-        Err(err) => return TargetReport::skipped("native", err, &suite::case_ids()),
+        Err(err) => return TargetReport::failed_target("native", err, &suite::case_ids()),
     };
 
     let mut child = match Command::new(&bin)
@@ -216,7 +233,7 @@ async fn run_native(opts: &RunOptions) -> TargetReport {
     {
         Ok(c) => c,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "native",
                 format!("failed to spawn native binary: {err}"),
                 &suite::case_ids(),
@@ -233,7 +250,7 @@ async fn run_native(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::skipped("native", err, &suite::case_ids()),
+        Err(err) => TargetReport::failed_target("native", err, &suite::case_ids()),
     };
 
     kill_child(&mut child).await;
@@ -244,7 +261,7 @@ async fn run_host(opts: &RunOptions) -> TargetReport {
     let artifact = match ensure_wasi_component(opts).await {
         Ok(path) => path,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "host",
                 format!("WASI build failed: {err}"),
                 &suite::case_ids(),
@@ -256,7 +273,7 @@ async fn run_host(opts: &RunOptions) -> TargetReport {
     let config = match ManifestConfig::from_file(&manifest_path, &[]) {
         Ok(c) => c,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "host",
                 format!("failed to load {}: {err}", manifest_path.display()),
                 &suite::case_ids(),
@@ -268,7 +285,7 @@ async fn run_host(opts: &RunOptions) -> TargetReport {
     let host = match Host::load(&component, config.options) {
         Ok(h) => h,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "host",
                 format!("failed to load WASI component into host: {err}"),
                 &suite::case_ids(),
@@ -279,7 +296,7 @@ async fn run_host(opts: &RunOptions) -> TargetReport {
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(l) => l,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "host",
                 format!("failed to bind listener: {err}"),
                 &suite::case_ids(),
@@ -333,7 +350,7 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
     };
 
     if let Err(err) = ensure_wasi_component(opts).await {
-        return TargetReport::skipped(
+        return TargetReport::failed_target(
             "spin",
             format!("WASI build failed: {err}"),
             &suite::case_ids(),
@@ -342,7 +359,7 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
 
     let port = match free_port() {
         Ok(p) => p,
-        Err(err) => return TargetReport::skipped("spin", err, &suite::case_ids()),
+        Err(err) => return TargetReport::failed_target("spin", err, &suite::case_ids()),
     };
 
     let app_dir = opts.repo_root.join("conformance/app");
@@ -361,7 +378,7 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
     {
         Ok(c) => c,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "spin",
                 format!("failed to spawn spin: {err}"),
                 &suite::case_ids(),
@@ -378,7 +395,7 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::skipped("spin", err, &suite::case_ids()),
+        Err(err) => TargetReport::failed_target("spin", err, &suite::case_ids()),
     };
 
     kill_child(&mut child).await;
@@ -386,13 +403,6 @@ async fn run_spin(opts: &RunOptions) -> TargetReport {
 }
 
 async fn run_workerd(opts: &RunOptions) -> TargetReport {
-    if !which("worker-build") {
-        return TargetReport::skipped(
-            "workerd",
-            "worker-build not installed (`cargo install worker-build`)",
-            &suite::case_ids(),
-        );
-    }
     if !which("npx") {
         return TargetReport::skipped(
             "workerd",
@@ -402,9 +412,54 @@ async fn run_workerd(opts: &RunOptions) -> TargetReport {
     }
 
     let workers_dir = opts.repo_root.join("conformance/workers");
+    let entry = workers_dir.join("build/worker/shim.mjs");
+
+    if opts.no_build {
+        if !entry.exists() {
+            return TargetReport::failed_target(
+                "workerd",
+                format!(
+                    "--no-build requested, but Worker bundle not found at {}",
+                    entry.display()
+                ),
+                &suite::case_ids(),
+            );
+        }
+    } else {
+        if !which("worker-build") {
+            return TargetReport::skipped(
+                "workerd",
+                "worker-build not installed (`cargo install worker-build`)",
+                &suite::case_ids(),
+            );
+        }
+        let mut build = Command::new("worker-build");
+        build
+            .current_dir(&workers_dir)
+            .arg("--release")
+            .env("RUSTFLAGS", "--cfg getrandom_backend=\"wasm_js\"");
+        if let Err(err) = run_command(build, "worker-build --release").await {
+            return TargetReport::failed_target(
+                "workerd",
+                format!("worker-build failed: {err}"),
+                &suite::case_ids(),
+            );
+        }
+        if !entry.exists() {
+            return TargetReport::failed_target(
+                "workerd",
+                format!(
+                    "expected Worker bundle at {} after worker-build",
+                    entry.display()
+                ),
+                &suite::case_ids(),
+            );
+        }
+    }
+
     let port = match free_port() {
         Ok(p) => p,
-        Err(err) => return TargetReport::skipped("workerd", err, &suite::case_ids()),
+        Err(err) => return TargetReport::failed_target("workerd", err, &suite::case_ids()),
     };
 
     let mut child = match Command::new("npx")
@@ -425,7 +480,7 @@ async fn run_workerd(opts: &RunOptions) -> TargetReport {
     {
         Ok(c) => c,
         Err(err) => {
-            return TargetReport::skipped(
+            return TargetReport::failed_target(
                 "workerd",
                 format!("failed to spawn wrangler dev: {err}"),
                 &suite::case_ids(),
@@ -442,7 +497,7 @@ async fn run_workerd(opts: &RunOptions) -> TargetReport {
             skip_reason: None,
             cases: suite::run_all(&base_url).await,
         },
-        Err(err) => TargetReport::skipped("workerd", err, &suite::case_ids()),
+        Err(err) => TargetReport::failed_target("workerd", err, &suite::case_ids()),
     };
 
     kill_child(&mut child).await;

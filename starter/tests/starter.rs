@@ -24,8 +24,8 @@ async fn register_login_logout_and_post_crud(app: Application) {
             "password": "secret-password",
         }))
         .await;
-    reg.assert_ok()
-        .assert_json(json!({ "email": "ada@example.com" }));
+    reg.assert_redirect();
+    assert_eq!(reg.header("location"), Some("/dashboard"));
 
     app.get("/dashboard")
         .with_cookies_from(&reg)
@@ -66,7 +66,8 @@ async fn register_login_logout_and_post_crud(app: Application) {
         .assert_no_content();
 
     let logged_out = app.post("/logout").with_cookies_from(&reg).await;
-    logged_out.assert_no_content();
+    logged_out.assert_redirect();
+    assert_eq!(logged_out.header("location"), Some("/"));
 
     app.get("/dashboard")
         .with_cookies_from(&logged_out)
@@ -80,9 +81,8 @@ async fn register_login_logout_and_post_crud(app: Application) {
             "password": "secret-password",
         }))
         .await;
-    logged_in
-        .assert_ok()
-        .assert_json(json!({ "email": "ada@example.com" }));
+    logged_in.assert_redirect();
+    assert_eq!(logged_in.header("location"), Some("/dashboard"));
 
     app.get("/dashboard")
         .with_cookies_from(&logged_in)

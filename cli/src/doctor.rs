@@ -80,24 +80,25 @@ pub fn diagnose() -> Vec<Check> {
         },
     });
 
-    // 4. Optional external runtimes
+    // 4. Optional external runtimes (resolved from explicit env overrides or PATH only,
+    // never from untrusted checkout directories)
     checks.push(check_binary(
         "wasmtime",
-        &[".wasmtime/wasmtime"],
+        Some("WASMTIME_BIN"),
         &["--version"],
         false,
         "./scripts/install-wasmtime.sh",
     ));
     checks.push(check_binary(
         "spin",
-        &[".spin/spin"],
+        Some("SPIN_BIN"),
         &["--version"],
         false,
         "./scripts/install-spin.sh",
     ));
     checks.push(check_binary(
         "worker-build",
-        &[],
+        None,
         &["--version"],
         false,
         "cargo install worker-build --version 0.9.0 --locked",
@@ -200,12 +201,16 @@ fn rustup_installed_targets() -> Vec<String> {
 
 fn check_binary(
     name: &'static str,
-    local_relatives: &[&str],
+    env_override: Option<&str>,
     version_args: &[&str],
     required: bool,
     hint: &'static str,
 ) -> Check {
-    let candidate = find_local_binary(local_relatives).unwrap_or_else(|| PathBuf::from(name));
+    let candidate = env_override
+        .and_then(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(name));
     match Command::new(&candidate).args(version_args).output() {
         Ok(out) if out.status.success() => {
             let line = String::from_utf8_lossy(&out.stdout)
@@ -230,19 +235,6 @@ fn check_binary(
             hint: Some(hint),
         },
     }
-}
-
-fn find_local_binary(relatives: &[&str]) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    for ancestor in cwd.ancestors() {
-        for rel in relatives {
-            let path = ancestor.join(rel);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    None
 }
 
 fn check_js_runner() -> Check {
