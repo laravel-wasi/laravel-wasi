@@ -330,10 +330,19 @@ fn within<R>(
     connection.busy_timeout(left.min(BUSY_TIMEOUT))?;
     connection.progress_handler(1_000, Some(move || Instant::now() >= deadline));
     connection.commit_hook(Some(move || Instant::now() >= deadline));
+    // SQLite counts its lock wait in whole milliseconds, so a wait cut short by the deadline can
+    // give up just before it.
+    let waits_until_deadline = left < BUSY_TIMEOUT;
     match work(connection) {
-        Err(_) if Instant::now() >= deadline => Err(abandon(connection)),
+        Err(error) if Instant::now() >= deadline || (waits_until_deadline && busy(&error)) => {
+            Err(abandon(connection))
+        }
         result => result,
     }
+}
+
+fn busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
 
 /// Rolls back what `connection` had begun when its deadline passed.
