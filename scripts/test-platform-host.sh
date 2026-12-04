@@ -95,8 +95,19 @@ echo "ok   objects are plain files in the disk's directory"
 
 echo "== an S3 disk"
 start_minio
+# Credentials that may only touch `uploads/`, as an application's often are.
+docker exec "${MINIO_CONTAINER}" sh -c '
+    printf "%s" "{\"Version\":\"2012-10-17\",\"Statement\":[
+        {\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],
+         \"Resource\":[\"arn:aws:s3:::$0/uploads/*\"]},
+        {\"Effect\":\"Allow\",\"Action\":[\"s3:ListBucket\"],\"Resource\":[\"arn:aws:s3:::$0\"]}]}" \
+        >/tmp/uploads.json &&
+    mc admin user add local uploads uploads-secret &&
+    mc admin policy create local uploads /tmp/uploads.json &&
+    mc admin policy attach local uploads --user uploads' "${MINIO_BUCKET}" >/dev/null
 # The S3 provider's own tests, which need a bucket: conditional deletes and folder markers.
 LARAVEL_WASI_TEST_S3_ENDPOINT="${MINIO_ENDPOINT}" MINIO_BUCKET="${MINIO_BUCKET}" \
+    LARAVEL_WASI_TEST_S3_UPLOADS_KEY=uploads LARAVEL_WASI_TEST_S3_UPLOADS_SECRET=uploads-secret \
     cargo test --locked -q -p laravel-wasi-host-providers --manifest-path "${ROOT_DIR}/Cargo.toml" s3_
 suite "${work}/s3" "${work}/host-blob.wasm" "
 [storage.disks.default]
