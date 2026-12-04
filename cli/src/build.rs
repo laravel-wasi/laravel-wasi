@@ -298,6 +298,15 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
 /// Executes `plan` and returns the expected artifact path if it exists.
 pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
     let spec = build_command_spec(plan)?;
+    // Found by looking, not named with `WASI_SDK_PATH`: say which, since it compiles the C code.
+    if let Some((_, compiler)) = spec
+        .env
+        .iter()
+        .find(|(name, value)| name == "CC_wasm32_wasip2" && value.contains(".wasi-sdk"))
+        && std::env::var_os("WASI_SDK_PATH").is_none()
+    {
+        eprintln!("Using the C compiler `{compiler}` (set WASI_SDK_PATH to choose another)");
+    }
 
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&plan.project_dir).args(&spec.args);

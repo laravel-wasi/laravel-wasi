@@ -89,6 +89,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         features,
     };
     let plan = overrides.plan(&manifest_path)?;
+    // Before the first build, which can take minutes: a file saved during it is then a change.
+    let baseline =
+        watch_enabled.then(|| snapshot_tree(&read_watch_paths(&manifest_path, &plan.project_dir)));
 
     if initial_build {
         println!("Building WASI component...");
@@ -110,16 +113,21 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{e:#}"));
     }
 
-    serve_with_watch(
-        &manifest_path,
-        &overrides,
+    let launch = Launch {
         plan,
-        listen,
-        &env,
-        network,
-        initial_build,
-    )
-    .await
+        built_artifact: initial_build,
+        baseline,
+    };
+    serve_with_watch(&manifest_path, &overrides, launch, listen, &env, network).await
+}
+
+/// What `serve` starts watching with.
+struct Launch {
+    plan: BuildPlan,
+    /// Whether this run built the component, so its own output is the one to load.
+    built_artifact: bool,
+    /// The watched files as they were before the first build.
+    baseline: Option<Snapshot>,
 }
 
 /// The build options given on the command line. Each rebuild applies them to the manifest as it is
@@ -144,12 +152,16 @@ impl PlanOverrides {
 async fn serve_with_watch(
     manifest_path: &Path,
     overrides: &PlanOverrides,
-    mut plan: BuildPlan,
+    launch: Launch,
     listen: SocketAddr,
     env: &[(String, String)],
     network: bool,
-    mut built_artifact: bool,
 ) -> Result<(), String> {
+    let Launch {
+        mut plan,
+        mut built_artifact,
+        baseline,
+    } = launch;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -157,7 +169,7 @@ async fn serve_with_watch(
     });
 
     let watch_paths = read_watch_paths(manifest_path, &plan.project_dir);
-    let mut last_snapshot = snapshot_tree(&watch_paths);
+    let mut last_snapshot = baseline.unwrap_or_else(|| snapshot_tree(&watch_paths));
 
     loop {
         if *shutdown_rx.borrow() {
@@ -231,8 +243,13 @@ async fn serve_with_watch(
             if !wait_for_change(&watch_paths, &mut last_snapshot, &mut shutdown_rx).await {
                 return Ok(());
             }
-            if rebuild(manifest_path, overrides, &mut plan).await.is_ok() {
-                built_artifact = true;
+            // A failure here is shown too, or the last build would be served without a word.
+            match rebuild(manifest_path, overrides, &mut plan).await {
+                Ok(()) => built_artifact = true,
+                Err(err) => {
+                    eprintln!("laravel-wasi serve: rebuild failed: {err}");
+                    eprintln!("Serving the last successful build.");
+                }
             }
         } else {
             built_artifact = true;

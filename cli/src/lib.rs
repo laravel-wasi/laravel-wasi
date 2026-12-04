@@ -124,6 +124,10 @@ pub(crate) fn find_manifest(explicit: Option<&Path>) -> Result<PathBuf, String> 
 }
 
 /// Locates `wasi-sdk` by checking `WASI_SDK_PATH`, `<project>/.wasi-sdk`, parent `.wasi-sdk`, and `/opt/wasi-sdk`.
+///
+/// A `.wasi-sdk` directory is where `scripts/install-wasi-sdk.sh` puts it, so one in the project or
+/// above it is used, as that checkout's build scripts are; `build` says so when it does. Set
+/// `WASI_SDK_PATH` to choose another.
 pub(crate) fn find_wasi_sdk(start_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("WASI_SDK_PATH") {
         let dir = PathBuf::from(path);

@@ -39,16 +39,19 @@ impl ProjectEnv {
         }
     }
 
-    /// A host environment variable: this process's, or `.env`'s when this process has none.
+    /// A host environment variable: this process's, or `.env`'s when this process has none or an
+    /// empty one, as CI exports a secret that isn't set.
     pub(crate) fn read(&self, name: &str) -> Result<String, VarError> {
-        match (self.process)(name) {
-            Err(VarError::NotPresent) => self
-                .dotenv
+        let dotenv = || {
+            self.dotenv
                 .iter()
                 .rev()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
-                .ok_or(VarError::NotPresent),
+        };
+        match (self.process)(name) {
+            Err(VarError::NotPresent) => dotenv().ok_or(VarError::NotPresent),
+            Ok(empty) if empty.is_empty() => Ok(dotenv().unwrap_or(empty)),
             found => found,
         }
     }
@@ -224,16 +227,25 @@ mod tests {
         })
         .unwrap();
         let manifest = project.join("laravel.toml");
-        let key = fs::read_to_string(project.join(".env"))
-            .unwrap()
-            .trim()
-            .strip_prefix("APP_KEY=")
+        let dotenv = fs::read_to_string(project.join(".env")).unwrap();
+        let key = dotenv
+            .lines()
+            .find_map(|line| line.strip_prefix("APP_KEY="))
             .unwrap()
             .to_owned();
 
         let env = ProjectEnv::with_process(&manifest, unset);
         let config = env.manifest_config(&manifest, &[]).unwrap();
         assert_eq!(guest_env(&config).get("APP_KEY"), Some(&key.as_str()));
+        // The manifest's defaults are a deployment's; the project's `.env` makes it a local one.
+        assert_eq!(guest_env(&config).get("APP_ENV"), Some(&"local"));
+        assert_eq!(guest_env(&config).get("APP_DEBUG"), Some(&"true"));
+        fs::write(project.join(".env"), format!("APP_KEY={key}\n")).unwrap();
+        let deployed = ProjectEnv::with_process(&manifest, unset)
+            .manifest_config(&manifest, &[])
+            .unwrap();
+        assert_eq!(guest_env(&deployed).get("APP_ENV"), Some(&"production"));
+        assert_eq!(guest_env(&deployed).get("APP_DEBUG"), Some(&"false"));
 
         let remote = env.remote_console_config(&manifest, &[]).unwrap();
         assert_eq!(remote.env, [("APP_KEY".to_owned(), key)]);
@@ -262,6 +274,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_process_variable_falls_back_to_the_env_file() {
+        let dir = temp_dir("empty");
+        let manifest = dir.join("laravel.toml");
+        fs::write(dir.join(".env"), "APP_KEY=dotenv\n").unwrap();
+        let env = ProjectEnv::with_process(&manifest, |name| match name {
+            // As CI exports a secret that isn't set.
+            "APP_KEY" | "ONLY_EMPTY" => Ok(String::new()),
+            _ => Err(VarError::NotPresent),
+        });
+        assert_eq!(env.read("APP_KEY").as_deref(), Ok("dotenv"));
+        assert_eq!(env.read("ONLY_EMPTY").as_deref(), Ok(""));
+        assert_eq!(env.read("UNSET"), Err(VarError::NotPresent));
     }
 
     #[test]
