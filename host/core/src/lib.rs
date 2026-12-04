@@ -302,12 +302,6 @@ impl Host {
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
         let state = self.handler.state();
-        if let Some(assets_dir) = &state.options.assets_dir
-            && let Some(response) =
-                try_serve_asset(assets_dir, request.method(), request.uri().path())
-        {
-            return response;
-        }
         // One deadline covers the wait for a turn, the body, the guest, and the response's body.
         let now = tokio::time::Instant::now();
         let deadline = now
@@ -316,6 +310,33 @@ impl Host {
         let Ok(permit) = Arc::clone(&state.permits).acquire_owned().await else {
             return plain(StatusCode::SERVICE_UNAVAILABLE);
         };
+        // A file under `/build/` takes a turn and its deadline as the guest's requests do.
+        if let Some(assets_dir) = &state.options.assets_dir {
+            let if_none_match = request
+                .headers()
+                .get(http::header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok());
+            let asset = try_serve_asset(
+                assets_dir,
+                request.method(),
+                request.uri().path(),
+                if_none_match,
+            );
+            match tokio::time::timeout_at(deadline, asset).await {
+                Ok(Some(response)) => {
+                    return response.map(|body| {
+                        Held {
+                            body,
+                            deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
+                            _permit: permit,
+                        }
+                        .boxed_unsync()
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
+            }
+        }
         let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         if let Some(limit) = state.options.limits.max_body {
             if http_body::Body::size_hint(request.body()).lower() > limit as u64 {
@@ -445,10 +466,14 @@ fn engine() -> wasmtime::Result<Engine> {
     Engine::new(&config)
 }
 
-fn try_serve_asset(
+/// Answers a `GET` or `HEAD` for a file under `assets_dir` at `/build/...`, or `None` for the guest
+/// to answer it. A file named with a content hash, as Vite names its output, may be cached for good;
+/// any other is revalidated against its `ETag`. The file is read off the async workers.
+async fn try_serve_asset(
     assets_dir: &Path,
     method: &http::Method,
     uri_path: &str,
+    if_none_match: Option<&str>,
 ) -> Option<Response<WasiBody>> {
     if *method != http::Method::GET && *method != http::Method::HEAD {
         return None;
@@ -457,8 +482,7 @@ fn try_serve_asset(
     if rel.is_empty() || rel.contains('\0') {
         return None;
     }
-    let rel_path = Path::new(rel);
-    if rel_path.components().any(|c| {
+    if Path::new(rel).components().any(|c| {
         matches!(
             c,
             PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
@@ -466,19 +490,92 @@ fn try_serve_asset(
     }) {
         return None;
     }
-    let canonical_root = std::fs::canonicalize(assets_dir).ok()?;
-    let candidate = std::fs::canonicalize(canonical_root.join(rel_path)).ok()?;
-    if !candidate.starts_with(&canonical_root) || !candidate.is_file() {
+    let immutable = Path::new(rel)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(fingerprinted);
+    let (root, rel) = (assets_dir.to_path_buf(), rel.to_owned());
+    let head = *method == http::Method::HEAD;
+    let if_none_match = if_none_match.map(ToOwned::to_owned);
+    let asset = tokio::task::spawn_blocking(move || {
+        read_asset(&root, &rel, head, if_none_match.as_deref())
+    })
+    .await
+    .ok()??;
+
+    let mut response = Response::new(
+        Full::new(Bytes::from(asset.body))
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static(if immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }),
+    );
+    if let Some(etag) = asset
+        .etag
+        .and_then(|etag| HeaderValue::from_str(&etag).ok())
+    {
+        headers.insert(http::header::ETAG, etag);
+    }
+    if asset.not_modified {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return Some(response);
+    }
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    );
+    headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(asset.len));
+    Some(response)
+}
+
+/// A file under the assets directory, as a response needs it.
+struct Asset {
+    /// Empty for `HEAD` and for a `304`.
+    body: Vec<u8>,
+    len: u64,
+    etag: Option<String>,
+    not_modified: bool,
+    content_type: &'static str,
+}
+
+/// Reads `rel` under `root`, unless it leaves `root` or isn't a file. Blocks.
+fn read_asset(root: &Path, rel: &str, head: bool, if_none_match: Option<&str>) -> Option<Asset> {
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let candidate = std::fs::canonicalize(canonical_root.join(rel)).ok()?;
+    if !candidate.starts_with(&canonical_root) {
         return None;
     }
-    let bytes = if *method == http::Method::HEAD {
+    let metadata = std::fs::metadata(&candidate).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // Weak: equal size and modification time don't guarantee equal bytes.
+    let etag = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| format!("W/\"{:x}-{:x}\"", metadata.len(), age.as_nanos()));
+    let not_modified = etag
+        .as_deref()
+        .zip(if_none_match)
+        .is_some_and(|(etag, given)| etag_matches(given, etag));
+    let body = if head || not_modified {
         Vec::new()
     } else {
         std::fs::read(&candidate).ok()?
     };
-    let len = std::fs::metadata(&candidate)
-        .map(|m| m.len())
-        .unwrap_or(bytes.len() as u64);
+    let len = if body.is_empty() {
+        metadata.len()
+    } else {
+        body.len() as u64
+    };
     let content_type = match candidate.extension().and_then(|e| e.to_str()) {
         Some("js" | "mjs") => "application/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
@@ -493,28 +590,44 @@ fn try_serve_asset(
         Some("map") => "application/json; charset=utf-8",
         _ => "application/octet-stream",
     };
-    let mut response = Response::new(
-        Full::new(Bytes::from(bytes))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type),
-    );
-    if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
-        response
-            .headers_mut()
-            .insert(http::header::CONTENT_LENGTH, len_val);
-    }
-    if rel.starts_with("assets/") {
-        response.headers_mut().insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
-    }
-    Some(response)
+    Some(Asset {
+        body,
+        len,
+        etag,
+        not_modified,
+        content_type,
+    })
+}
+
+/// Whether a file name carries a content hash as Vite writes one by default, `name-<hash>.ext`: eight
+/// letters, digits or `_`, with a digit or an uppercase letter past the first, so a word such as
+/// `polyfill` isn't taken for one. A hash this misses is only revalidated.
+fn fingerprinted(file_name: &str) -> bool {
+    let Some((stem, _extensions)) = file_name.split_once('.') else {
+        return false;
+    };
+    let Some((name, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty()
+        && hash.len() == 8
+        && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && hash
+            .chars()
+            .enumerate()
+            .any(|(index, c)| c.is_ascii_digit() || (index > 0 && c.is_ascii_uppercase()))
+}
+
+/// Whether an `If-None-Match` value matches `etag`, compared weakly.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let opaque = |tag: &str| {
+        let tag = tag.trim();
+        tag.strip_prefix("W/").unwrap_or(tag).to_owned()
+    };
+    let etag = opaque(etag);
+    if_none_match
+        .split(',')
+        .any(|given| given.trim() == "*" || opaque(given) == etag)
 }
 
 fn plain(status: StatusCode) -> Response<WasiBody> {
@@ -745,8 +858,8 @@ mod tests {
         assert_eq!(ticks(Duration::MAX), u64::MAX);
     }
 
-    #[test]
-    fn assets_dir_serves_build_files_and_blocks_traversal() {
+    #[tokio::test]
+    async fn assets_dir_serves_build_files_and_blocks_traversal() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -757,22 +870,134 @@ mod tests {
         ));
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("assets/app.js"), b"console.log('ok');").unwrap();
+        std::fs::write(
+            dir.join("assets/app-DiwrgTda.js"),
+            b"console.log('hashed');",
+        )
+        .unwrap();
+        std::fs::write(dir.join("manifest.json"), b"{}").unwrap();
+        let get = |path: &'static str, if_none_match: Option<&str>| {
+            let (dir, if_none_match) = (dir.clone(), if_none_match.map(str::to_owned));
+            async move {
+                try_serve_asset(&dir, &http::Method::GET, path, if_none_match.as_deref()).await
+            }
+        };
+        let header = |response: &Response<WasiBody>, name| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
 
-        let resp = try_serve_asset(&dir, &http::Method::GET, "/build/assets/app.js").unwrap();
+        let resp = get("/build/assets/app.js", None).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
-            "application/javascript; charset=utf-8"
+            header(&resp, http::header::CONTENT_TYPE).as_deref(),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            header(&resp, http::header::CONTENT_LENGTH).as_deref(),
+            Some("18")
+        );
+        // An unversioned name may change content under the same URL: it is revalidated.
+        assert_eq!(
+            header(&resp, http::header::CACHE_CONTROL).as_deref(),
+            Some("no-cache")
+        );
+        let etag = header(&resp, http::header::ETAG).expect("a validator");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"console.log('ok');");
+
+        let unchanged = get("/build/assets/app.js", Some(&etag)).await.unwrap();
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(header(&unchanged, http::header::ETAG), Some(etag));
+        assert!(
+            unchanged
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+        let other = get("/build/assets/app.js", Some("W/\"other\", \"tags\""))
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::OK);
+
+        let hashed = get("/build/assets/app-DiwrgTda.js", None).await.unwrap();
+        assert_eq!(
+            header(&hashed, http::header::CACHE_CONTROL).as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        let manifest = get("/build/manifest.json", None).await.unwrap();
+        assert_eq!(
+            header(&manifest, http::header::CACHE_CONTROL).as_deref(),
+            Some("no-cache")
+        );
+
+        let head = try_serve_asset(&dir, &http::Method::HEAD, "/build/assets/app.js", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            header(&head, http::header::CONTENT_LENGTH).as_deref(),
+            Some("18")
         );
         assert!(
-            try_serve_asset(&dir, &http::Method::GET, "/build/../secret.txt").is_none(),
+            head.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+
+        assert!(
+            get("/build/../secret.txt", None).await.is_none(),
             "path traversal must be rejected"
         );
+        assert!(get("/build/assets/missing.js", None).await.is_none());
         assert!(
-            try_serve_asset(&dir, &http::Method::POST, "/build/assets/app.js").is_none(),
+            try_serve_asset(&dir, &http::Method::POST, "/build/assets/app.js", None)
+                .await
+                .is_none(),
             "non-GET/HEAD requests must fall through to guest"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_name_with_a_vite_content_hash_is_fingerprinted() {
+        for name in [
+            "app-DiwrgTda.js",
+            "index-BvqQ0Zw3.css",
+            "app-3f2a9c1b.js.map",
+            "logo-a_b1c2d3.svg",
+        ] {
+            assert!(fingerprinted(name), "{name}");
+        }
+        for name in [
+            "app.js",
+            "app-polyfill.js",
+            "app-Polyfill.js",
+            "app-DiwrgTd.js",
+            "app-DiwrgTdaX.js",
+            "-DiwrgTda.js",
+            "app-Diwr-Tda.js",
+            "app-DiwrgTda",
+            "manifest.json",
+        ] {
+            assert!(!fingerprinted(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn if_none_match_compares_entity_tags_weakly() {
+        assert!(etag_matches("W/\"1-2\"", "W/\"1-2\""));
+        assert!(etag_matches("\"1-2\"", "W/\"1-2\""));
+        assert!(etag_matches("\"a\", W/\"1-2\"", "W/\"1-2\""));
+        assert!(etag_matches("*", "W/\"1-2\""));
+        assert!(!etag_matches("W/\"1-3\"", "W/\"1-2\""));
     }
 }

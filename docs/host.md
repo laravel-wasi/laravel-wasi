@@ -45,6 +45,12 @@ Relative `app.component` paths are relative to the manifest. A positional compon
 it and is relative to the current directory. Without `--manifest`, the host does not look for a
 manifest and requires a positional path.
 
+With `app.assets_dir`, relative to the manifest too, the host answers `GET` and `HEAD` for
+`/build/<file>` from that directory, within a request's turn and deadline, and passes anything it
+lacks to the guest. A file named with a Vite content hash, such as `app-DiwrgTda.js`, is sent as
+`immutable`; any other, such as `manifest.json`, as `no-cache` with an `ETag`, and a matching
+`If-None-Match` is answered `304`.
+
 `[variables]` sets guest environment variables from literals, named host variables, or defaults
 used when a host variable is unset. `--env NAME=value`, or `--env NAME` with this process's value,
 overrides the named binding. For a PostgreSQL
