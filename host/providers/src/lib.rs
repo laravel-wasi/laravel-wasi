@@ -226,6 +226,7 @@ impl Providers {
         let s3 = blob::S3 {
             bucket: config.bucket,
             endpoint: endpoint_url,
+            conditional_deletes: tokio::sync::OnceCell::new(),
             client: aws_sdk_s3::Client::from_conf(builder.build()),
         };
         self.disks
@@ -643,6 +644,15 @@ impl store::HostDisk for ProvidersCtx<'_> {
         key: String,
     ) -> wasmtime::Result<Result<(), store::Error>> {
         Ok(self.disk(&disk)?.delete(key, self.deadline).await)
+    }
+
+    async fn delete_if(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        key: String,
+        etag: String,
+    ) -> wasmtime::Result<Result<bool, store::Error>> {
+        Ok(self.disk(&disk)?.delete_if(key, etag, self.deadline).await)
     }
 
     async fn same_object(

@@ -1457,6 +1457,7 @@ dependencies = [
  "aws-smithy-http-client",
  "rusqlite",
  "tokio",
+ "tracing",
  "wasmtime",
 ]
 

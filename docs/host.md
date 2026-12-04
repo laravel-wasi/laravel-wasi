@@ -111,6 +111,15 @@ session_token_env = "AWS_SESSION_TOKEN"  # optional
   variables at startup and never reach the guest, and `[outbound].allowed_hosts` doesn't apply to
   it. Calls end at the request's deadline. A write that S3 answers after the deadline reports
   `other`, not `deadline`, since it may have landed: compare the object's etag before retrying.
+  Keys ending in `/`, the folder markers other S3 tools create, are not listed.
+- `delete-if` deletes an object only if its etag is still the one given, which is how a move
+  deletes its source without losing a write that replaced it meanwhile. A directory disk checks
+  this under the key's turn. An S3 disk sends `If-Match`; an endpoint that ignores it on deletes,
+  such as MinIO, is found out on the first `delete-if` and gets a `head` before the delete
+  instead, which a write landing in between can still race. The host logs a warning when that
+  happens.
+- `same-object` tells whether two keys, on one disk or two, are one object: the same file
+  (through a link or another disk on its directory), or the same key of one bucket at one endpoint.
 - `r2` disks are bound by Workers; this host serves none, so opening one is `no-such-disk`.
 - `variables.get` reads the resolved guest variables by their lowercased names: `APP_NAME` is
   `app_name`. Secrets are readable this way, as they are in the environment.
