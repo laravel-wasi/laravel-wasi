@@ -190,7 +190,10 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
             });
             // The fixture manifest allows `127.0.0.1:55436` over HTTP, `localhost:55436` over TCP and
             // PostgreSQL on `localhost`, and no other port; `scripts/test-wasi-app.sh` serves 55436 and
-            // 55437.
+            // 55437. The framework's client speaks HTTP over `wasi:sockets`, not `wasi:http`, so the
+            // host checks these as sockets: a name's lookup grants its entries' ports whatever their
+            // scheme, and `http-name-listed` connects through the `tcp://` entry. The scheme check on
+            // `wasi:http` requests is covered by `host/core`'s tests.
             for (path, url) in [
                 ("/reach/listed", "http://127.0.0.1:55436/"),
                 ("/reach/unlisted", "http://127.0.0.1:55437/"),

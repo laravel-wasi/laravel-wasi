@@ -137,7 +137,9 @@ manifest it is the only way to reach one.
   Others fail with `HTTP-request-denied`.
 - Sockets see addresses, so the host does the guest's name lookups itself. A name in the list
   resolves, and the addresses it resolved to may then be connected to by that instance, on that
-  entry's port. A name not in the list fails to resolve. An address in the list may be connected
+  entry's port. A name not in the list fails to resolve. A name ending in `.` is looked up as
+  written, so no search domain is added; a listed `localhost.` (or `*.localhost.`) is answered with
+  `127.0.0.1` and `::1` without a lookup. An address in the list may be connected
   to directly, on its entry's port. The scheme of an entry doesn't limit what is sent over the
   socket.
 - The guest may bind a TCP socket only to an unspecified address and port, as connecting does, and
