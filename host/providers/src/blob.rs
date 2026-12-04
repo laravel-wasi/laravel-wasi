@@ -803,7 +803,7 @@ impl S3 {
         let probed = self
             .honours_if_match
             .get_or_try_init(|| async {
-                let probe = format!("{RESERVED}/probe/conditional-delete");
+                let probe = probe_key();
                 let written = self.put(probe.clone(), b"probe".to_vec(), None).await?;
                 let refused = self
                     .client
@@ -921,6 +921,21 @@ impl S3 {
         found.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(found)
     }
+}
+
+/// A key of its own for each conditional-delete probe, so probes of one bucket by other disks or
+/// hosts never see each other's object.
+fn probe_key() -> String {
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{RESERVED}/probe/conditional-delete-{now:x}-{:x}-{:x}",
+        std::process::id(),
+        PROBES.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// The AWS partition a region is in: a bucket name is unique within one.
@@ -1452,6 +1467,34 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s3_probes_of_one_bucket_at_once_agree_and_leave_nothing() {
+        assert_ne!(probe_key(), probe_key());
+        let Some((_, s3)) = minio(ConditionalDelete::Probe) else {
+            return;
+        };
+        let probes = (0..8).map(|_| {
+            let Disk::S3(disk) = minio(ConditionalDelete::Probe).unwrap().0 else {
+                unreachable!()
+            };
+            tokio::spawn(async move { disk.honours_if_match().await.unwrap() })
+        });
+        let mut found = Vec::new();
+        for probe in probes.collect::<Vec<_>>() {
+            found.push(probe.await.unwrap());
+        }
+        assert!(found.windows(2).all(|pair| pair[0] == pair[1]), "{found:?}");
+        let left = s3
+            .client
+            .list_objects_v2()
+            .bucket(&s3.bucket)
+            .prefix(format!("{RESERVED}/probe/"))
+            .send()
+            .await
+            .unwrap();
+        assert!(left.contents().is_empty(), "{:?}", left.contents());
     }
 
     #[tokio::test]
