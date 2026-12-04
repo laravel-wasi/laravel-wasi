@@ -14,7 +14,7 @@ DATABASE_URL = { env = "LARAVEL_WASI_FIXTURE_DATABASE_URL", secret = true }
 
 # The guest reaches PostgreSQL and one test server, over HTTP and TCP, and nothing else.
 [outbound]
-allowed_hosts = ["postgres://127.0.0.1:55435", "http://127.0.0.1:55436", "tcp://localhost:55436"]
+allowed_hosts = ["postgres://localhost:55435", "http://127.0.0.1:55436", "tcp://localhost:55436"]
 
 [limits]
 max_memory_mb = 256

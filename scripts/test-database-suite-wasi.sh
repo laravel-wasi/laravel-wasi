@@ -29,6 +29,9 @@ export AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar"
 # leaves out on WASI. Nothing here calls it: the driver needs threads, so no SQLite test is run.
 export RUSTFLAGS="--cfg tokio_unstable -C link-arg=--unresolved-symbols=ignore-all"
 
+# The guest names the server by host name, which it resolves itself.
+postgres_url="${LARAVEL_TEST_POSTGRES_URL/@127.0.0.1:/@localhost:}"
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"; stop_postgres' EXIT
 mapfile -t skipped < <(grep -v -e '^#' -e '^$' "${SKIP_LIST}")
@@ -52,7 +55,7 @@ run_tests() {
     [[ -f "${binary}" ]] || { echo "\`${target}\` was not built" >&2; exit 1; }
 
     local run=("${wasmtime}" run -Sinherit-network -Sallow-ip-name-lookup --dir . --dir "${tmp}" --env "TMPDIR=${tmp}"
-        --env "LARAVEL_TEST_POSTGRES_URL=${LARAVEL_TEST_POSTGRES_URL}" "${binary}")
+        --env "LARAVEL_TEST_POSTGRES_URL=${postgres_url}" "${binary}")
     local tests
     mapfile -t tests < <("${run[@]}" --list "$@" | sed -n 's/: test$//p')
     (( ${#tests[@]} > 0 )) || { echo "\`${target}\` has no tests to run" >&2; exit 1; }
@@ -68,7 +71,7 @@ run_tests() {
         elif [[ -z "${skip[${name}]:-}" ]]; then
             failed+=("${name}")
             echo "FAILED ${name}"
-            grep -v -e '^ *[0-9]*: 0x' -e "${LARAVEL_TEST_POSTGRES_URL}" <<<"${output}" | tail -n 25
+            grep -v -e '^ *[0-9]*: 0x' -e "${postgres_url}" <<<"${output}" | tail -n 25
         fi
     done
 }

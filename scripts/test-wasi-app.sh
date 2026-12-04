@@ -146,8 +146,9 @@ plain="$(docker exec "${POSTGRES_CONTAINER}" psql -tA -U postgres -d postgres -c
 echo "ok   every stored password is a bcrypt hash"
 run_under "spin" "127.0.0.1" "" "${spin}" up --listen "127.0.0.1:${PORT}"
 
-# The host resolves the component and guest environment from the fixture manifest.
-export APP_KEY LARAVEL_WASI_FIXTURE_DATABASE_URL="${LARAVEL_TEST_POSTGRES_URL}?sslmode=require"
+# The host resolves the component and guest environment from the fixture manifest. The guest names
+# PostgreSQL by host name, which it resolves itself.
+export APP_KEY LARAVEL_WASI_FIXTURE_DATABASE_URL="${LARAVEL_TEST_POSTGRES_URL/@127.0.0.1:/@localhost:}?sslmode=require"
 # Without `--network`, the guest reaches only the manifest's `[outbound].allowed_hosts`. Two test
 # servers listen on loopback, serving an empty directory: the manifest allows 55436 and not 55437.
 served="$(mktemp -d)"
@@ -179,6 +180,8 @@ expect "but not another port of the same address" "no connection" "${BASE}/reach
 expect "a name in the list resolves, and its port is reachable" "connected" "${BASE}/reach/name-listed"
 expect "but not another port of that name" "no connection" "${BASE}/reach/name-unlisted-port"
 expect "and a name not in the list doesn't resolve" "unresolved" "${BASE}/reach/name-unlisted"
+expect "the HTTP client reaches a listed name" "status=200 OK" "${BASE}/reach/http-name-listed"
+expect "but not another port of it" "no connection" "${BASE}/reach/http-name-unlisted-port"
 
 head -c 100000 /dev/zero | expect "the host rejects a body over the manifest limit" "413" \
     -o /dev/null -w '%{http_code}' --data-binary @- "${BASE}/echo"
