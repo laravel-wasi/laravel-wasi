@@ -1,0 +1,15 @@
+name = "laravel-wasi-starter"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[assets]
+directory = "../public"
+
+[vars]
+APP_NAME = "Laravel WASI Starter"
+APP_ENV = "local"
+APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+LOG_FORMAT = "json"

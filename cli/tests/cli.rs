@@ -1,0 +1,210 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use laravel_wasi_cli::{build, doctor, make, new};
+use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "laravel-wasi-cli-test-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn new_scaffolds_valid_manifest_and_layout() {
+    let parent = temp_dir("new");
+    let project = new::scaffold(&new::NewOptions {
+        name: "demo-app".into(),
+        parent_dir: parent.clone(),
+        framework_path: Some(PathBuf::from("/tmp/framework")),
+        force: false,
+    })
+    .unwrap();
+
+    assert!(project.join("Cargo.toml").is_file());
+    assert!(project.join("src/main.rs").is_file());
+    assert!(project.join("src/app.rs").is_file());
+    assert!(project.join("resources/views/app.html").is_file());
+    assert!(project.join("public/build/manifest.json").is_file());
+
+    let toml = fs::read_to_string(project.join("laravel.toml")).unwrap();
+    let manifest = Manifest::from_toml_str(&toml).unwrap();
+    assert_eq!(manifest.app.name, "demo-app");
+    assert_eq!(manifest.build.default_target, TargetKind::Wasi);
+
+    let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("path = \"/tmp/framework\""));
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn make_generators_create_expected_files() {
+    let dir = temp_dir("make");
+    let path_str = dir.display().to_string();
+
+    make::run(
+        "make:model",
+        &[
+            "BlogPost".into(),
+            "--migration".into(),
+            "--factory".into(),
+            "--policy".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
+    let model = fs::read_to_string(dir.join("src/models/blog_post.rs")).unwrap();
+    assert!(model.contains("pub struct BlogPost"));
+    assert!(model.contains("#[factory(BlogPost)]"));
+    assert!(model.contains("#[policy]"));
+
+    let migrations: Vec<_> = fs::read_dir(dir.join("database/migrations"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(migrations.len(), 1);
+    let mig_text = fs::read_to_string(migrations[0].path()).unwrap();
+    assert!(mig_text.contains(".create(\"blog_posts\""));
+
+    make::run(
+        "make:handler",
+        &[
+            "Posts".into(),
+            "--resource".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
+    let handler = fs::read_to_string(dir.join("src/http/handlers/posts.rs")).unwrap();
+    assert!(handler.contains("pub async fn index"));
+    assert!(handler.contains("pub async fn destroy"));
+
+    make::run(
+        "make:job",
+        &["SendReceipt".into(), "--path".into(), path_str.clone()],
+    )
+    .unwrap();
+    assert!(dir.join("src/jobs/send_receipt.rs").is_file());
+
+    make::run(
+        "make:middleware",
+        &["EnsureAdmin".into(), "--path".into(), path_str.clone()],
+    )
+    .unwrap();
+    assert!(dir.join("src/http/middleware/ensure_admin.rs").is_file());
+
+    make::run(
+        "make:policy",
+        &[
+            "Post".into(),
+            "--model".into(),
+            "Post".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
+    let policy = fs::read_to_string(dir.join("src/policies/post_policy.rs")).unwrap();
+    assert!(policy.contains("pub struct PostPolicy"));
+
+    make::run(
+        "make:command",
+        &[
+            "SyncStats".into(),
+            "--signature".into(),
+            "stats:sync".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
+    let cmd = fs::read_to_string(dir.join("src/console/sync_stats.rs")).unwrap();
+    assert!(cmd.contains("#[command(\"stats:sync\")]"));
+
+    // Refuses to overwrite without --force.
+    assert!(
+        make::run(
+            "make:job",
+            &["SendReceipt".into(), "--path".into(), path_str]
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_plan_builds_correct_command_specs() {
+    let dir = temp_dir("build");
+    let project = new::scaffold(&new::NewOptions {
+        name: "sample".into(),
+        parent_dir: dir.clone(),
+        framework_path: None,
+        force: false,
+    })
+    .unwrap();
+    let manifest = project.join("laravel.toml");
+
+    let wasi = build::resolve_plan(Some(&manifest), Some(TargetKind::Wasi), None, None).unwrap();
+    let spec = build::build_command_spec(&wasi).unwrap();
+    assert_eq!(spec.program, "cargo");
+    assert!(spec.args.contains(&"wasm32-wasip2".to_owned()));
+    assert!(
+        spec.env
+            .iter()
+            .any(|(k, v)| k == "RUSTFLAGS" && v.contains("tokio_unstable"))
+    );
+
+    let workers = build::resolve_plan(
+        Some(&manifest),
+        Some(TargetKind::Workers),
+        Some(BuildProfile::Dev),
+        None,
+    )
+    .unwrap();
+    let spec = build::build_command_spec(&workers).unwrap();
+    assert_eq!(spec.program, "worker-build");
+    assert_eq!(spec.args, vec!["--dev"]);
+    assert!(
+        spec.env
+            .iter()
+            .any(|(k, v)| k == "RUSTFLAGS" && v.contains("getrandom_backend"))
+    );
+
+    let native =
+        build::resolve_plan(Some(&manifest), Some(TargetKind::Native), None, None).unwrap();
+    let spec = build::build_command_spec(&native).unwrap();
+    assert_eq!(spec.program, "cargo");
+    assert_eq!(spec.args, vec!["build", "--release"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_runs_and_reports_rustc() {
+    let checks = doctor::diagnose();
+    assert!(checks.iter().any(|c| c.name.starts_with("rustc") && c.ok));
+}
+
+#[tokio::test]
+async fn help_and_version_succeed() {
+    assert_eq!(
+        laravel_wasi_cli::run(&["--help".into()]).await,
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        laravel_wasi_cli::run(&["--version".into()]).await,
+        ExitCode::SUCCESS
+    );
+}

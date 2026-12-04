@@ -1,0 +1,31 @@
+[package]
+name = "laravel-wasi-conformance-app"
+description = "Single Laravel-WASI application executed across native, host, Spin, and workerd by the F1 conformance harness."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+name = "conformance_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laravel-wasi-conformance-app"
+path = "src/main.rs"
+
+[dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["minijinja"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["minijinja", "database-sqlite"] }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "minijinja"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "minijinja"] }
+
+[workspace]

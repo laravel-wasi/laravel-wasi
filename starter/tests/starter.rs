@@ -1,0 +1,91 @@
+use laravel::testing::prelude::*;
+
+#[laravel::test]
+async fn welcome_and_health_routes_render(app: Application) {
+    app.get("/").await.assert_ok();
+    app.get("/up").await.assert_ok();
+    app.get("/api/health").await.assert_ok().assert_see("ok");
+}
+
+#[laravel::test]
+async fn guest_cannot_access_dashboard(app: Application) {
+    app.get("/dashboard").await.assert_unauthorized();
+    app.get("/login").await.assert_ok();
+    app.get("/register").await.assert_ok();
+}
+
+#[laravel::test]
+async fn register_login_logout_and_post_crud(app: Application) {
+    let reg = app
+        .post("/register")
+        .json(json!({
+            "name": "Ada Lovelace",
+            "email": "ada@example.com",
+            "password": "secret-password",
+        }))
+        .await;
+    reg.assert_ok()
+        .assert_json(json!({ "email": "ada@example.com" }));
+
+    app.get("/dashboard")
+        .with_cookies_from(&reg)
+        .await
+        .assert_ok();
+
+    let created = app
+        .post("/posts")
+        .with_cookies_from(&reg)
+        .json(json!({
+            "title": "First post",
+            "body": "Hello from Laravel WASI",
+        }))
+        .await;
+    created.assert_created();
+    let id = created.json()["id"].as_i64().expect("post id");
+
+    app.get("/posts").await.assert_ok();
+
+    app.get(&format!("/posts/{id}"))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "title": "First post" }));
+
+    app.put(&format!("/posts/{id}"))
+        .with_cookies_from(&reg)
+        .json(json!({
+            "title": "Updated post",
+            "body": "Edited body",
+        }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "title": "Updated post" }));
+
+    app.delete(&format!("/posts/{id}"))
+        .with_cookies_from(&reg)
+        .await
+        .assert_no_content();
+
+    let logged_out = app.post("/logout").with_cookies_from(&reg).await;
+    logged_out.assert_no_content();
+
+    app.get("/dashboard")
+        .with_cookies_from(&logged_out)
+        .await
+        .assert_unauthorized();
+
+    let logged_in = app
+        .post("/login")
+        .json(json!({
+            "email": "ada@example.com",
+            "password": "secret-password",
+        }))
+        .await;
+    logged_in
+        .assert_ok()
+        .assert_json(json!({ "email": "ada@example.com" }));
+
+    app.get("/dashboard")
+        .with_cookies_from(&logged_in)
+        .await
+        .assert_ok();
+}

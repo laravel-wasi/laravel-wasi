@@ -1,0 +1,11 @@
+[app]
+name = "laravel-wasi-conformance-app"
+component = "target/wasm32-wasip2/release/laravel-wasi-conformance-app.wasm"
+
+[variables]
+APP_NAME = "Laravel WASI Conformance"
+APP_ENV = "testing"
+APP_DEBUG = "false"
+APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+CACHE_STORE = "memory"
+SESSION_DRIVER = "cookie"

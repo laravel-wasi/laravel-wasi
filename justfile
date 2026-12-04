@@ -57,3 +57,14 @@ test-platform:
     ./scripts/test-platform-spin.sh
     ./scripts/test-platform-host.sh
     ./scripts/test-rt-workerd.sh crates/platform/tests/workerd
+
+# Run starter feature tests (native) and check WASI + Workers builds.
+test-starter:
+    cd starter && cargo test
+    cd starter && CC_wasm32_wasip2="{{wasi_sdk_dir}}/bin/clang" AR_wasm32_wasip2="{{wasi_sdk_dir}}/bin/llvm-ar" RUSTFLAGS="--cfg tokio_unstable" cargo check --target wasm32-wasip2
+    cd starter/workers && RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check --target wasm32-unknown-unknown
+
+# Run the F1 cross-target conformance harness (native, host, spin, workerd).
+test-conformance *ARGS:
+    ./scripts/install-spin.sh
+    WASI_SDK_PATH="{{wasi_sdk_dir}}" cargo run -p laravel-wasi-conformance -- {{ARGS}}

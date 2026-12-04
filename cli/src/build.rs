@@ -1,0 +1,359 @@
+//! `laravel-wasi build` — compiles an application for `wasi`, `workers`, or `native`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
+
+use crate::{find_manifest, find_wasi_sdk};
+
+const USAGE: &str = "\
+Usage: laravel-wasi build [options]
+
+Builds the Laravel-WASI application for the selected target.
+
+Options:
+  --target <wasi|workers|native>  Target mode [default: laravel.toml build.default_target or wasi]
+  --profile <dev|release>         Cargo profile [default: laravel.toml build.profile or release]
+  --manifest <path>               Path to laravel.toml [default: ./laravel.toml]
+  --features <list>               Comma-separated Cargo features to enable
+  --dry-run                       Print the build command without running it
+  -h, --help                      Show this help";
+
+/// Resolved parameters for a build invocation.
+#[derive(Debug, Clone)]
+pub struct BuildPlan {
+    pub project_dir: PathBuf,
+    pub target: TargetKind,
+    pub profile: BuildProfile,
+    pub features: Option<String>,
+    pub custom_command: Option<String>,
+    pub expected_artifact: Option<PathBuf>,
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
+    let mut target_override = None;
+    let mut profile_override = None;
+    let mut manifest_path = None;
+    let mut features = None;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let next = |i: &mut usize, flag: &str| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("`{flag}` requires a value"))
+        };
+        match arg.as_str() {
+            "--target" => {
+                let raw = next(&mut i, "--target")?;
+                target_override = Some(parse_target(&raw)?);
+            }
+            "--profile" => {
+                let raw = next(&mut i, "--profile")?;
+                profile_override = Some(parse_profile(&raw)?);
+            }
+            "--manifest" => manifest_path = Some(PathBuf::from(next(&mut i, "--manifest")?)),
+            "--features" => features = Some(next(&mut i, "--features")?),
+            "--dry-run" => dry_run = true,
+            flag => return Err(format!("unknown option `{flag}`\n\n{USAGE}")),
+        }
+        i += 1;
+    }
+
+    let plan = resolve_plan(
+        manifest_path.as_deref(),
+        target_override,
+        profile_override,
+        features,
+    )?;
+
+    if dry_run {
+        let spec = build_command_spec(&plan)?;
+        for (k, v) in &spec.env {
+            println!("{k}={v:?}");
+        }
+        println!("{} {}", spec.program, spec.args.join(" "));
+        return Ok(());
+    }
+
+    let artifact = execute(&plan)?;
+    if let Some(path) = artifact {
+        let size_note = fs::metadata(&path)
+            .map(|m| format!(" ({:.1} KiB)", m.len() as f64 / 1024.0))
+            .unwrap_or_default();
+        println!("Built {}{size_note}", path.display());
+    } else {
+        println!("Build succeeded ({:?}).", plan.target);
+    }
+    Ok(())
+}
+
+/// Resolves a [`BuildPlan`] from `laravel.toml` (when present) and CLI overrides.
+pub fn resolve_plan(
+    manifest_override: Option<&Path>,
+    target_override: Option<TargetKind>,
+    profile_override: Option<BuildProfile>,
+    features: Option<String>,
+) -> Result<BuildPlan, String> {
+    let manifest_file = match manifest_override {
+        Some(path) => Some(find_manifest(Some(path))?),
+        None => find_manifest(None).ok(),
+    };
+
+    let (project_dir, manifest) = match manifest_file {
+        Some(path) => {
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+            let manifest = Manifest::from_toml_str(&text)
+                .map_err(|e| format!("invalid `{}`: {e}", path.display()))?;
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            (dir, Some(manifest))
+        }
+        None => (
+            std::env::current_dir().map_err(|e| format!("couldn't read current directory: {e}"))?,
+            None,
+        ),
+    };
+
+    let target = target_override
+        .or_else(|| manifest.as_ref().map(|m| m.build.default_target))
+        .unwrap_or(TargetKind::Wasi);
+    let profile = profile_override
+        .or_else(|| manifest.as_ref().map(|m| m.build.profile))
+        .unwrap_or(BuildProfile::Release);
+    let custom_command = manifest.as_ref().and_then(|m| m.build.command.clone());
+
+    let profile_dir = match profile {
+        BuildProfile::Release => "release",
+        BuildProfile::Dev => "debug",
+    };
+
+    let expected_artifact = match target {
+        TargetKind::Wasi => manifest
+            .as_ref()
+            .and_then(|m| m.app.component.as_deref())
+            .map(|c| project_dir.join(c))
+            .or_else(|| {
+                manifest.as_ref().map(|m| {
+                    project_dir
+                        .join("target/wasm32-wasip2")
+                        .join(profile_dir)
+                        .join(format!("{}.wasm", m.app.name))
+                })
+            }),
+        TargetKind::Native => manifest.as_ref().map(|m| {
+            project_dir
+                .join("target")
+                .join(profile_dir)
+                .join(&m.app.name)
+        }),
+        TargetKind::Workers => Some(project_dir.join("build/index.js")),
+    };
+
+    Ok(BuildPlan {
+        project_dir,
+        target,
+        profile,
+        features,
+        custom_command,
+        expected_artifact,
+    })
+}
+
+/// A resolved external build command and its environment overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Computes the command, arguments, and environment overrides for executing `plan`.
+pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
+    if let Some(custom) = &plan.custom_command {
+        return Ok(CommandSpec {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), custom.clone()],
+            env: Vec::new(),
+        });
+    }
+
+    let mut env_vars = Vec::new();
+    match plan.target {
+        TargetKind::Wasi => {
+            let mut args = vec![
+                "build".to_owned(),
+                "--target".to_owned(),
+                "wasm32-wasip2".to_owned(),
+            ];
+            if plan.profile == BuildProfile::Release {
+                args.push("--release".to_owned());
+            }
+            if let Some(features) = &plan.features {
+                args.push("--features".to_owned());
+                args.push(features.clone());
+            }
+
+            let rustflags = append_rustflag(
+                std::env::var("RUSTFLAGS").ok().as_deref(),
+                "--cfg tokio_unstable",
+            );
+            env_vars.push(("RUSTFLAGS".to_owned(), rustflags));
+
+            if let Some(sdk) = find_wasi_sdk(Some(&plan.project_dir)) {
+                env_vars.push((
+                    "CC_wasm32_wasip2".to_owned(),
+                    sdk.join("bin/clang").display().to_string(),
+                ));
+                env_vars.push((
+                    "AR_wasm32_wasip2".to_owned(),
+                    sdk.join("bin/llvm-ar").display().to_string(),
+                ));
+            }
+            Ok(CommandSpec {
+                program: "cargo".to_owned(),
+                args,
+                env: env_vars,
+            })
+        }
+        TargetKind::Workers => {
+            let mut args = Vec::new();
+            match plan.profile {
+                BuildProfile::Release => args.push("--release".to_owned()),
+                BuildProfile::Dev => args.push("--dev".to_owned()),
+            }
+            let rustflags = append_rustflag(
+                std::env::var("RUSTFLAGS").ok().as_deref(),
+                "--cfg getrandom_backend=\"wasm_js\"",
+            );
+            env_vars.push(("RUSTFLAGS".to_owned(), rustflags));
+            Ok(CommandSpec {
+                program: "worker-build".to_owned(),
+                args,
+                env: env_vars,
+            })
+        }
+        TargetKind::Native => {
+            let mut args = vec!["build".to_owned()];
+            if plan.profile == BuildProfile::Release {
+                args.push("--release".to_owned());
+            }
+            if let Some(features) = &plan.features {
+                args.push("--features".to_owned());
+                args.push(features.clone());
+            }
+            Ok(CommandSpec {
+                program: "cargo".to_owned(),
+                args,
+                env: env_vars,
+            })
+        }
+    }
+}
+
+/// Executes `plan` and returns the expected artifact path if it exists.
+pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
+    let spec = build_command_spec(plan)?;
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.current_dir(&plan.project_dir).args(&spec.args);
+    for (k, v) in spec.env {
+        cmd.env(k, v);
+    }
+
+    let status = cmd.status().map_err(|e| {
+        if plan.target == TargetKind::Workers && e.kind() == std::io::ErrorKind::NotFound {
+            "couldn't find `worker-build`; install it with `cargo install worker-build --version 0.9.0 --locked`"
+                .to_owned()
+        } else {
+            format!("couldn't run `{}`: {e}", spec.program)
+        }
+    })?;
+
+    if !status.success() {
+        return Err(format!(
+            "`{} {}` exited with {status}",
+            spec.program,
+            spec.args.join(" ")
+        ));
+    }
+
+    Ok(plan.expected_artifact.clone().filter(|path| path.is_file()))
+}
+
+pub fn parse_target(value: &str) -> Result<TargetKind, String> {
+    match value {
+        "wasi" => Ok(TargetKind::Wasi),
+        "workers" => Ok(TargetKind::Workers),
+        "native" => Ok(TargetKind::Native),
+        other => Err(format!(
+            "unknown target `{other}`; expected `wasi`, `workers`, or `native`"
+        )),
+    }
+}
+
+pub fn parse_profile(value: &str) -> Result<BuildProfile, String> {
+    match value {
+        "dev" | "debug" => Ok(BuildProfile::Dev),
+        "release" => Ok(BuildProfile::Release),
+        other => Err(format!(
+            "unknown profile `{other}`; expected `dev` or `release`"
+        )),
+    }
+}
+
+fn append_rustflag(existing: Option<&str>, flag: &str) -> String {
+    match existing {
+        Some(prev) if prev.contains(flag) => prev.to_owned(),
+        Some(prev) if !prev.trim().is_empty() => format!("{prev} {flag}"),
+        _ => flag.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_rustflag, parse_profile, parse_target};
+    use laravel_wasi_manifest::{BuildProfile, TargetKind};
+
+    #[test]
+    fn parses_targets_and_profiles() {
+        assert_eq!(parse_target("wasi").unwrap(), TargetKind::Wasi);
+        assert_eq!(parse_target("workers").unwrap(), TargetKind::Workers);
+        assert_eq!(parse_target("native").unwrap(), TargetKind::Native);
+        assert!(parse_target("unknown").is_err());
+
+        assert_eq!(parse_profile("dev").unwrap(), BuildProfile::Dev);
+        assert_eq!(parse_profile("release").unwrap(), BuildProfile::Release);
+        assert!(parse_profile("fast").is_err());
+    }
+
+    #[test]
+    fn appends_rustflags_without_duplicating() {
+        assert_eq!(
+            append_rustflag(None, "--cfg tokio_unstable"),
+            "--cfg tokio_unstable"
+        );
+        assert_eq!(
+            append_rustflag(Some("-C opt-level=2"), "--cfg tokio_unstable"),
+            "-C opt-level=2 --cfg tokio_unstable"
+        );
+        assert_eq!(
+            append_rustflag(Some("--cfg tokio_unstable"), "--cfg tokio_unstable"),
+            "--cfg tokio_unstable"
+        );
+    }
+}

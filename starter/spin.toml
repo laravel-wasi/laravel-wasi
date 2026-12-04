@@ -1,0 +1,19 @@
+spin_manifest_version = 2
+
+[application]
+name = "laravel-wasi-starter"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/..."
+component = "app"
+
+[component.app]
+source = "target/wasm32-wasip2/release/laravel-wasi-starter.wasm"
+allowed_outbound_hosts = ["postgres://localhost:5432", "postgres://127.0.0.1:5432"]
+
+[component.app.environment]
+APP_NAME = "Laravel WASI Starter"
+APP_ENV = "local"
+APP_DEBUG = "true"
+SESSION_DRIVER = "database"

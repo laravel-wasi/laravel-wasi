@@ -1,5 +1,11 @@
 /target
 /framework/target
+/starter/target
+/starter/workers/target
+/starter/node_modules
+/conformance/app/target
+/conformance/workers/target
+/conformance/workers/build
 **/*.rs.bk
 .DS_Store
 .wasi-sdk
