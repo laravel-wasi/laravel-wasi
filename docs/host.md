@@ -78,8 +78,9 @@ path = "storage/kv.sqlite"   # default: .laravel/kv/<label>.sqlite
 
 `[storage.disks.<name>]` is served through `laravel-wasi:blob/store` (`wit/deps/blob@0.1.0`), the
 host's own interface: get, head, put, delete and list by key. Spin has none, so a component that
-imports it (`laravel_platform` with the `host-blob` feature, or the `host-app` world in `wit/`)
-starts on this host only.
+imports it (`laravel` or `laravel_platform` with the `host-blob` feature, or the `host-app` world
+in `wit/`) starts on this host only. With `laravel`'s `host-blob`, `laravel::storage::disk(name)`
+is the host's disk of that name.
 
 ```toml
 [storage.disks.local]

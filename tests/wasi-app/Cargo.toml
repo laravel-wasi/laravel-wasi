@@ -13,4 +13,8 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(target_os = "wasi")'.dependencies]
 laravel = { package = "laravel-rust", path = "../../framework", features = ["database-postgres"] }
 
+[features]
+# Files on the laravel-wasi host's disks. The component then starts on that host only.
+host-blob = ["laravel/host-blob"]
+
 [workspace]

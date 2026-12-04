@@ -31,6 +31,9 @@ jobs:
           git -C framework fetch --quiet origin wasi
           git -C framework merge-base --is-ancestor HEAD FETCH_HEAD
 
+      - name: The framework's copy of laravel-wasi:blob matches the host's
+        run: cmp wit/deps/blob@0.1.0/store.wit framework/crates/http/wit/blob/store.wit
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
@@ -123,9 +126,11 @@ jobs:
           AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
         run: |
           (cd framework && cargo clippy --locked -p laravel-rust -p laravel-wasi-entry --target wasm32-wasip2 -- -D warnings)
+          (cd framework && cargo clippy --locked -p laravel-rust --target wasm32-wasip2 --features host-blob -- -D warnings)
           cd tests/wasi-app
           cargo fmt -- --check
           cargo clippy --locked --release --target wasm32-wasip2 -- -D warnings
+          cargo clippy --locked --release --target wasm32-wasip2 --features host-blob --target-dir target/host-blob -- -D warnings
 
       - name: Platform adapter contract suite under Spin
         run: ./scripts/test-platform-spin.sh
