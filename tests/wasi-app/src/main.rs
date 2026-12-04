@@ -395,6 +395,28 @@ fn storage_routes(route: &mut Router) {
             disk.exists("archive/b.txt").await?
         ))
     });
+    // A move onto the same file must fail and keep it: through a second manager's handle to the
+    // disk, and through `mirror`, a second disk on the same directory or bucket.
+    route.post("/alias-move", || async {
+        let disk = storage::disk("uploads")?;
+        disk.put("reports/q1.csv", "q1").await?;
+        let manager = storage::StorageManager::new(
+            &laravel::config::filesystems::Filesystems::default(),
+            std::path::Path::new("."),
+        );
+        let mut outcomes = Vec::new();
+        for alias in [manager.disk("uploads")?, storage::disk("mirror")?] {
+            let refused = disk.move_to_disk(&alias, "reports/q1.csv").await.is_err();
+            outcomes.push(format!("refused={refused}"));
+        }
+        let kept = disk.get("reports/q1.csv").await?;
+        disk.delete_directory("reports").await?;
+        laravel::Result::<String>::Ok(format!(
+            "{} kept={}",
+            outcomes.join(" "),
+            String::from_utf8_lossy(&kept)
+        ))
+    });
     route.get("/too-large", || async {
         match storage::disk("uploads")?
             .get_with_limit("notes/a.txt", 2)

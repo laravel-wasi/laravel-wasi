@@ -241,10 +241,12 @@ CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}
 disk_component="${PWD}/target/host-blob/wasm32-wasip2/release/laravel-wasi-app.wasm"
 start_minio
 s3_manifest="$(mktemp -d)"
-sed '/^\[storage.disks.uploads\]/,/^$/d' laravel.toml >"${s3_manifest}/laravel.toml"
-cat >>"${s3_manifest}/laravel.toml" <<TOML
+sed -e '/^\[storage.disks.uploads\]/,/^$/d' -e '/^# The same directory/,/^$/d' laravel.toml \
+    >"${s3_manifest}/laravel.toml"
+for disk in uploads mirror; do
+    cat >>"${s3_manifest}/laravel.toml" <<TOML
 
-[storage.disks.uploads]
+[storage.disks.${disk}]
 driver = "s3"
 bucket = "${MINIO_BUCKET}"
 endpoint = "${MINIO_ENDPOINT}"
@@ -252,6 +254,7 @@ path_style = true
 access_key_env = "MINIO_ACCESS_KEY"
 secret_key_env = "MINIO_SECRET_KEY"
 TOML
+done
 files="${ROOT_DIR}/tests/wasi-app/.laravel/storage/uploads"
 rm -rf "${files}"
 
@@ -274,6 +277,8 @@ storage_checks() {
     expect "a missing file is missing" "missing" "${BASE}/files/notes/b.txt"
     expect "a read past its limit is refused" "too large" "${BASE}/too-large"
     expect "a file is copied, and the copy moved" "original=true copy=false moved=true" -X POST "${BASE}/shuffle"
+    expect "a move onto the same file, through another handle or disk, fails and keeps it" \
+        "refused=true refused=true kept=q1" -X POST "${BASE}/alias-move"
     expect "the disk lists its files and directories" \
         "files=archive/b.txt,notes/a.txt directories=archive,notes" "${BASE}/listing"
     expect "a file is deleted" "deleted notes/a.txt" -X DELETE "${BASE}/files/notes/a.txt"
