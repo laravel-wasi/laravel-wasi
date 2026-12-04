@@ -240,7 +240,12 @@ CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" AR_wasm32_wasip2="${WASI_SDK_PATH}
     --features host-blob --target-dir target/host-blob
 disk_component="${PWD}/target/host-blob/wasm32-wasip2/release/laravel-wasi-app.wasm"
 start_minio
+# Each disk gets a manifest of its own in a temporary directory, so the checks never touch the
+# fixture's own `.laravel/storage`. A manifest's relative disk roots resolve against its directory.
+local_manifest="$(mktemp -d)"
 s3_manifest="$(mktemp -d)"
+trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}" "${local_manifest}" "${s3_manifest}"; stop_postgres; stop_minio' EXIT
+cp laravel.toml "${local_manifest}/laravel.toml"
 sed -e '/^\[storage.disks.uploads\]/,/^$/d' -e '/^# The same directory/,/^$/d' laravel.toml \
     >"${s3_manifest}/laravel.toml"
 for disk in uploads mirror; do
@@ -255,8 +260,7 @@ access_key_env = "MINIO_ACCESS_KEY"
 secret_key_env = "MINIO_SECRET_KEY"
 TOML
 done
-files="${ROOT_DIR}/tests/wasi-app/.laravel/storage/uploads"
-rm -rf "${files}"
+files="${local_manifest}/.laravel/storage/uploads"
 
 storage_checks() {
     host="the laravel-wasi host, with $1"
@@ -289,9 +293,8 @@ storage_checks() {
     kill "${server}" && wait "${server}" 2>/dev/null || true
 }
 
-storage_checks "a directory disk" "${ROOT_DIR}/tests/wasi-app/laravel.toml" "${files}"
+storage_checks "a directory disk" "${local_manifest}/laravel.toml" "${files}"
 # The directory disk keeps plain files; the last check above emptied it.
 [[ -d "${files}" && -z "$(find "${files}" -type f -not -path '*/.laravel-wasi/*')" ]] \
     || fail "the directory disk was not emptied: $(find "${files}" -type f)"
 storage_checks "an S3 disk" "${s3_manifest}/laravel.toml"
-rm -rf "${s3_manifest}"
