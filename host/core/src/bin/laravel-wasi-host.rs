@@ -15,7 +15,7 @@ Options:
   --manifest <path>             Load laravel.toml (may supply app.component)
   --listen <addr>               The address to listen on [default: 127.0.0.1:8000]
   --env <NAME=value>            A variable of the guest's environment; may be repeated
-  --network                     Let the guest open sockets and resolve names
+  --network                     Let the guest reach any host, not only [outbound].allowed_hosts
   --memory-limit <MiB>          The most memory an instance may have [without manifest: 512]
   --request-timeout <seconds>   How long a request may take [default: 30]
   --idle-timeout <seconds>      How long an instance waits for its next request [default: 60]
@@ -94,6 +94,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, Strin
         component = component.or(config.component);
         options.env = config.options.env;
         options.providers = config.options.providers;
+        options.allowed_hosts = config.options.allowed_hosts;
         let limits = config.options.limits;
         options.limits.memory = limits.memory;
         options.limits.request = limits.request;
@@ -119,6 +120,14 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, Strin
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Failed requests and instances are logged at `error`; `RUST_LOG` sets another level.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let arguments = match parse(std::env::args().skip(1)) {
         Ok(arguments) => arguments,
         Err(problem) if problem.is_empty() => {

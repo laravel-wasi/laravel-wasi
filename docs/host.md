@@ -11,7 +11,7 @@ laravel-wasi-host app.wasm --listen 127.0.0.1:8000 --network --env APP_KEY=base6
 ## Run with a manifest
 
 ```sh
-laravel-wasi-host --manifest ./laravel.toml --listen 127.0.0.1:8000 --network
+laravel-wasi-host --manifest ./laravel.toml --listen 127.0.0.1:8000
 ```
 
 ```toml
@@ -27,6 +27,9 @@ APP_DEBUG = { env = "APP_DEBUG", default = "false" }
 [database.default]
 driver = "postgres"
 url_env = "DATABASE_URL"
+
+[outbound]
+allowed_hosts = ["postgres://db.internal", "https://api.resend.com"]
 
 [limits]
 max_memory_mb = 256
@@ -74,10 +77,35 @@ path = "storage/kv.sqlite"   # default: .laravel/kv/<label>.sqlite
   `app_name`. Secrets are readable this way, as they are in the environment.
 - A database, store or variable the manifest doesn't name is `no-such-database`, `no-such-store`
   or `undefined`. Without `--manifest`, none are provided.
-- PostgreSQL needs no provider: the guest connects over `wasi:sockets` (`--network`).
+- PostgreSQL needs no provider: the guest connects over `wasi:sockets` to a host in
+  `[outbound].allowed_hosts`.
 
 `scripts/test-platform-host.sh` runs the platform adapter contract suite, built for Spin, under
 the host.
+
+## Outbound hosts
+
+`[outbound].allowed_hosts` lists what the guest may reach, as `scheme://host[:port]`. Without
+`--network` it is all the guest can reach; `--network` lets it reach any host, and without a
+manifest it is the only way to reach one.
+
+- The port defaults to the scheme's: 80 for `http`, 443 for `https`, 5432 for `postgres`, 3306 for
+  `mysql` and 6379 for `redis`. Other schemes, such as `tcp`, need one. A path is refused.
+- The host is a name, `*.` and a name for any of its subdomains (not the name itself), an IPv4
+  address, or an IPv6 address in brackets. Names and schemes are case-insensitive, and a name
+  can't end in a number (`127.1` is refused).
+- Requests through `wasi:http`'s outgoing handler need an entry with their scheme, name and port.
+  Others fail with `HTTP-request-denied`.
+- Sockets see addresses, so the host does the guest's name lookups itself. A name in the list
+  resolves, and the addresses it resolved to may then be connected to by that instance, on that
+  entry's port. A name not in the list fails to resolve. A name ending in `.` is looked up as
+  written, so no search domain is added; a listed `localhost.` (or `*.localhost.`) is answered with
+  `127.0.0.1` and `::1` without a lookup. An address in the list may be connected
+  to directly, on its entry's port. The scheme of an entry doesn't limit what is sent over the
+  socket.
+- The guest may bind a TCP socket only to an unspecified address and port, as connecting does, and
+  may not listen. UDP needs `--network`.
+- An entry that isn't valid fails startup with its line and column.
 
 ## Limits
 
@@ -93,10 +121,8 @@ the host.
 
 Explicit limit flags override the corresponding manifest settings. The guest gets only the
 environment resolved from the manifest or named with `--env`, plus `LARAVEL_CLIENT_ADDR_HEADER`, which names
-the header (`laravel-client-addr`) the host writes the peer's address in. Sockets and name lookups
-need `--network`.
+the header (`laravel-client-addr`) the host writes the peer's address in.
 
-The manifest is validated in full, but the outbound allow-list (E3b), blob storage (E3c), cron and
-queue triggers (E4), static files from `public/`, the `laravel-wasi` command line (E5, E6), and
-pooling across instances (C4) are not here yet. Requests through `wasi:http`'s outgoing handler
-are not restricted, and `[outbound]` does not grant or restrict sockets yet.
+The manifest is validated in full, but blob storage (E3c), cron and queue triggers (E4), static
+files from `public/`, the `laravel-wasi` command line (E5, E6), and pooling across instances (C4)
+are not here yet.

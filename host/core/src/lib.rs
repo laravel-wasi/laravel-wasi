@@ -63,8 +63,10 @@ use wasmtime_wasi_http::{ErrorResponse, WasiBody, WasiHttpCtx, WasiHttpCtxView, 
 pub const CLIENT_ADDR_HEADER: &str = "laravel-client-addr";
 
 mod manifest;
+mod outbound;
 pub use laravel_wasi_host_providers::Providers;
 use laravel_wasi_host_providers::ProvidersCtx;
+pub use laravel_wasi_manifest::AllowedHost;
 pub use manifest::ManifestConfig;
 
 /// How often the engine's epoch advances: the precision of [`Limits::request`] for a guest that is
@@ -110,10 +112,12 @@ impl Default for Limits {
 pub struct Options {
     /// The guest's environment. The host's own is never inherited.
     pub env: Vec<(String, String)>,
-    /// Whether the guest may open sockets and resolve names, as it does to reach PostgreSQL.
-    /// Requests through `wasi:http`'s outgoing handler are allowed either way, until the host has
-    /// an allow-list of outbound hosts.
+    /// Whether the guest may reach any host, over sockets or `wasi:http`'s outgoing handler. This
+    /// overrides [`Options::allowed_hosts`].
     pub network: bool,
+    /// The only hosts the guest may reach otherwise: see the `outbound` module. Empty, it reaches
+    /// none.
+    pub allowed_hosts: Vec<AllowedHost>,
     /// See [`Limits`].
     pub limits: Limits,
     /// The databases, key-value stores and variables behind Spin's interfaces.
@@ -128,6 +132,7 @@ impl std::fmt::Debug for Options {
                 &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
             .field("network", &self.network)
+            .field("allowed_hosts", &self.allowed_hosts)
             .field("limits", &self.limits)
             .field("providers", &self.providers)
             .finish()
@@ -184,6 +189,7 @@ impl Host {
         );
         let mut linker = Linker::<Guest>::new(engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        outbound::add_to_linker(&mut linker)?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
         laravel_wasi_host_providers::add_to_linker(&mut linker, |guest: &mut Guest| {
             ProvidersCtx {
@@ -216,6 +222,7 @@ impl Host {
                 engine: engine.clone(),
                 pre: ProxyPre::P2(pre),
                 permits: Arc::new(Semaphore::new(options.limits.concurrent_requests)),
+                allowed_hosts: options.allowed_hosts.clone().into(),
                 options,
                 next_instance: AtomicU64::new(1),
             }),
@@ -455,6 +462,7 @@ struct Guest {
     providers: Arc<Providers>,
     /// When the request the instance is answering ends, which bounds its providers' work.
     deadline: Option<std::time::Instant>,
+    reach: outbound::Reach,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limits: StoreLimits,
@@ -474,7 +482,7 @@ impl WasiHttpView for Guest {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: wasmtime_wasi_http::default_hooks(),
+            hooks: &mut self.reach,
         }
     }
 }
@@ -484,6 +492,7 @@ struct Served {
     pre: ProxyPre<Guest>,
     permits: Arc<Semaphore>,
     options: Options,
+    allowed_hosts: Arc<[AllowedHost]>,
     next_instance: AtomicU64,
 }
 
@@ -498,11 +507,18 @@ impl HandlerState for Served {
         wasi.inherit_stdout().inherit_stderr();
         wasi.envs(&self.options.env);
         wasi.env("LARAVEL_CLIENT_ADDR_HEADER", CLIENT_ADDR_HEADER);
+        let reach = outbound::Reach::new(self.options.network, Arc::clone(&self.allowed_hosts));
         if self.options.network {
-            wasi.inherit_network()
-                .allow_tcp(true)
-                .allow_udp(true)
-                .allow_ip_name_lookup(true);
+            wasi.allow_udp(true);
+        }
+        if reach.any() {
+            let check = reach.clone();
+            wasi.allow_tcp(true)
+                .allow_ip_name_lookup(true)
+                .socket_addr_check(move |addr, using| {
+                    let allowed = check.allows(addr, using);
+                    Box::pin(async move { allowed })
+                });
         }
 
         let mut store = Store::new(
@@ -512,6 +528,7 @@ impl HandlerState for Served {
                 providers: Arc::clone(&self.options.providers),
                 // The instance boots inside its first request's time.
                 deadline: std::time::Instant::now().checked_add(limits.request),
+                reach,
                 wasi: wasi.build(),
                 http: WasiHttpCtx::new(),
                 limits: StoreLimitsBuilder::new().memory_size(limits.memory).build(),

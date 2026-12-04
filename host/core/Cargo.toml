@@ -21,6 +21,7 @@ laravel-wasi-host-providers = { path = "../providers" }
 laravel-wasi-manifest = { path = "../../crates/manifest" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 wasmtime = { version = "51.0.0", default-features = false, features = ["component-model", "cranelift", "async", "pooling-allocator", "parallel-compilation", "cache", "runtime", "std"] }
 wasmtime-wasi = "51.0.0"
 wasmtime-wasi-http = { version = "51.0.0", features = ["component-model-async"] }

@@ -188,6 +188,38 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     Err(_) => "no connection".to_owned(),
                 }
             });
+            // The fixture manifest allows `127.0.0.1:55436` over HTTP and `localhost:55436` over TCP,
+            // and no other port of either but PostgreSQL's; `scripts/test-wasi-app.sh` serves 55436
+            // and 55437.
+            for (path, url) in [
+                ("/reach/listed", "http://127.0.0.1:55436/"),
+                ("/reach/unlisted", "http://127.0.0.1:55437/"),
+            ] {
+                route.get(path, move || async move {
+                    match laravel::http::client::get(url).await {
+                        Ok(response) => format!("status={}", response.status()),
+                        Err(_) => "no connection".to_owned(),
+                    }
+                });
+            }
+            // The guest resolves the name itself, through `wasi:sockets/ip-name-lookup`.
+            for (path, name) in [
+                ("/reach/name-listed", "localhost:55436"),
+                ("/reach/name-unlisted-port", "localhost:55437"),
+                ("/reach/name-unlisted", "example.com:80"),
+            ] {
+                route.get(path, move || async move {
+                    use std::net::ToSocketAddrs;
+                    let Ok(addresses) = name.to_socket_addrs() else {
+                        return "unresolved".to_owned();
+                    };
+                    let addresses: Vec<_> = addresses.collect();
+                    match std::net::TcpStream::connect(&addresses[..]) {
+                        Ok(_) => "connected".to_owned(),
+                        Err(_) => "no connection".to_owned(),
+                    }
+                });
+            }
             // Each chunk waits on a timer after the handler has returned.
             route.get("/stream", || async {
                 Streamed::channel(|sender| async move {
