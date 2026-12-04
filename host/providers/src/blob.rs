@@ -41,6 +41,8 @@ impl std::fmt::Debug for Disk {
 /// An S3 bucket, and the client that reaches it.
 pub(crate) struct S3 {
     pub(crate) bucket: String,
+    /// The endpoint, or none for AWS's: with the bucket, what makes two disks one.
+    pub(crate) endpoint: Option<String>,
     pub(crate) client: aws_sdk_s3::Client,
 }
 
@@ -124,6 +126,34 @@ impl Disk {
                 mutating(deadline, move || directory_delete(&root, &key, deadline)).await
             }
             Self::S3(s3) => sent(deadline, s3.delete(key)).await,
+        }
+    }
+
+    /// Whether `key` here and `other_key` on `other` are one object, so writing one replaces the
+    /// other: one file, through a link or two disks on one directory, or one key in one bucket.
+    pub(crate) async fn same_object(
+        &self,
+        key: String,
+        other: &Self,
+        other_key: String,
+        deadline: Option<Instant>,
+    ) -> Result<bool, Error> {
+        check_key(&key)?;
+        check_key(&other_key)?;
+        match (self, other) {
+            (Self::Directory(root), Self::Directory(other_root)) => {
+                let (root, other_root) = (Arc::clone(root), Arc::clone(other_root));
+                blocking(deadline, move || {
+                    let here = confined(&root, &key)?;
+                    let there = confined(&other_root, &other_key)?;
+                    Ok(one_file(&here, &there))
+                })
+                .await
+            }
+            (Self::S3(here), Self::S3(there)) => Ok(here.bucket == there.bucket
+                && here.endpoint == there.endpoint
+                && key == other_key),
+            _ => Ok(false),
         }
     }
 
@@ -252,6 +282,35 @@ fn confined(root: &Path, key: &str) -> Result<PathBuf, Error> {
         }
     }
     Ok(path)
+}
+
+/// Whether two paths are one file: hard links to it, or paths that resolve to it through links. A
+/// path with nothing there yet is compared by where it resolves to.
+fn one_file(here: &Path, there: &Path) -> bool {
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(here), std::fs::metadata(there)) {
+        use std::os::unix::fs::MetadataExt;
+        return a.dev() == b.dev() && a.ino() == b.ino();
+    }
+    resolved(here) == resolved(there)
+}
+
+/// `path` with its nearest existing ancestor resolved through links, and the rest appended.
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut nearest = path;
+    loop {
+        if let Ok(real) = nearest.canonicalize() {
+            return rest.iter().rev().fold(real, |real, part| real.join(part));
+        }
+        match (nearest.parent(), nearest.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                nearest = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
 }
 
 /// Removes the empty directories from `directory` up to, not including, `stop`.
@@ -878,6 +937,36 @@ mod tests {
         }
         assert!(disk.get("report".into(), None).await.unwrap().is_some());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_object_is_recognized_through_links_and_other_disks() {
+        let (elsewhere, elsewhere_root) = disk("same-object-elsewhere");
+        let (disk, root) = disk("same-object");
+        disk.put("real/file.txt".into(), b"safe".to_vec(), None, None)
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        std::fs::hard_link(root.join("real/file.txt"), root.join("hardlink")).unwrap();
+        let other = Disk::Directory(Arc::new(root.clone()));
+        let same = |key: &'static str, on: &Disk, other_key: &'static str| {
+            let on = on.clone();
+            let disk = disk.clone();
+            async move {
+                disk.same_object(key.into(), &on, other_key.into(), None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(same("real/file.txt", &other, "real/file.txt").await);
+        assert!(same("real/file.txt", &disk, "alias/file.txt").await);
+        assert!(same("real/file.txt", &disk, "hardlink").await);
+        assert!(same("real/new.txt", &disk, "alias/new.txt").await);
+        assert!(!same("real/file.txt", &disk, "real/copy.txt").await);
+        assert!(!same("real/file.txt", &elsewhere, "real/file.txt").await);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(elsewhere_root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

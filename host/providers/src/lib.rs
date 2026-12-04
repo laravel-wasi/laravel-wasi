@@ -219,11 +219,13 @@ impl Providers {
             ))
             .credentials_provider(credentials)
             .force_path_style(config.path_style);
-        if let Some(endpoint) = config.endpoint {
+        let endpoint_url = config.endpoint;
+        if let Some(endpoint) = &endpoint_url {
             builder = builder.endpoint_url(endpoint);
         }
         let s3 = blob::S3 {
             bucket: config.bucket,
+            endpoint: endpoint_url,
             client: aws_sdk_s3::Client::from_conf(builder.build()),
         };
         self.disks
@@ -641,6 +643,20 @@ impl store::HostDisk for ProvidersCtx<'_> {
         key: String,
     ) -> wasmtime::Result<Result<(), store::Error>> {
         Ok(self.disk(&disk)?.delete(key, self.deadline).await)
+    }
+
+    async fn same_object(
+        &mut self,
+        disk: Resource<BlobDisk>,
+        key: String,
+        other: Resource<BlobDisk>,
+        other_key: String,
+    ) -> wasmtime::Result<Result<bool, store::Error>> {
+        let other = self.disk(&other)?;
+        Ok(self
+            .disk(&disk)?
+            .same_object(key, &other, other_key, self.deadline)
+            .await)
     }
 
     async fn list(
