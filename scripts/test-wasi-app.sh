@@ -258,6 +258,8 @@ endpoint = "${MINIO_ENDPOINT}"
 path_style = true
 access_key_env = "MINIO_ACCESS_KEY"
 secret_key_env = "MINIO_SECRET_KEY"
+# MinIO ignores `If-Match` on deletes, so a move's source is deleted after a `head`.
+conditional_delete = "best-effort"
 TOML
 done
 files="${local_manifest}/.laravel/storage/uploads"
