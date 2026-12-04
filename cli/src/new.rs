@@ -145,8 +145,9 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
                  watch = [\"src\", \"resources\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
                  [variables]\n\
                  APP_NAME = \"{bin_name}\"\n\
-                 APP_ENV = {{ env = \"APP_ENV\", default = \"local\" }}\n\
-                 APP_DEBUG = {{ env = \"APP_DEBUG\", default = \"true\" }}\n\
+                 # Safe when unset, as on a deployment; `.env` sets them for development.\n\
+                 APP_ENV = {{ env = \"APP_ENV\", default = \"production\" }}\n\
+                 APP_DEBUG = {{ env = \"APP_DEBUG\", default = \"false\" }}\n\
                  APP_KEY = {{ env = \"APP_KEY\", secret = true }}\n\n\
                  [limits]\n\
                  max_memory_mb = 256\n\
@@ -155,11 +156,11 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
         ),
         (
             ".env",
-            format!("APP_KEY={app_key}\n"),
+            format!("APP_KEY={app_key}\nAPP_ENV=local\nAPP_DEBUG=true\n"),
         ),
         (
             ".env.example",
-            "APP_KEY=\n".to_owned(),
+            "APP_KEY=\nAPP_ENV=local\nAPP_DEBUG=true\n".to_owned(),
         ),
         (
             ".gitignore",

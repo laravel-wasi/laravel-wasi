@@ -10,6 +10,9 @@ directory = "../public"
 
 [vars]
 APP_NAME = "Laravel WASI Starter"
-APP_ENV = "local"
+# What `wrangler deploy` ships. For `wrangler dev`, set `APP_ENV=local` in `.dev.vars`: only `local`
+# and `testing` seed the demo login.
+APP_ENV = "production"
+APP_DEBUG = "false"
 LOG_FORMAT = "json"
 # Configure APP_KEY as a secret (`wrangler secret put APP_KEY`) or in `.dev.vars` for local dev.

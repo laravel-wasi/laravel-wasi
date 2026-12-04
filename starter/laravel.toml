@@ -14,8 +14,10 @@ url_env = "DATABASE_URL"
 
 [variables]
 APP_NAME = "Laravel WASI Starter"
-APP_ENV = { env = "APP_ENV", default = "local" }
-APP_DEBUG = { env = "APP_DEBUG", default = "true" }
+# Safe when unset, as on a deployment that forgets them. For development, set `APP_ENV=local` and
+# `APP_DEBUG=true` in `.env`: only `local` and `testing` seed the demo login.
+APP_ENV = { env = "APP_ENV", default = "production" }
+APP_DEBUG = { env = "APP_DEBUG", default = "false" }
 APP_KEY = { env = "APP_KEY", secret = true }
 SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
 DATABASE_URL = { env = "DATABASE_URL", secret = true }

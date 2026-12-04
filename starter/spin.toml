@@ -15,6 +15,8 @@ files = [{ source = "public/build", destination = "/build" }]
 
 [component.app.environment]
 APP_NAME = "Laravel WASI Starter"
-APP_ENV = "local"
-APP_DEBUG = "true"
+# What `spin deploy` ships. For `spin up`, pass `--env APP_ENV=local --env APP_DEBUG=true`: only
+# `local` and `testing` seed the demo login.
+APP_ENV = "production"
+APP_DEBUG = "false"
 SESSION_DRIVER = "database"
