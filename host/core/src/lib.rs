@@ -62,6 +62,7 @@ use wasmtime_wasi_http::{ErrorResponse, WasiBody, WasiHttpCtx, WasiHttpCtxView, 
 /// The header the host reports the client's address in, as `ip:port`.
 pub const CLIENT_ADDR_HEADER: &str = "laravel-client-addr";
 
+pub mod console;
 mod manifest;
 mod outbound;
 pub use laravel_wasi_host_providers::Providers;

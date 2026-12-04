@@ -52,7 +52,7 @@ host_setup() {
     local site="${BASE%/api}" output
     expect "an unsigned request to the console bridge is refused" "401" -o /dev/null -w '%{http_code}' \
         -H "Content-Type: application/json" -d '{"argv":["migrate"]}' "${site}/__laravel/console"
-    output="$(console "${site}" "base64:$(printf 'B%.0s' {1..43})=" route:list 2>&1 || true)"
+    output="$(console "${site}" "base64:$(printf 'B%.0s' {1..42})A=" route:list 2>&1 || true)"
     [[ "${output}" == *"answered 401"* ]] || fail "a request signed with another key: ${output}"
     echo "ok   a request signed with another key is refused"
 
@@ -161,6 +161,18 @@ unlisted=$!
 trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}"; stop_postgres; stop_minio' EXIT
 host_arguments=(--manifest "${ROOT_DIR}/tests/wasi-app/laravel.toml" --listen "127.0.0.1:${PORT}")
 run_under "the laravel-wasi host" "127.0.0.1" "" "${laravel_host}" "${host_arguments[@]}"
+
+# `console` without `--url` runs the command in a host of its own, with the manifest's guest
+# environment and key.
+in_process=(console --manifest "${ROOT_DIR}/tests/wasi-app/laravel.toml" --)
+output="$("${laravel_host}" "${in_process[@]}" migrate:status 2>&1)" || fail "console migrate:status: ${output}"
+[[ "${output}" == *"create_users_table"* ]] || fail "console migrate:status doesn't list the migration: ${output}"
+echo "ok   laravel-wasi-host console runs a command in its own host"
+output="$("${laravel_host}" "${in_process[@]}" route:list 2>&1)" || fail "console route:list: ${output}"
+[[ "${output}" == *"/register"* ]] || fail "console route:list misses routes: ${output}"
+echo "ok   and prints what the command printed"
+"${laravel_host}" "${in_process[@]}" no:such-command >/dev/null 2>&1 && fail "console: an unknown command exited with 0"
+echo "ok   and exits with the command's exit code"
 
 # Its limits: an instance lives for three requests, a request for three seconds, in 256 MiB.
 host="the laravel-wasi host, with limits"

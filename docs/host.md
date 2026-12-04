@@ -144,6 +144,33 @@ conditional_delete = "enforced"  # optional: "enforced" or "best-effort"; probed
 `scripts/test-platform-host.sh` runs the platform adapter contract suite, built for Spin, under
 the host.
 
+## Commands
+
+A guest has no command line, so its commands run over its signed console bridge,
+`POST /__laravel/console` ([contracts](contracts.md), sections 2.1 and 3):
+
+```sh
+laravel-wasi-host console --manifest ./laravel.toml -- migrate --force
+laravel-wasi-host console --manifest ./laravel.toml -- db:seed --force
+laravel-wasi-host console --manifest ./laravel.toml -- route:list
+```
+
+The host loads the component with the manifest's guest environment, providers and outbound hosts,
+signs the request with the guest's `LARAVEL_WASI_INTERNAL_KEY` or, without it, a key derived from
+`APP_KEY`, and answers it in the same process; nothing listens on a port. It prints the command's
+output and exits with its exit code. Commands run without prompts, so one that asks for
+confirmation needs `--force`.
+
+`--url` sends the request to a component that is already served, under `spin up`, `wasmtime serve`
+or another host, over plain `http://`; the key still comes from the manifest or `--env`:
+
+```sh
+laravel-wasi-host console --url http://127.0.0.1:3000 --env APP_KEY=base64:... -- migrate --force
+```
+
+The bridge refuses a request whose clock is more than a minute off the guest's, and records each
+request's nonce in the guest's default database, so it needs one.
+
 ## Outbound hosts
 
 `[outbound].allowed_hosts` lists what the guest may reach, as `scheme://host[:port]`. Without

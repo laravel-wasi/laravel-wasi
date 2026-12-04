@@ -2,11 +2,16 @@
 # Runs a command of a served application over the console bridge, `POST /__laravel/console`, signing
 # the request as `docs/contracts.md` section 3 specifies.
 #
-# `console <site> <app key> argument...` prints the command's output, and returns its exit code. With
-# `CONSOLE_REPLAY` set, it sends the request a second time and reports what the bridge answered.
+# `console <site> <app key> argument...` prints the command's output, and returns its exit code. It
+# signs with `laravel-wasi-host console` when `laravel_host` names that binary. With `CONSOLE_REPLAY`
+# set, it signs here, sends the request a second time and reports what the bridge answered.
 console() {
     local site="$1" key="$2"
     shift 2
+    if [[ -n "${laravel_host:-}" && -z "${CONSOLE_REPLAY:-}" ]]; then
+        "${laravel_host}" console --url "${site}" --env "APP_KEY=${key}" -- "$@"
+        return
+    fi
     python3 - "${site}" "${key}" "$@" <<'PYTHON'
 import base64, hashlib, hmac, json, os, secrets, sys, time, urllib.error, urllib.request
 

@@ -1,15 +1,23 @@
-//! Serves a `wasi:http` component with the laravel-wasi host. The `laravel-wasi` command line (task
-//! E5) will wrap this; until then it is how the host is run.
+//! Serves a `wasi:http` component with the laravel-wasi host, or runs one of its application's commands
+//! in it. The `laravel-wasi` command line (task E5) will wrap this; until then it is how the host is
+//! run.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use laravel_wasi_host_core::{Host, ManifestConfig, Options, shutdown_signal};
+use laravel_wasi_host_core::{Host, ManifestConfig, Options, console, shutdown_signal};
 
 const USAGE: &str = "\
 Usage: laravel-wasi-host [component.wasm] [options]
+       laravel-wasi-host console [component.wasm] [options] [--url <site>] -- <command> [arguments]
+
+`console` runs one of the application's commands, such as `migrate --force`, `db:seed --force` or
+`route:list`, in the component over its signed console bridge, and exits with the command's exit
+code. The request is signed with the guest's `LARAVEL_WASI_INTERNAL_KEY` or `APP_KEY`. Without
+`--url`, the component runs in this process; with it, the request goes to the component served at
+that http:// address, under `spin up` or `wasmtime serve` for instance.
 
 Options:
   --manifest <path>             Load laravel.toml (may supply app.component)
@@ -24,7 +32,7 @@ Options:
   --shutdown-timeout <seconds>  How long requests in flight get to finish on shutdown [default: 30]";
 
 struct Arguments {
-    component: PathBuf,
+    component: Option<PathBuf>,
     listen: SocketAddr,
     options: Options,
 }
@@ -111,11 +119,62 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, Strin
         options.limits.concurrent_requests = concurrency;
     }
     Ok(Arguments {
-        component: component
-            .ok_or("provide a component path or set app.component in the manifest")?,
+        component,
         listen,
         options,
     })
+}
+
+const NO_COMPONENT: &str = "provide a component path or set app.component in the manifest";
+
+/// What `console` was asked for: where the command runs, and the command.
+struct Command {
+    arguments: Arguments,
+    site: Option<String>,
+    argv: Vec<String>,
+}
+
+fn parse_console(arguments: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut options = Vec::new();
+    let mut site = None;
+    let mut arguments = arguments.into_iter();
+    let mut argv = None;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--" => {
+                argv = Some(arguments.by_ref().collect::<Vec<_>>());
+                break;
+            }
+            "--url" => site = Some(arguments.next().ok_or("`--url` needs a value")?),
+            _ => options.push(argument),
+        }
+    }
+    let argv = argv
+        .filter(|argv| !argv.is_empty())
+        .ok_or("name the command after `--`, as in `console -- route:list`")?;
+    let arguments = parse(options.into_iter())?;
+    if site.is_none() && arguments.component.is_none() {
+        return Err(NO_COMPONENT.to_owned());
+    }
+    Ok(Command {
+        arguments,
+        site,
+        argv,
+    })
+}
+
+async fn run_console(command: Command) -> wasmtime::Result<console::Outcome> {
+    match (command.site, command.arguments.component) {
+        (Some(site), _) => {
+            let key = console::signing_key(&command.arguments.options.env)?;
+            console::run_at(&site, &key, &command.argv).await
+        }
+        (None, Some(component)) => {
+            let host = Host::load(&component, command.arguments.options)?;
+            console::run(&host, &command.argv).await
+        }
+        (None, None) => unreachable!("parse_console requires a component without `--url`"),
+    }
 }
 
 #[tokio::main]
@@ -128,7 +187,33 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let arguments = match parse(std::env::args().skip(1)) {
+    let mut given = std::env::args().skip(1).peekable();
+    if given.peek().map(String::as_str) == Some("console") {
+        let command = match parse_console(given.skip(1)) {
+            Ok(command) => command,
+            Err(problem) if problem.is_empty() => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            Err(problem) => {
+                eprintln!("error: {problem}\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        return match run_console(command).await {
+            Ok(outcome) => {
+                print!("{}", outcome.stdout);
+                eprint!("{}", outcome.stderr);
+                // An exit code outside 0..=255 is reported as a failure.
+                u8::try_from(outcome.exit_code).map_or(ExitCode::FAILURE, ExitCode::from)
+            }
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let arguments = match parse(given) {
         Ok(arguments) => arguments,
         Err(problem) if problem.is_empty() => {
             println!("{USAGE}");
@@ -140,12 +225,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    let Some(component) = arguments.component else {
+        eprintln!("error: {NO_COMPONENT}\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
     let served = async {
-        let host = Host::load(&arguments.component, arguments.options)?;
+        let host = Host::load(&component, arguments.options)?;
         let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
         eprintln!(
             "Serving {} on http://{}",
-            arguments.component.display(),
+            component.display(),
             listener.local_addr()?
         );
         host.serve(listener, shutdown_signal()).await
@@ -188,7 +277,10 @@ mod tests {
             .map(str::to_owned),
         )
         .expect("fixture manifest loads");
-        assert_eq!(arguments.component, Path::new("explicit.wasm"));
+        assert_eq!(
+            arguments.component.as_deref(),
+            Some(Path::new("explicit.wasm"))
+        );
         assert_eq!(arguments.options.limits.memory, 64 * 1024 * 1024);
         assert_eq!(arguments.options.limits.request, Duration::from_secs(3));
         assert_eq!(arguments.options.limits.max_body, Some(98_304));
@@ -204,5 +296,45 @@ mod tests {
                 .env
                 .contains(&("DATABASE_URL".into(), "test-url".into()))
         );
+    }
+
+    #[test]
+    fn console_takes_the_command_after_the_options() {
+        let command = parse_console(
+            ["app.wasm", "--env", "APP_KEY=k", "--", "migrate", "--force"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(command.argv, ["migrate", "--force"]);
+        assert_eq!(
+            command.arguments.component.as_deref(),
+            Some(Path::new("app.wasm"))
+        );
+        assert!(command.site.is_none());
+
+        let remote = parse_console(
+            [
+                "--url",
+                "http://127.0.0.1:3000",
+                "--env",
+                "APP_KEY=k",
+                "--",
+                "route:list",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(remote.site.as_deref(), Some("http://127.0.0.1:3000"));
+
+        let missing = |arguments: &[&str]| {
+            parse_console(arguments.iter().map(|argument| (*argument).to_owned()))
+                .err()
+                .unwrap()
+        };
+        assert!(missing(&["app.wasm"]).contains("after `--`"));
+        assert!(missing(&["app.wasm", "--"]).contains("after `--`"));
+        assert!(missing(&["--", "route:list"]).contains("component path"));
     }
 }
