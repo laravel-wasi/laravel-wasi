@@ -82,6 +82,22 @@ pub struct S3Config {
     pub secret_key: String,
     /// A session token, for temporary credentials.
     pub session_token: Option<String>,
+    /// How the endpoint treats `If-Match` on deletes.
+    pub conditional_delete: ConditionalDelete,
+}
+
+/// How an S3 disk deletes an object only if it is still the version a guest was shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConditionalDelete {
+    /// Found out on the first conditional delete, by a probe object under `.laravel-wasi/`. An
+    /// endpoint found to ignore `If-Match` refuses conditional deletes.
+    #[default]
+    Probe,
+    /// The endpoint enforces `If-Match` on deletes.
+    Enforced,
+    /// The endpoint ignores it: a `head` comes before an unconditional delete, so a write landing
+    /// between the two is lost.
+    BestEffort,
 }
 
 impl std::fmt::Debug for S3Config {
@@ -91,6 +107,7 @@ impl std::fmt::Debug for S3Config {
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
             .field("path_style", &self.path_style)
+            .field("conditional_delete", &self.conditional_delete)
             .finish_non_exhaustive()
     }
 }
@@ -205,6 +222,7 @@ impl Providers {
             None,
             "laravel.toml",
         );
+        let region = config.region.unwrap_or_else(|| "us-east-1".to_owned());
         let mut builder = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .http_client(
@@ -214,19 +232,27 @@ impl Providers {
                     ))
                     .build_https(),
             )
-            .region(aws_sdk_s3::config::Region::new(
-                config.region.unwrap_or_else(|| "us-east-1".to_owned()),
-            ))
+            .region(aws_sdk_s3::config::Region::new(region.clone()))
             .credentials_provider(credentials)
             .force_path_style(config.path_style);
         let endpoint_url = config.endpoint;
         if let Some(endpoint) = &endpoint_url {
             builder = builder.endpoint_url(endpoint);
         }
+        if config.conditional_delete == ConditionalDelete::BestEffort {
+            tracing::warn!(
+                disk = name,
+                "conditional deletes on this S3 disk are best-effort: a move can delete a write that \
+                 replaced its source while it ran"
+            );
+        }
         let s3 = blob::S3 {
+            disk: name.to_owned(),
             bucket: config.bucket,
+            region,
             endpoint: endpoint_url,
-            conditional_deletes: tokio::sync::OnceCell::new(),
+            conditional_delete: config.conditional_delete,
+            honours_if_match: tokio::sync::OnceCell::new(),
             client: aws_sdk_s3::Client::from_conf(builder.build()),
         };
         self.disks
