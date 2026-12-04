@@ -15,6 +15,7 @@ Options:
   --path <dir>              Parent directory to create <name> in [default: .]
   --framework-path <path>   Point Cargo.toml at a local laravel-wasi/rust-framework checkout
   --force                   Overwrite files if the target directory already exists
+                            (an existing .env, and its APP_KEY, is kept)
   -h, --help                Show this help";
 
 /// Options for scaffolding a new project.
@@ -60,6 +61,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let name = name.ok_or_else(|| format!("missing project name\n\n{USAGE}"))?;
+    let kept_dotenv = parent_dir.join(&name).join(".env").exists();
     let dir = scaffold(&NewOptions {
         name,
         parent_dir,
@@ -68,6 +70,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     })?;
 
     println!("Created Laravel-WASI application in {}", dir.display());
+    if kept_dotenv {
+        println!(
+            "Kept the existing {} and its APP_KEY, so what it encrypted stays readable",
+            dir.join(".env").display()
+        );
+    }
     println!();
     println!("Next steps:");
     println!("  cd {}", dir.display());
@@ -309,6 +317,13 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
 
     for (rel, content) in files {
         let full = dir.join(rel);
+        if rel == ".env" {
+            // Replacing it would replace the key, and lose what the old one encrypted.
+            if !full.exists() {
+                write_secret_file(&full, &content)?;
+            }
+            continue;
+        }
         write_new_file(&full, &content)?;
     }
 
@@ -350,6 +365,24 @@ fn write_new_file(path: &Path, content: &str) -> Result<(), String> {
             .map_err(|e| format!("couldn't create `{}`: {e}", parent.display()))?;
     }
     fs::write(path, content).map_err(|e| format!("couldn't write `{}`: {e}", path.display()))
+}
+
+/// Creates a file only its owner can read, on Unix.
+fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("couldn't create `{}`: {e}", parent.display()))?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|e| format!("couldn't write `{}`: {e}", path.display()))
 }
 
 #[cfg(test)]

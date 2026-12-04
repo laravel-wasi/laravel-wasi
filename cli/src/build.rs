@@ -203,6 +203,13 @@ pub struct CommandSpec {
 /// Computes the command, arguments, and environment overrides for executing `plan`.
 pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
     if let Some(custom) = &plan.custom_command {
+        if plan.features.is_some() {
+            return Err(
+                "`--features` can't be passed to the custom `build.command` in laravel.toml; \
+                 enable the features in that command instead"
+                    .to_owned(),
+            );
+        }
         return Ok(CommandSpec {
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), custom.clone()],
@@ -253,6 +260,11 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
             match plan.profile {
                 BuildProfile::Release => args.push("--release".to_owned()),
                 BuildProfile::Dev => args.push("--dev".to_owned()),
+            }
+            // worker-build passes what follows its own options to `cargo build`.
+            if let Some(features) = &plan.features {
+                args.push("--features".to_owned());
+                args.push(features.clone());
             }
             let rustflags = append_rustflag(
                 std::env::var("RUSTFLAGS").ok().as_deref(),

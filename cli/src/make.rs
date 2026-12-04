@@ -235,6 +235,9 @@ fn make_migration(
     if snake.is_empty() {
         return Err("migration name must contain at least one letter or digit".into());
     }
+    if let Some(table) = create_table {
+        validate_table_name(table)?;
+    }
     let table = create_table.map(ToOwned::to_owned).or_else(|| {
         snake
             .strip_prefix("create_")
@@ -351,7 +354,10 @@ fn make_command(
     let pascal = to_pascal_case(raw_name)?;
     let fn_name = to_snake_case(&pascal);
     let sig = match signature {
-        Some(s) => s.to_owned(),
+        Some(s) => {
+            validate_signature(s)?;
+            s.to_owned()
+        }
         None => format!("app:{}", fn_name.replace('_', "-")),
     };
     let content = format!(
@@ -364,6 +370,41 @@ fn make_command(
     let path = root.join("src/console").join(format!("{fn_name}.rs"));
     write_file(&path, &content, force)?;
     Ok(path)
+}
+
+/// The generated migration writes the name into a string literal, so it must be an identifier.
+fn validate_table_name(table: &str) -> Result<(), String> {
+    let mut chars = table.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{table}` is not a table name: use ASCII letters, digits, and `_`, not starting with a digit"
+        ))
+    }
+}
+
+/// A command name as typed after `laravel-wasi console --`: `:`-separated words of ASCII letters,
+/// digits, `-`, and `_`, such as `stats:sync`.
+fn validate_signature(signature: &str) -> Result<(), String> {
+    let valid = !signature.starts_with('-')
+        && signature.split(':').all(|word| {
+            !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{signature}` is not a command name: use `:`-separated words of ASCII letters, digits, `-`, and `_`, such as `stats:sync`"
+        ))
+    }
 }
 
 fn write_file(path: &Path, content: &str, force: bool) -> Result<(), String> {
@@ -478,7 +519,33 @@ fn migration_timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_table_name, to_pascal_case, to_snake_case};
+    use super::{
+        model_table_name, to_pascal_case, to_snake_case, validate_signature, validate_table_name,
+    };
+
+    #[test]
+    fn values_written_into_string_literals_are_validated() {
+        for table in ["posts", "blog_posts", "_audit", "v2_users"] {
+            assert!(validate_table_name(table).is_ok(), "{table}");
+        }
+        for table in ["", "2fa", "posts\"", "a\\b", "my-table", "schema.table"] {
+            assert!(validate_table_name(table).is_err(), "{table}");
+        }
+        for signature in ["inspire", "stats:sync", "app:sync-stats", "queue:work_2"] {
+            assert!(validate_signature(signature).is_ok(), "{signature}");
+        }
+        for signature in [
+            "",
+            "-x",
+            "a::b",
+            "stats:",
+            "say \"hi\"",
+            "back\\slash",
+            "two words",
+        ] {
+            assert!(validate_signature(signature).is_err(), "{signature}");
+        }
+    }
 
     #[test]
     fn case_conversions() {

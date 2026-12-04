@@ -48,8 +48,37 @@ fn new_scaffolds_valid_manifest_and_layout() {
     assert!(dotenv.starts_with("APP_KEY=base64:"));
     assert!(project.join(".env.example").is_file());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(project.join(".env"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            ".env holds APP_KEY and is the owner's only"
+        );
+    }
+
     let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap();
     assert!(cargo.contains("path = \"/tmp/framework\""));
+
+    // `--force` rewrites the scaffold but keeps the key, and what it encrypted.
+    fs::write(project.join("Cargo.toml"), "edited").unwrap();
+    new::scaffold(&new::NewOptions {
+        name: "demo-app".into(),
+        parent_dir: parent.clone(),
+        framework_path: Some(PathBuf::from("/tmp/framework")),
+        force: true,
+    })
+    .unwrap();
+    assert_ne!(
+        fs::read_to_string(project.join("Cargo.toml")).unwrap(),
+        "edited"
+    );
+    assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), dotenv);
 
     let _ = fs::remove_dir_all(&parent);
 }
@@ -256,6 +285,27 @@ fn build_plan_builds_correct_command_specs() {
     let spec = build::build_command_spec(&native).unwrap();
     assert_eq!(spec.program, "cargo");
     assert_eq!(spec.args, vec!["build", "--release"]);
+
+    // Features reach every target's build, or are refused: never dropped.
+    let features = Some("extra".to_owned());
+    for target in [TargetKind::Wasi, TargetKind::Workers, TargetKind::Native] {
+        let plan =
+            build::resolve_plan(Some(&manifest), Some(target), None, features.clone()).unwrap();
+        let spec = build::build_command_spec(&plan).unwrap();
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["--features", "extra"]),
+            "{target:?}: {:?}",
+            spec.args
+        );
+    }
+    let mut custom = build::resolve_plan(Some(&manifest), None, None, features).unwrap();
+    custom.custom_command = Some("make component".into());
+    let refused = build::build_command_spec(&custom).unwrap_err();
+    assert!(refused.contains("`--features`"), "{refused}");
+    custom.features = None;
+    assert_eq!(build::build_command_spec(&custom).unwrap().program, "sh");
 
     let _ = fs::remove_dir_all(&dir);
 }
