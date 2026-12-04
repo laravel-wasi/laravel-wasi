@@ -24,7 +24,8 @@ pub struct ManifestConfig {
 
 impl ManifestConfig {
     /// Loads a manifest and resolves its bindings. Explicit guest environment overrides take
-    /// precedence over manifest variables. Only named host environment variables are read.
+    /// precedence over manifest variables. Only named host environment variables are read, from
+    /// this process's environment.
     ///
     /// # Errors
     ///
@@ -33,10 +34,24 @@ impl ManifestConfig {
         path: impl AsRef<Path>,
         env_overrides: &[(String, String)],
     ) -> wasmtime::Result<Self> {
+        Self::from_file_with_env(path, env_overrides, |name| std::env::var(name))
+    }
+
+    /// As [`ManifestConfig::from_file`], reading host environment variables with `read_env`, such
+    /// as one that falls back to a project's `.env`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ManifestConfig::from_file`].
+    pub fn from_file_with_env(
+        path: impl AsRef<Path>,
+        env_overrides: &[(String, String)],
+        read_env: impl Fn(&str) -> Result<String, VarError>,
+    ) -> wasmtime::Result<Self> {
         let path = path.as_ref();
         let input = std::fs::read_to_string(path)
             .with_context(|| format!("couldn't read manifest `{}`", path.display()))?;
-        Self::resolve(path, &input, env_overrides, |name| std::env::var(name))
+        Self::resolve(path, &input, env_overrides, read_env)
             .with_context(|| format!("manifest `{}`", path.display()))
     }
 

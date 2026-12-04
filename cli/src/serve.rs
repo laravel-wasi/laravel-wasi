@@ -7,12 +7,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use laravel_wasi_host_core::{Host, ManifestConfig, shutdown_signal};
+use laravel_wasi_host_core::{Host, shutdown_signal};
 use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::build::{self, BuildPlan};
+use crate::project_env::ProjectEnv;
 use crate::{find_manifest, parse_env_arg};
 
 const USAGE: &str = "\
@@ -20,6 +21,8 @@ Usage: laravel-wasi serve [options]
 
 Builds the WASI component (unless --no-build) and serves it with the embedded
 laravel-wasi host. Watches [build].watch paths for changes and reloads.
+Manifest variables read their host sources from this process's environment,
+then from the .env file beside laravel.toml; other .env entries reach the guest.
 
 Options:
   --manifest <path>           Path to laravel.toml [default: ./laravel.toml]
@@ -81,21 +84,11 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     }
 
     let manifest_path = find_manifest(manifest_override.as_deref())?;
-    let plan = build::resolve_plan(
-        Some(&manifest_path),
-        Some(TargetKind::Wasi),
-        profile_override,
+    let overrides = PlanOverrides {
+        profile: profile_override,
         features,
-    )?;
-
-    let mut effective_env = load_dotenv(&plan.project_dir);
-    for (k, v) in env {
-        if let Some(existing) = effective_env.iter_mut().find(|(ek, _)| ek == &k) {
-            existing.1 = v;
-        } else {
-            effective_env.push((k, v));
-        }
-    }
+    };
+    let plan = overrides.plan(&manifest_path)?;
 
     if initial_build {
         println!("Building WASI component...");
@@ -103,13 +96,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     }
 
     if !watch_enabled {
-        let host = load_host(
-            &manifest_path,
-            &plan,
-            &effective_env,
-            network,
-            initial_build,
-        )?;
+        let host = load_host(&manifest_path, &plan, &env, network, initial_build)?;
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|e| format!("couldn't bind `{listen}`: {e}"))?;
@@ -125,18 +112,39 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 
     serve_with_watch(
         &manifest_path,
-        &plan,
+        &overrides,
+        plan,
         listen,
-        &effective_env,
+        &env,
         network,
         initial_build,
     )
     .await
 }
 
+/// The build options given on the command line. Each rebuild applies them to the manifest as it is
+/// then, so an edited `app.component` or `[build]` is picked up.
+#[derive(Debug, Clone)]
+struct PlanOverrides {
+    profile: Option<BuildProfile>,
+    features: Option<String>,
+}
+
+impl PlanOverrides {
+    fn plan(&self, manifest_path: &Path) -> Result<BuildPlan, String> {
+        build::resolve_plan(
+            Some(manifest_path),
+            Some(TargetKind::Wasi),
+            self.profile,
+            self.features.clone(),
+        )
+    }
+}
+
 async fn serve_with_watch(
     manifest_path: &Path,
-    plan: &BuildPlan,
+    overrides: &PlanOverrides,
+    mut plan: BuildPlan,
     listen: SocketAddr,
     env: &[(String, String)],
     network: bool,
@@ -156,7 +164,7 @@ async fn serve_with_watch(
             return Ok(());
         }
 
-        let host = match load_host(manifest_path, plan, env, network, built_artifact) {
+        let host = match load_host(manifest_path, &plan, env, network, built_artifact) {
             Ok(h) => h,
             Err(err) => {
                 eprintln!("laravel-wasi serve: {err}");
@@ -164,8 +172,9 @@ async fn serve_with_watch(
                 if !wait_for_change(&watch_paths, &mut last_snapshot, &mut shutdown_rx).await {
                     return Ok(());
                 }
-                if let Err(err) = rebuild(plan).await {
-                    eprintln!("laravel-wasi serve: rebuild failed: {err}");
+                match rebuild(manifest_path, overrides, &mut plan).await {
+                    Ok(()) => built_artifact = true,
+                    Err(err) => eprintln!("laravel-wasi serve: rebuild failed: {err}"),
                 }
                 continue;
             }
@@ -216,13 +225,13 @@ async fn serve_with_watch(
         }
 
         println!("Change detected, rebuilding...");
-        if let Err(err) = rebuild(plan).await {
+        if let Err(err) = rebuild(manifest_path, overrides, &mut plan).await {
             eprintln!("laravel-wasi serve: rebuild failed: {err}");
             eprintln!("Waiting for next change...");
             if !wait_for_change(&watch_paths, &mut last_snapshot, &mut shutdown_rx).await {
                 return Ok(());
             }
-            if rebuild(plan).await.is_ok() {
+            if rebuild(manifest_path, overrides, &mut plan).await.is_ok() {
                 built_artifact = true;
             }
         } else {
@@ -231,7 +240,13 @@ async fn serve_with_watch(
     }
 }
 
-async fn rebuild(plan: &BuildPlan) -> Result<(), String> {
+/// Resolves the plan again from the manifest as it is now, then builds it.
+async fn rebuild(
+    manifest_path: &Path,
+    overrides: &PlanOverrides,
+    plan: &mut BuildPlan,
+) -> Result<(), String> {
+    *plan = overrides.plan(manifest_path)?;
     let plan = plan.clone();
     tokio::task::spawn_blocking(move || build::execute(&plan).map(|_| ()))
         .await
@@ -245,51 +260,32 @@ fn load_host(
     network: bool,
     use_built_artifact: bool,
 ) -> Result<Host, String> {
-    let mut config = ManifestConfig::from_file(manifest_path, env).map_err(|e| format!("{e:#}"))?;
+    let mut config = ProjectEnv::load(manifest_path).manifest_config(manifest_path, env)?;
     if network {
         config.options.network = true;
     }
-    let component = if use_built_artifact && plan.custom_command.is_none() {
-        plan.expected_artifact.clone().or(config.component)
-    } else {
-        config.component.or_else(|| plan.expected_artifact.clone())
-    }
-    .ok_or_else(|| {
-        format!(
-            "no `app.component` configured in `{}`",
-            manifest_path.display()
-        )
-    })?;
+    let component =
+        component_to_load(plan, config.component, use_built_artifact).ok_or_else(|| {
+            format!(
+                "no `app.component` configured in `{}`",
+                manifest_path.display()
+            )
+        })?;
     Host::load(&component, config.options).map_err(|e| format!("{e:#}"))
 }
 
-fn load_dotenv(project_dir: &Path) -> Vec<(String, String)> {
-    let Ok(contents) = fs::read_to_string(project_dir.join(".env")) else {
-        return Vec::new();
-    };
-    let mut vars = Vec::new();
-    for raw in contents.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty() || std::env::var_os(key).is_some() {
-            continue;
-        }
-        let val = val.trim();
-        let val = val
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(val);
-        vars.push((key.to_owned(), val.to_owned()));
+/// After a build, the plan's artifact: the manifest's `app.component` when the profile is the
+/// manifest's, or that profile's Cargo output. Otherwise, `app.component`.
+fn component_to_load(
+    plan: &BuildPlan,
+    configured: Option<PathBuf>,
+    use_built_artifact: bool,
+) -> Option<PathBuf> {
+    if use_built_artifact && plan.custom_command.is_none() {
+        plan.expected_artifact.clone().or(configured)
+    } else {
+        configured.or_else(|| plan.expected_artifact.clone())
     }
-    vars
 }
 
 fn read_watch_paths(manifest_path: &Path, project_dir: &Path) -> Vec<PathBuf> {
@@ -306,27 +302,48 @@ type Snapshot = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
 fn snapshot_tree(roots: &[PathBuf]) -> Snapshot {
     let mut out = BTreeMap::new();
     for root in roots {
-        collect_path(root, &mut out);
+        // A root is followed even when it is a link; links below it are not descended into.
+        match fs::metadata(root) {
+            Ok(meta) if meta.is_dir() => collect_dir(root, &mut out),
+            Ok(_) => collect_path(root, &mut out),
+            Err(_) => {}
+        }
     }
     out
 }
 
+fn collect_dir(dir: &Path, out: &mut Snapshot) {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(name, "target" | ".git" | ".laravel" | "node_modules") {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            collect_path(&entry.path(), out);
+        }
+    }
+}
+
+/// Records a file, or a link as itself, and walks a directory. A link to a directory isn't
+/// followed, so a link to an ancestor can't be walked again at every level; a link to a file
+/// records that file too, so editing it is noticed.
 fn collect_path(path: &Path, out: &mut Snapshot) {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.is_file() {
+    if meta.is_symlink() {
+        let linked = fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or((0, None), |target| (target.len(), target.modified().ok()));
+        out.insert(
+            path.to_path_buf(),
+            (linked.0, meta.modified().ok().max(linked.1)),
+        );
+    } else if meta.is_file() {
         out.insert(path.to_path_buf(), (meta.len(), meta.modified().ok()));
     } else if meta.is_dir() {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(name, "target" | ".git" | ".laravel" | "node_modules") {
-            return;
-        }
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                collect_path(&entry.path(), out);
-            }
-        }
+        collect_dir(path, out);
     }
 }
 
@@ -347,5 +364,92 @@ async fn wait_for_change(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-cli-serve-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn manifest(component: &str) -> String {
+        format!("[app]\nname = 'reload'\ncomponent = '{component}'\n[build]\nprofile = 'release'\n")
+    }
+
+    #[test]
+    fn a_rebuild_loads_the_component_the_manifest_names_now() {
+        let dir = temp_dir("reload");
+        let path = dir.join("laravel.toml");
+        fs::write(&path, manifest("build/first.wasm")).unwrap();
+        let default = PlanOverrides {
+            profile: None,
+            features: None,
+        };
+        let dev = PlanOverrides {
+            profile: Some(BuildProfile::Dev),
+            features: Some("extra".into()),
+        };
+        let plan = default.plan(&path).unwrap();
+        assert_eq!(
+            component_to_load(&plan, None, true),
+            Some(dir.join("build/first.wasm"))
+        );
+
+        // As `rebuild` does on a change.
+        fs::write(&path, manifest("build/second.wasm")).unwrap();
+        let plan = default.plan(&path).unwrap();
+        let dev_plan = dev.plan(&path).unwrap();
+        // The manifest's profile serves its `app.component`, as it is now.
+        assert_eq!(
+            component_to_load(&plan, None, true),
+            Some(dir.join("build/second.wasm"))
+        );
+        // Another profile serves its own Cargo output, with the overrides kept.
+        assert_eq!(
+            component_to_load(&dev_plan, None, true),
+            Some(dir.join("target/wasm32-wasip2/debug/second.wasm"))
+        );
+        assert_eq!(dev_plan.features.as_deref(), Some("extra"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_ancestor_is_recorded_but_not_walked() {
+        let dir = temp_dir("links");
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join("src/nested/lib.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("shared.rs"), "fn shared() {}").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("src/nested/up")).unwrap();
+        std::os::unix::fs::symlink(dir.join("shared.rs"), dir.join("src/shared.rs")).unwrap();
+
+        let snapshot = snapshot_tree(&[dir.join("src")]);
+        let mut paths: Vec<_> = snapshot.keys().cloned().collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                dir.join("src/nested/lib.rs"),
+                dir.join("src/nested/up"),
+                dir.join("src/shared.rs"),
+            ]
+        );
+        // A linked file is recorded with its target's size, so an edit to it is noticed.
+        assert_eq!(snapshot[&dir.join("src/shared.rs")].0, 14);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

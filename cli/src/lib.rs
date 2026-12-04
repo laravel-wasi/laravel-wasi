@@ -10,6 +10,7 @@ pub mod console;
 pub mod doctor;
 pub mod make;
 pub mod new;
+mod project_env;
 pub mod serve;
 
 const USAGE: &str = "\

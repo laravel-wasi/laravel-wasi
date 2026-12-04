@@ -3,12 +3,14 @@
 //! Wraps `laravel_wasi_host_core::console` so commands run either in-process against the
 //! compiled WASI component or remotely against a running `spin up` / `wasmtime serve` / host URL.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use laravel_wasi_host_core::{Host, ManifestConfig, RemoteConsoleConfig, console};
+use laravel_wasi_host_core::{Host, console};
 
+use crate::project_env::ProjectEnv;
 use crate::{find_manifest, parse_env_arg};
 
 const USAGE: &str = "\
@@ -17,9 +19,11 @@ Usage: laravel-wasi console [options] -- <command> [args...]
 
 Runs an application console command inside the WASI component over the signed
 POST /__laravel/console bridge and exits with the command's exit code.
+Manifest variables read their host sources from this process's environment,
+then from the .env file beside laravel.toml; other .env entries reach the guest.
 
 Options:
-  --manifest <path>           Path to laravel.toml [default: ./laravel.toml]
+  --manifest <path>           Path to laravel.toml [default: ./laravel.toml, optional with --url]
   --component <path>          Override the compiled .wasm component path
   --url <site>                Send to an already-running host (https:// or loopback http://)
   --allow-plaintext           Allow non-loopback http:// with --url
@@ -141,13 +145,22 @@ fn parse(args: &[String], shortcut: Option<&str>) -> Result<Option<ConsoleArgs>,
 
 async fn execute(args: ConsoleArgs) -> ExitCode {
     let outcome = if let Some(site) = &args.url {
-        let (env_vars, timeout) = if let Some(manifest_path) = &args.manifest {
-            match RemoteConsoleConfig::from_file(manifest_path, &args.env, |name| {
-                std::env::var(name)
-            }) {
+        // The manifest is optional here: the key may come from `--env` alone.
+        let manifest_path = match &args.manifest {
+            Some(path) => match find_manifest(Some(path)) {
+                Ok(path) => Some(path),
+                Err(msg) => {
+                    eprintln!("laravel-wasi console: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => find_manifest(None).ok(),
+        };
+        let (env_vars, timeout) = if let Some(manifest_path) = &manifest_path {
+            match ProjectEnv::load(manifest_path).remote_console_config(manifest_path, &args.env) {
                 Ok(cfg) => (cfg.env, args.request_timeout.unwrap_or(cfg.request)),
                 Err(err) => {
-                    eprintln!("laravel-wasi console: {err:#}");
+                    eprintln!("laravel-wasi console: {err}");
                     return ExitCode::FAILURE;
                 }
             }
@@ -173,13 +186,14 @@ async fn execute(args: ConsoleArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let mut config = match ManifestConfig::from_file(&manifest_path, &args.env) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("laravel-wasi console: {err:#}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let mut config =
+            match ProjectEnv::load(&manifest_path).manifest_config(&manifest_path, &args.env) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("laravel-wasi console: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
         if args.network {
             config.options.network = true;
         }
@@ -208,12 +222,10 @@ async fn execute(args: ConsoleArgs) -> ExitCode {
 
     match outcome {
         Ok(out) => {
-            if !out.stdout.is_empty() {
-                print!("{}", out.stdout);
-            }
-            if !out.stderr.is_empty() {
-                eprint!("{}", out.stderr);
-            }
+            // A reader that has gone, as in `laravel-wasi route:list | head -1`, is no failure of
+            // the command: `print!` would panic on it.
+            let _ = std::io::stdout().write_all(out.stdout.as_bytes());
+            let _ = std::io::stderr().write_all(out.stderr.as_bytes());
             ExitCode::from(u8::try_from(out.exit_code).unwrap_or(1))
         }
         Err(err) => {
