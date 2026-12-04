@@ -23,3 +23,11 @@ world http-app {
 
   export wasi:http/incoming-handler@0.2.0;
 }
+
+/// `http-app` with the laravel-wasi host's own interfaces. A component of this world starts on the
+/// laravel-wasi host only.
+world host-app {
+  include http-app;
+
+  import laravel-wasi:blob/store@0.1.0;
+}

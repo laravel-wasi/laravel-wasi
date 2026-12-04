@@ -11,7 +11,11 @@ mod suite;
 const BINDINGS: suite::Bindings = suite::Bindings {
     sql: "default",
     kv: "default",
-    blob: None,
+    blob: if cfg!(feature = "host-blob") {
+        Some("default")
+    } else {
+        None
+    },
     missing: "unbound",
     variable: ("app_name", "laravel-wasi"),
 };

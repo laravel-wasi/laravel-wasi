@@ -152,6 +152,44 @@ impl Manifest {
                 ),
             ));
         }
+        for (name, disk) in &self.storage.disks {
+            if disk
+                .root
+                .as_deref()
+                .is_some_and(|root| root.trim().is_empty())
+            {
+                return Err(invalid(
+                    &["storage", "disks", name, "root"],
+                    format!(
+                        "storage.disks.{name}.root must not be empty; leave it out for the default"
+                    ),
+                ));
+            }
+            if disk.driver != DiskDriver::S3 {
+                if disk.conditional_delete.is_some() {
+                    return Err(invalid(
+                        &["storage", "disks", name, "conditional_delete"],
+                        format!(
+                            "storage.disks.{name}.conditional_delete applies to the `s3` driver only"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            for (field, value) in [
+                ("bucket", &disk.bucket),
+                ("access_key_env", &disk.access_key_env),
+                ("secret_key_env", &disk.secret_key_env),
+            ] {
+                if value.as_deref().is_none_or(|value| value.trim().is_empty()) {
+                    let at = if value.is_none() { "driver" } else { field };
+                    return Err(invalid(
+                        &["storage", "disks", name, at],
+                        format!("storage.disks.{name}.{field} is required for the `s3` driver"),
+                    ));
+                }
+            }
+        }
         if self.limits.max_memory_mb == 0 {
             return Err(invalid(
                 &["limits", "max_memory_mb"],
@@ -561,6 +599,40 @@ pub struct DiskBinding {
     /// Bucket name for `blob`, `s3`, or `r2` disks.
     #[serde(default)]
     pub bucket: Option<String>,
+    /// Region of an `s3` bucket; `us-east-1` when left out.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// URL of an S3-compatible endpoint, such as MinIO's, for an `s3` disk.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Addresses an `s3` bucket in the URL's path instead of its host name.
+    #[serde(default)]
+    pub path_style: bool,
+    /// Host environment variable holding an `s3` disk's access key id.
+    #[serde(default)]
+    pub access_key_env: Option<String>,
+    /// Host environment variable holding an `s3` disk's secret access key.
+    #[serde(default)]
+    pub secret_key_env: Option<String>,
+    /// Host environment variable holding an `s3` disk's session token, if it has one.
+    #[serde(default)]
+    pub session_token_env: Option<String>,
+    /// How an `s3` disk's endpoint treats `If-Match` on deletes; found out on the first
+    /// conditional delete when left out.
+    #[serde(default)]
+    pub conditional_delete: Option<ConditionalDelete>,
+}
+
+/// How an `s3` disk deletes an object only if it is still the version a move copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConditionalDelete {
+    /// The endpoint enforces `If-Match` on deletes, as AWS S3 does; nothing is probed.
+    Enforced,
+    /// The endpoint ignores it, as MinIO does: a `head` comes before an unconditional delete, so a
+    /// write landing between the two is lost. Without this, such a disk refuses conditional
+    /// deletes.
+    BestEffort,
 }
 
 /// Queue driver selection.
@@ -1002,6 +1074,22 @@ route_prefix = ""
             (
                 "a missing default disk",
                 "[app]\nname = \"ok\"\n[storage]\ndefault_disk = \"missing\"\n",
+            ),
+            (
+                "an s3 disk without a bucket",
+                "[app]\nname = \"ok\"\n[storage.disks.s3]\ndriver = \"s3\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n",
+            ),
+            (
+                "an s3 disk without a secret key",
+                "[app]\nname = \"ok\"\n[storage.disks.s3]\ndriver = \"s3\"\nbucket = \"b\"\naccess_key_env = \"K\"\n",
+            ),
+            (
+                "a local disk with a conditional delete mode",
+                "[app]\nname = \"ok\"\n[storage.disks.files]\ndriver = \"local\"\nconditional_delete = \"enforced\"\n",
+            ),
+            (
+                "a disk with an empty root",
+                "[app]\nname = \"ok\"\n[storage.disks.files]\ndriver = \"local\"\nroot = \"\"\n",
             ),
             (
                 "no memory",

@@ -13,6 +13,8 @@ name = "laravel_platform"
 [features]
 runtime-native = ["laravel_rt/runtime-native"]
 runtime-wasi = ["laravel_rt/runtime-wasi", "dep:wit-bindgen"]
+# Disks through `laravel-wasi:blob`, which only the laravel-wasi host provides.
+host-blob = ["runtime-wasi"]
 runtime-workers = ["laravel_rt/runtime-workers", "dep:js-sys", "dep:serde", "dep:worker"]
 
 [dependencies]

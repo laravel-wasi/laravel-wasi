@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use laravel_wasi_manifest::{AllowedHost, DatabaseDriver, Manifest, ManifestError, VariableSpec};
+use laravel_wasi_host_providers::{ConditionalDelete, S3Config};
+use laravel_wasi_manifest::{
+    AllowedHost, DatabaseDriver, DiskDriver, Manifest, ManifestError, VariableSpec,
+};
 use tokio::sync::Semaphore;
 use wasmtime::error::Context as _;
 
@@ -120,6 +123,72 @@ impl ManifestConfig {
             providers
                 .kv(label, base.join(file))
                 .map_err(|problem| ManifestError::invalid_at(input, &["kv", label], problem))?;
+        }
+        for (name, disk) in &manifest.storage.disks {
+            match disk.driver {
+                DiskDriver::Local | DiskDriver::Blob => {
+                    let root = disk
+                        .root
+                        .clone()
+                        .unwrap_or_else(|| format!(".laravel/storage/{name}"));
+                    providers
+                        .directory_disk(name, base.join(root))
+                        .map_err(|problem| {
+                            ManifestError::invalid_at(input, &["storage", "disks", name], problem)
+                        })?;
+                }
+                DiskDriver::S3 => {
+                    let secret = |field: &str, source: &str| {
+                        read_env(source).map_err(|problem| {
+                            let reason = match problem {
+                                VarError::NotPresent => "is not set",
+                                VarError::NotUnicode(_) => "is not Unicode",
+                            };
+                            ManifestError::invalid_at(
+                                input,
+                                &["storage", "disks", name, field],
+                                format!(
+                                    "disk `{name}`: host environment variable `{source}` {reason}"
+                                ),
+                            )
+                        })
+                    };
+                    let required = |field| {
+                        let source = match field {
+                            "access_key_env" => &disk.access_key_env,
+                            _ => &disk.secret_key_env,
+                        };
+                        secret(field, source.as_deref().expect("validated S3 disk"))
+                    };
+                    providers.s3_disk(
+                        name,
+                        S3Config {
+                            bucket: disk.bucket.clone().expect("validated S3 disk"),
+                            region: disk.region.clone(),
+                            endpoint: disk.endpoint.clone(),
+                            path_style: disk.path_style,
+                            access_key: required("access_key_env")?,
+                            secret_key: required("secret_key_env")?,
+                            session_token: disk
+                                .session_token_env
+                                .as_deref()
+                                .map(|source| secret("session_token_env", source))
+                                .transpose()?,
+                            conditional_delete: match disk.conditional_delete {
+                                None => ConditionalDelete::Probe,
+                                Some(laravel_wasi_manifest::ConditionalDelete::Enforced) => {
+                                    ConditionalDelete::Enforced
+                                }
+                                Some(laravel_wasi_manifest::ConditionalDelete::BestEffort) => {
+                                    ConditionalDelete::BestEffort
+                                }
+                            },
+                        },
+                    );
+                }
+                // R2 buckets are bound by Workers; this host serves none.
+                DiskDriver::R2 => {}
+            }
         }
         for (name, database) in manifest.database {
             if database.driver != DatabaseDriver::Postgres {
@@ -252,6 +321,39 @@ max_body_bytes = 2048
                 ("REPORTING_URL", "test-reporting-url"),
             ]),
         );
+    }
+
+    #[test]
+    fn disks_are_directories_beside_the_manifest_or_buckets_with_host_keys() {
+        let dir = std::env::temp_dir().join(format!("laravel-wasi-disks-{}", std::process::id()));
+        let source = "[app]\nname = 'test'\n[storage.disks.local]\ndriver = 'local'\n[storage.disks.files]\ndriver = 'blob'\nroot = 'files'\n[storage.disks.s3]\ndriver = 's3'\nbucket = 'uploads'\nendpoint = 'http://127.0.0.1:9000'\npath_style = true\naccess_key_env = 'KEY'\nsecret_key_env = 'SECRET'\n[storage.disks.r2]\ndriver = 'r2'\nbucket = 'uploads'\n";
+        let read = |name: &str| match name {
+            "KEY" => Ok("test-access-key".to_owned()),
+            "SECRET" => Ok("test-secret-key".to_owned()),
+            _ => Err(VarError::NotPresent),
+        };
+        let config = ManifestConfig::resolve(&dir.join("laravel.toml"), source, &[], read).unwrap();
+        for directory in [".laravel/storage/local", "files"] {
+            assert!(dir.join(directory).is_dir(), "{directory} was not created");
+        }
+        let providers = format!("{:?}", config.options.providers);
+        assert!(providers.contains("uploads"), "{providers}");
+        assert!(!providers.contains("r2"), "{providers}");
+        assert!(!providers.contains("test-access-key") && !providers.contains("test-secret-key"));
+        assert!(config.options.env.is_empty(), "S3 keys reached the guest");
+
+        let error =
+            ManifestConfig::resolve(&dir.join("laravel.toml"), source, &[], |name| match name {
+                "KEY" => Ok("key".to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("invalid laravel.toml: line 14, column 18: disk `s3`: host environment variable `SECRET` is not set"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
