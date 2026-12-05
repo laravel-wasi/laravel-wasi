@@ -65,10 +65,12 @@ pub const CLIENT_ADDR_HEADER: &str = "laravel-client-addr";
 pub mod console;
 mod manifest;
 mod outbound;
+pub mod triggers;
 pub use laravel_wasi_host_providers::Providers;
 use laravel_wasi_host_providers::ProvidersCtx;
 pub use laravel_wasi_manifest::AllowedHost;
 pub use manifest::{ManifestConfig, RemoteConsoleConfig};
+pub use triggers::{QueueTrigger, ScheduleTrigger, TriggersConfig};
 
 /// How often the engine's epoch advances: the precision of [`Limits::request`] for a guest that is
 /// computing.
@@ -126,6 +128,8 @@ pub struct Options {
     /// Optional local directory containing built frontend assets (from `app.assets_dir`) served
     /// under `/build/...` before falling through to the guest.
     pub assets_dir: Option<PathBuf>,
+    /// Background triggers (queue polling and scheduler ticks) run by [`Host::serve`].
+    pub triggers: TriggersConfig,
 }
 
 impl std::fmt::Debug for Options {
@@ -140,6 +144,7 @@ impl std::fmt::Debug for Options {
             .field("limits", &self.limits)
             .field("providers", &self.providers)
             .field("assets_dir", &self.assets_dir)
+            .field("triggers", &self.triggers)
             .finish()
     }
 }
@@ -245,6 +250,7 @@ impl Host {
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
     ) -> wasmtime::Result<()> {
+        let triggers = triggers::TriggerGuard::spawn(self)?;
         let graceful = GracefulShutdown::new();
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
@@ -280,6 +286,7 @@ impl Host {
         drop(listener);
 
         let limit = self.handler.state().options.limits.shutdown;
+        let deadline = Instant::now() + limit;
         if tokio::time::timeout(limit, graceful.shutdown())
             .await
             .is_err()
@@ -288,6 +295,9 @@ impl Host {
                 "requests were still in flight {limit:?} after shutdown started, and were dropped"
             );
         }
+        triggers
+            .shutdown(deadline.saturating_duration_since(Instant::now()))
+            .await;
         Ok(())
     }
 

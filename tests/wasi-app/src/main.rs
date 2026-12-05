@@ -14,6 +14,8 @@ use laravel::validation::{Valid, Validate};
 
 #[cfg(target_os = "wasi")]
 mod auth;
+#[cfg(target_os = "wasi")]
+mod triggers;
 
 /// How many times the application was configured in this instance.
 static BOOTS: AtomicUsize = AtomicUsize::new(0);
@@ -32,6 +34,9 @@ fn configure() -> ApplicationBuilder {
         // This crate isn't named `app`, where seeders are looked for.
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));
+        })
+        .with_schedule(|schedule, _| {
+            triggers::register_schedule(schedule);
         });
     application
         // Neither a component nor a Worker is deployed with `resources` or `public`: the views and
@@ -241,6 +246,10 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
             // The guest opens the connection to PostgreSQL itself, over the sockets its host grants.
             #[cfg(target_os = "wasi")]
             route.get("/db", database);
+            #[cfg(target_os = "wasi")]
+            route.post("/triggers/setup", triggers::setup);
+            #[cfg(target_os = "wasi")]
+            route.get("/triggers/status", triggers::status);
             #[cfg(target_os = "wasi")]
             route.get("/db/verified", || async {
                 let one = laravel::db::connection("verified")?
