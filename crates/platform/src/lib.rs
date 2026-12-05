@@ -25,6 +25,7 @@
 pub mod fake;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", feature = "runtime-wasi"))]
 pub mod spin;
+pub mod sql_transport;
 pub mod system;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi"), feature = "runtime-workers"))]
 pub mod workers;

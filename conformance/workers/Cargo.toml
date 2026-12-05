@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 conformance_app = { package = "laravel-wasi-conformance-app", path = "../app" }
-laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "minijinja"] }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "minijinja", "database-wasi"] }
 worker = "0.9"
 
 [workspace]

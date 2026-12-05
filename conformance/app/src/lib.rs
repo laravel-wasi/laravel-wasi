@@ -105,6 +105,73 @@ fn web_routes(route: &mut Router) {
             "value": got,
         }))
     });
+
+    route.get("/db/wasi", || async {
+        use laravel::config::database::{ConnectionConfig, Database};
+        use laravel::db::sqlx_wasi::{MemorySqlTransport, SqlTransport};
+        use laravel::db::{self, DatabaseManager, Driver, col, is_unique_violation, values};
+        use std::sync::Arc;
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let transport: Arc<dyn SqlTransport> = Arc::new(MemorySqlTransport::new());
+            let conn = DatabaseManager::new(&Database::default(), "/tmp").connect(
+                ConnectionConfig::wasi_transport("conformance-mem", transport),
+            )?;
+            assert_eq!(conn.driver(), Driver::Sqlite);
+
+            conn.schema()
+                .create("items", |table| {
+                    table.id();
+                    table.string("name").unique();
+                    table.integer("qty").default(0);
+                })
+                .await?;
+
+            let first_id = conn
+                .table("items")
+                .insert_get_id(values! { "name": "alpha", "qty": 10_i64 }, "id")
+                .await?;
+            let dup_err = conn
+                .table("items")
+                .insert(values! { "name": "alpha", "qty": 20_i64 })
+                .await
+                .expect_err("duplicate must fail");
+            let unique_detected = is_unique_violation(&dup_err);
+
+            conn.transaction(async |tx| {
+                db::query!(tx, "INSERT INTO items (name, qty) VALUES ('beta', 30)")
+                    .insert()
+                    .await?;
+                Ok(())
+            })
+            .await?;
+
+            let rows: Vec<(String, i64)> = conn
+                .table("items")
+                .select(["name", "qty"])
+                .filter(col("qty").ge(10_i64))
+                .order_by("id")
+                .get()
+                .await?;
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "first_id": first_id,
+                "unique_detected": unique_detected,
+                "count": rows.len(),
+                "names": rows.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
 }
 
 fn api_routes(route: &mut Router) {

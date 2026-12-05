@@ -116,6 +116,20 @@ jobs:
       - name: The framework's PostgreSQL tests under Wasmtime
         run: ./scripts/test-database-suite-wasi.sh
 
+      - name: sqlx-wasi and database_wasi suite on native, Wasmtime, and Workers
+        env:
+          CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
+          AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
+          CARGO_TARGET_WASM32_WASIP2_RUNNER: ${{ github.workspace }}/.wasmtime/wasmtime
+        run: |
+          cd framework
+          cargo test -p sqlx-wasi
+          cargo test --test database --no-default-features --features "database-wasi,runtime-native" database_wasi
+          RUSTFLAGS="--cfg tokio_unstable" cargo test -p sqlx-wasi --target wasm32-wasip2
+          RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test database --no-default-features --features "database-wasi,runtime-wasi" database_wasi
+          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p sqlx-wasi --target wasm32-unknown-unknown -- -D warnings
+          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-database --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
+
       - name: An application behind laravel::main! under wasmtime serve, Spin and the laravel-wasi host
         run: ./scripts/test-wasi-app.sh
 

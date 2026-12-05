@@ -1912,6 +1912,7 @@ dependencies = [
  "jiff 1.1.0",
  "laravel-rust-core",
  "laravel-rust-database-macros",
+ "laravel-wasi-rt",
  "percent-encoding",
  "regex",
  "serde",
