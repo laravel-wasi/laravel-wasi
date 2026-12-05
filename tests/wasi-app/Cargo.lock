@@ -2123,7 +2123,6 @@ dependencies = [
  "laravel-rust-database",
  "laravel-rust-queue-macros",
  "laravel-rust-redis",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror",

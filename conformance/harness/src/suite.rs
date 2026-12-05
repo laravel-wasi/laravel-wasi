@@ -92,6 +92,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "rate_limit_and_cache_wasi",
             run: case_rate_limit_and_cache_wasi,
         },
+        ConformanceCase {
+            id: "queue_wasi",
+            run: case_queue_wasi,
+        },
     ]
 }
 
@@ -387,6 +391,25 @@ fn case_rate_limit_and_cache_wasi(
             || json["kv_rejects_atomic"] != true
         {
             return Err(format!("unexpected /rate-limit/wasi JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_queue_wasi(client: HttpClient) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/queue/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["tick1_processed"] != 1
+            || json["tick1_remaining"] != true
+            || json["tick2_processed"] != 4
+            || json["failed_count"] != 1
+            || json["push_acked"] != true
+            || json["recorded"] != serde_json::json!(["one", "retry:ok@2", "pushed"])
+        {
+            return Err(format!("unexpected /queue/wasi JSON: {json}"));
         }
         Ok(())
     })

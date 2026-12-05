@@ -33,6 +33,53 @@ struct SessionValue {
     value: String,
 }
 
+#[derive(Clone, Default)]
+struct QueueConformanceLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl QueueConformanceLog {
+    fn push(&self, entry: impl Into<String>) {
+        self.0.lock().expect("queue log lock").push(entry.into());
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().expect("queue log lock").clone()
+    }
+}
+
+#[derive(laravel::queue::Queueable)]
+struct ConformanceRecordJob {
+    label: String,
+}
+
+#[laravel::queue::job(name = "conformance.record")]
+impl ConformanceRecordJob {
+    async fn handle(self, log: laravel::container::Inject<QueueConformanceLog>) {
+        log.push(self.label);
+    }
+}
+
+#[derive(laravel::queue::Queueable)]
+struct ConformanceFlakyJob {
+    label: String,
+    fail_until: u32,
+}
+
+#[laravel::queue::job(name = "conformance.flaky", tries = 2)]
+impl ConformanceFlakyJob {
+    async fn handle(
+        self,
+        log: laravel::container::Inject<QueueConformanceLog>,
+        attempt: &laravel::queue::Attempt,
+    ) -> laravel::Result<()> {
+        let num = attempt.number();
+        if num <= self.fail_until {
+            return Err(laravel::abort_with(500, format!("attempt {num} failed")));
+        }
+        log.push(format!("{}:ok@{num}", self.label));
+        Ok(())
+    }
+}
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_views(|views, _| {
@@ -339,6 +386,163 @@ fn web_routes(route: &mut Router) {
                 "reset_remaining": reset_rem,
                 "kv_hit": kv_hit,
                 "kv_rejects_atomic": kv_rejects_atomic,
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
+
+    route.get("/queue/wasi", || async {
+        use laravel::config::Env;
+        use laravel::config::database::ConnectionConfig as DbConfig;
+        use laravel::config::queue::{
+            ConnectionConfig as QueueConfig, DatabaseFailedJobs, DatabaseQueue, FailedJobs,
+        };
+        use laravel::queue::events::JobOutcome;
+        use laravel::queue::{DeliveryAction, TickOptions};
+        use std::sync::Arc;
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let transport: Arc<dyn laravel::db::sqlx_wasi::SqlTransport> =
+                Arc::new(laravel::db::sqlx_wasi::MemorySqlTransport::new());
+            let log = QueueConformanceLog::default();
+            let log_for_app = log.clone();
+
+            let app = Application::configure()
+                .replace_env(Env::default())
+                .with_config(move |config, _| {
+                    config.database.default = "wasi".into();
+                    config.database.connections.insert(
+                        "wasi".into(),
+                        DbConfig::wasi_transport("conformance-queue", Arc::clone(&transport)),
+                    );
+                    config.queue.default = "database".into();
+                    config.queue.connections.insert(
+                        "database".into(),
+                        QueueConfig::Database(DatabaseQueue {
+                            connection: Some("wasi".into()),
+                            table: "jobs".into(),
+                            queue: "default".into(),
+                        }),
+                    );
+                    config.queue.failed = FailedJobs::Database(DatabaseFailedJobs {
+                        connection: Some("wasi".into()),
+                        table: "failed_jobs".into(),
+                    });
+                })
+                .with_services(move |services| {
+                    services.instance(log_for_app);
+                })
+                .create();
+
+            let (tick1_processed, tick1_remaining, tick2_processed, failed_count, push_acked) = app
+                .scope(async || -> laravel::Result<(u64, bool, u64, i64, bool)> {
+                    let conn = laravel::db::default_connection()?;
+                    conn.query(
+                        "CREATE TABLE IF NOT EXISTS jobs (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            queue VARCHAR(255) NOT NULL,
+                            payload TEXT NOT NULL,
+                            attempts INTEGER NOT NULL DEFAULT 0,
+                            reserved_at TIMESTAMP(6),
+                            available_at TIMESTAMP(6) NOT NULL,
+                            created_at TIMESTAMP(6) NOT NULL
+                        )",
+                    )
+                    .statement()
+                    .await?;
+                    conn.query(
+                        "CREATE TABLE IF NOT EXISTS failed_jobs (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            job_id VARCHAR(36) NOT NULL UNIQUE,
+                            connection VARCHAR(255) NOT NULL,
+                            queue VARCHAR(255) NOT NULL,
+                            payload TEXT NOT NULL,
+                            error TEXT NOT NULL,
+                            failed_at TIMESTAMP(6) NOT NULL
+                        )",
+                    )
+                    .statement()
+                    .await?;
+
+                    ConformanceRecordJob {
+                        label: "one".into(),
+                    }
+                    .dispatch()
+                    .await?;
+                    ConformanceFlakyJob {
+                        label: "retry".into(),
+                        fail_until: 1,
+                    }
+                    .dispatch()
+                    .await?;
+                    ConformanceFlakyJob {
+                        label: "fail".into(),
+                        fail_until: 5,
+                    }
+                    .dispatch()
+                    .await?;
+
+                    let t1 = laravel::queue::work_tick(TickOptions {
+                        max_jobs: 1,
+                        max_time_ms: 10_000,
+                        ..Default::default()
+                    })
+                    .await?;
+                    let t2 = laravel::queue::work_tick(TickOptions {
+                        max_jobs: 10,
+                        max_time_ms: 10_000,
+                        ..Default::default()
+                    })
+                    .await?;
+
+                    let failed: i64 = conn
+                        .query("SELECT COUNT(*) FROM failed_jobs")
+                        .scalar()
+                        .await?
+                        .unwrap_or(0);
+
+                    ConformanceRecordJob {
+                        label: "pushed".into(),
+                    }
+                    .dispatch()
+                    .await?;
+                    let payload: String = conn
+                        .table("jobs")
+                        .order_by("id")
+                        .value("payload")
+                        .await?
+                        .ok_or_else(|| laravel::abort_with(500, "missing payload"))?;
+                    let delivered =
+                        laravel::queue::process_delivery("workers", "default", payload, 1).await?;
+                    let push_ok = delivered.outcome == JobOutcome::Succeeded
+                        && delivered.action == DeliveryAction::Ack;
+
+                    Ok((
+                        t1.processed,
+                        t1.remaining_hint,
+                        t2.processed,
+                        failed,
+                        push_ok,
+                    ))
+                })
+                .await?;
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "tick1_processed": tick1_processed,
+                "tick1_remaining": tick1_remaining,
+                "tick2_processed": tick2_processed,
+                "failed_count": failed_count,
+                "push_acked": push_acked,
+                "recorded": log.all(),
             }))
         };
 
