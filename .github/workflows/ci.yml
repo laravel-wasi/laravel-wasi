@@ -18,8 +18,8 @@ env:
 
 # The toolchain, its components and its targets come from rust-toolchain.toml.
 jobs:
-  contracts-and-manifest:
-    name: Contracts & Manifest
+  preflight:
+    name: Preflight (Submodule & WIT)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -33,6 +33,15 @@ jobs:
 
       - name: The framework's copy of laravel-wasi:blob matches the host's
         run: cmp wit/deps/blob@0.1.0/store.wit framework/crates/http/wit/blob/store.wit
+
+  contracts-and-manifest:
+    name: Contracts & Manifest
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
@@ -64,6 +73,7 @@ jobs:
 
   runtime-shim:
     name: Runtime & Core (Wasmtime, Spin, workerd)
+    needs: [preflight, contracts-and-manifest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -215,6 +225,7 @@ jobs:
 
   framework-native:
     name: Framework (Native Tests)
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -245,6 +256,7 @@ jobs:
 
   target-matrix:
     name: Target Check (${{ matrix.mode }})
+    needs: preflight
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

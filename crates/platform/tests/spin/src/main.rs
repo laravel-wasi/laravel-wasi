@@ -2,9 +2,12 @@
 //! adapter and reports it as plain text: `200` when every case passes, `500` otherwise.
 
 use laravel_platform::spin::SpinPlatform;
+use laravel_platform::sql_transport::register_spin_sqlite;
 use wstd::http::body::Body;
 use wstd::http::{Error, Request, Response, StatusCode};
 
+#[path = "../../suite/database.rs"]
+mod database;
 #[path = "../../suite/mod.rs"]
 mod suite;
 
@@ -22,7 +25,26 @@ const BINDINGS: suite::Bindings = suite::Bindings {
 
 #[wstd::http_server]
 async fn main(_request: Request<Body>) -> Result<Response<Body>, Error> {
-    let (passed, report) = laravel_rt::block_on(suite::run(&SpinPlatform::new(), BINDINGS));
+    let (passed, report) = laravel_rt::block_on(async {
+        let (platform_ok, mut report) = suite::run(&SpinPlatform::new(), BINDINGS).await;
+        let db_ok = match register_spin_sqlite(BINDINGS.sql) {
+            Ok(transport) => {
+                let cfg = database::DbSuiteConfig {
+                    url: format!("wasi-sqlite://{}", BINDINGS.sql),
+                    transport,
+                    interactive_transactions: true,
+                };
+                let (ok, db_report) = database::run(&cfg).await;
+                report.push_str(&db_report);
+                ok
+            }
+            Err(err) => {
+                report.push_str(&format!("FAIL register_spin_sqlite: {err}\n"));
+                false
+            }
+        };
+        (platform_ok && db_ok, report)
+    });
     let status = if passed {
         StatusCode::OK
     } else {
