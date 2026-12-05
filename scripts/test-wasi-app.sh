@@ -312,3 +312,43 @@ storage_checks "a directory disk" "${local_manifest}/laravel.toml" "${files}"
 [[ -d "${files}" && -z "$(find "${files}" -type f -not -path '*/.laravel-wasi/*')" ]] \
     || fail "the directory disk was not emptied: $(find "${files}" -type f)"
 storage_checks "an S3 disk" "${s3_manifest}/laravel.toml"
+
+# Background triggers (E4): the host polls `/__laravel/queue/work` and ticks
+# `/__laravel/schedule/run` automatically with no external worker or cron.
+echo "== the laravel-wasi host, with queue & schedule triggers"
+trigger_manifest="$(mktemp -d)"
+trap 'kill "${server}" "${listed}" "${unlisted}" 2>/dev/null || true; rm -rf "${log}" "${served}" "${local_manifest}" "${s3_manifest}" "${trigger_manifest}"; stop_postgres; stop_minio' EXIT
+cp laravel.toml "${trigger_manifest}/laravel.toml"
+cat >>"${trigger_manifest}/laravel.toml" <<'TOML'
+
+[queue]
+driver = "database"
+poll_interval_ms = 200
+max_jobs = 5
+max_time_ms = 5000
+
+[schedule]
+enabled = true
+tick_interval_secs = 1
+TOML
+"${laravel_host}" "${component}" --manifest "${trigger_manifest}/laravel.toml" \
+    --env QUEUE_CONNECTION=database --listen "127.0.0.1:${PORT}" >"${log}" 2>&1 &
+server=$!
+for _ in $(seq 1 120); do
+    kill -0 "${server}" 2>/dev/null || fail "the host exited before serving triggers"
+    curl -s -o /dev/null --max-time 20 "${BASE}/" && break
+    sleep 1
+done
+expect "a job is dispatched for the host queue trigger" "dispatched" -X POST "${BASE}/triggers/setup"
+trigger_events=""
+for _ in $(seq 1 30); do
+    trigger_events="$(curl -sf --max-time 5 "${BASE}/triggers/status" || true)"
+    [[ "${trigger_events}" == "queue:auto,schedule" ]] && break
+    sleep 0.5
+done
+[[ "${trigger_events}" == "queue:auto,schedule" ]] \
+    || fail "host triggers did not run both queue and schedule: got \`${trigger_events}\`"
+echo "ok   host queue polling and schedule triggers ran automatically (${trigger_events})"
+kill -TERM "${server}"
+wait "${server}" || fail "the host with triggers exited with $? after shutdown"
+echo "ok   host with triggers shut down cleanly"

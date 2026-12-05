@@ -204,6 +204,32 @@ what stops it, so raise both for a long command.
 The bridge refuses a request whose clock is more than a minute off the guest's, and records each
 request's nonce in the guest's default database, so it needs one.
 
+## Background triggers
+
+When `laravel.toml` enables `[queue]` (with `driver = "database"`) or `[schedule]` (with
+`enabled = true`), `laravel-wasi-host` runs in-process background loops alongside HTTP serving and
+stops them cleanly on shutdown:
+
+```toml
+[queue]
+driver = "database"
+poll_interval_ms = 1000
+max_jobs = 10
+max_time_ms = 20000
+
+[schedule]
+enabled = true
+tick_interval_secs = 60
+```
+
+- **Queue polling** sends signed `POST /__laravel/queue/work` ticks directly to the component,
+  draining immediately when `remaining_hint` is `true` and jobs were processed, and sleeping
+  `poll_interval_ms` when idle.
+- **Schedule ticks** send signed `POST /__laravel/schedule/run` ticks every `tick_interval_secs`
+  (with missed ticks skipped).
+- Both sign with `LARAVEL_WASI_INTERNAL_KEY` (or a key derived from `APP_KEY`), the same as
+  `console`, and require a default database for nonce replay protection.
+
 ## Outbound hosts
 
 `[outbound].allowed_hosts` lists what the guest may reach, as `scheme://host[:port]`. Without
