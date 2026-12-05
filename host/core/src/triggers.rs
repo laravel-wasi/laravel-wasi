@@ -7,7 +7,7 @@
 //! loopback requests directly to the served component and stop cleanly on shutdown.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
 use http_body_util::BodyExt as _;
@@ -308,20 +308,32 @@ impl TriggerGuard {
         Ok(Self { stop, handles })
     }
 
-    /// Signals all trigger loops to stop and waits up to `limit` for any in-flight tick to finish.
-    pub(crate) async fn shutdown(self, limit: Duration) {
+    /// Signals all trigger loops to stop starting new ticks immediately.
+    pub(crate) fn signal_stop(&self) {
         let _ = self.stop.send(true);
+    }
+
+    /// Signals all trigger loops to stop and waits up to `limit` for any in-flight tick to finish.
+    /// Any trigger task still running after `limit` is aborted so it cannot outlive shutdown.
+    pub(crate) async fn shutdown(mut self, limit: Duration) {
+        self.signal_stop();
         if self.handles.is_empty() {
             return;
         }
         let wait_all = async {
-            for handle in self.handles {
+            for handle in &mut self.handles {
                 let _ = handle.await;
             }
         };
         if tokio::time::timeout(limit, wait_all).await.is_err() {
+            for handle in &self.handles {
+                handle.abort();
+            }
+            for handle in self.handles {
+                let _ = handle.await;
+            }
             tracing::warn!(
-                "background triggers were still in flight {limit:?} after shutdown started"
+                "background triggers were still in flight {limit:?} after shutdown started, and were aborted"
             );
         }
     }
@@ -375,6 +387,24 @@ async fn run_queue_loop(
     }
 }
 
+fn current_utc_minute() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    i64::try_from(secs / 60).unwrap_or(i64::MAX)
+}
+
+/// Returns `Some(minute * 60_000)` if `now_minute` has not been ticked yet, updating `last_minute`.
+/// Prevents sub-minute `tick_interval` values from firing duplicate schedule runs in the same minute.
+fn next_schedule_minute_ms(last_minute: &mut Option<i64>, now_minute: i64) -> Option<i64> {
+    if *last_minute == Some(now_minute) {
+        return None;
+    }
+    *last_minute = Some(now_minute);
+    now_minute.checked_mul(60_000)
+}
+
 async fn run_schedule_loop(
     host: Host,
     key: Vec<u8>,
@@ -388,6 +418,7 @@ async fn run_schedule_loop(
     );
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_minute: Option<i64> = None;
     loop {
         tokio::select! {
             biased;
@@ -397,7 +428,11 @@ async fn run_schedule_loop(
         if *stop.borrow() {
             break;
         }
-        match schedule_run_tick_with_key(&host, &key, None).await {
+        let Some(now_unix_ms) = next_schedule_minute_ms(&mut last_minute, current_utc_minute())
+        else {
+            continue;
+        };
+        match schedule_run_tick_with_key(&host, &key, Some(now_unix_ms)).await {
             Ok(report) => {
                 if report.due > 0 || report.failed > 0 {
                     tracing::info!(
@@ -507,5 +542,34 @@ mod tests {
         let err = parse_queue_report(StatusCode::UNAUTHORIZED, b"bad sig").unwrap_err();
         assert!(err.to_string().contains("401"));
         assert!(err.to_string().contains("bad sig"));
+    }
+
+    #[test]
+    fn schedule_loop_deduplicates_within_same_utc_minute() {
+        let mut last = None;
+        assert_eq!(next_schedule_minute_ms(&mut last, 1_000), Some(60_000_000));
+        assert_eq!(next_schedule_minute_ms(&mut last, 1_000), None);
+        assert_eq!(next_schedule_minute_ms(&mut last, 1_001), Some(60_060_000));
+        assert_eq!(next_schedule_minute_ms(&mut last, 1_001), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_stuck_trigger_tasks_after_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (stop, _rx) = watch::channel(false);
+        let completed_after_deadline = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed_after_deadline);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let guard = TriggerGuard {
+            stop,
+            handles: vec![handle],
+        };
+        guard.shutdown(Duration::from_millis(20)).await;
+        assert!(!completed_after_deadline.load(Ordering::SeqCst));
     }
 }

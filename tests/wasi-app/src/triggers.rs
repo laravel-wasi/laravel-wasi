@@ -80,7 +80,9 @@ async fn record_event(kind: &str) -> laravel::Result<()> {
 pub async fn setup() -> laravel::Result<String> {
     ensure_tables().await?;
     let conn = laravel::db::default_connection()?;
-    conn.query("DELETE FROM trigger_events").statement().await?;
+    conn.query("DELETE FROM trigger_events WHERE kind LIKE 'queue:%'")
+        .statement()
+        .await?;
     conn.query("DELETE FROM jobs").statement().await?;
     HostTriggerJob {
         label: "auto".into(),

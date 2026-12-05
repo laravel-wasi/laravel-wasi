@@ -284,20 +284,20 @@ impl Host {
             });
         }
         drop(listener);
+        triggers.signal_stop();
 
         let limit = self.handler.state().options.limits.shutdown;
-        let deadline = Instant::now() + limit;
-        if tokio::time::timeout(limit, graceful.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                "requests were still in flight {limit:?} after shutdown started, and were dropped"
-            );
-        }
-        triggers
-            .shutdown(deadline.saturating_duration_since(Instant::now()))
-            .await;
+        let http_drain = async {
+            if tokio::time::timeout(limit, graceful.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "requests were still in flight {limit:?} after shutdown started, and were dropped"
+                );
+            }
+        };
+        tokio::join!(http_drain, triggers.shutdown(limit));
         Ok(())
     }
 

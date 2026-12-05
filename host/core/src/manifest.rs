@@ -221,7 +221,7 @@ impl ManifestConfig {
                     poll_interval: Duration::from_millis(queue.poll_interval_ms),
                     max_jobs: queue.max_jobs,
                     max_time_ms: queue.max_time_ms,
-                    connection: None,
+                    connection: Some("database".into()),
                     queues: Vec::new(),
                 }),
             schedule: manifest
@@ -665,7 +665,7 @@ tick_interval_secs = 15
                     poll_interval: Duration::from_millis(250),
                     max_jobs: 5,
                     max_time_ms: 5_000,
-                    connection: None,
+                    connection: Some("database".into()),
                     queues: Vec::new(),
                 }),
                 schedule: Some(ScheduleTrigger {
