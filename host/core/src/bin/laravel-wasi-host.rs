@@ -171,6 +171,7 @@ impl Given {
             options.providers = config.options.providers;
             options.allowed_hosts = config.options.allowed_hosts;
             options.assets_dir = config.options.assets_dir;
+            options.triggers = config.options.triggers;
             let limits = config.options.limits;
             options.limits.memory = limits.memory;
             options.limits.request = limits.request;

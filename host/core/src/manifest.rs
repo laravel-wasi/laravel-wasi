@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use laravel_wasi_host_providers::{ConditionalDelete, S3Config};
 use laravel_wasi_manifest::{
-    AllowedHost, DatabaseDriver, DiskDriver, Manifest, ManifestError, VariableSpec,
+    AllowedHost, DatabaseDriver, DiskDriver, Manifest, ManifestError, QueueDriver, VariableSpec,
 };
 use tokio::sync::Semaphore;
 use wasmtime::error::Context as _;
 
-use crate::{Limits, Options, Providers};
+use crate::{Limits, Options, Providers, QueueTrigger, ScheduleTrigger, TriggersConfig};
 
 /// The settings the host can use from a `laravel.toml`.
 #[derive(Debug)]
@@ -213,12 +213,31 @@ impl ManifestConfig {
         for (name, value) in &env {
             providers.variable(name, value.clone());
         }
+        let triggers = TriggersConfig {
+            queue: manifest
+                .queue
+                .filter(|queue| queue.driver == QueueDriver::Database)
+                .map(|queue| QueueTrigger {
+                    poll_interval: Duration::from_millis(queue.poll_interval_ms),
+                    max_jobs: queue.max_jobs,
+                    max_time_ms: queue.max_time_ms,
+                    connection: Some("database".into()),
+                    queues: Vec::new(),
+                }),
+            schedule: manifest
+                .schedule
+                .filter(|schedule| schedule.enabled)
+                .map(|schedule| ScheduleTrigger {
+                    tick_interval: Duration::from_secs(schedule.tick_interval_secs),
+                }),
+        };
         Ok(Self {
             component,
             options: Options {
                 env: env.into_iter().collect(),
                 providers: Arc::new(providers),
                 assets_dir: manifest.app.assets_dir.map(|dir| base.join(dir)),
+                triggers,
                 allowed_hosts: manifest
                     .outbound
                     .allowed_hosts
@@ -617,5 +636,58 @@ request_timeout_ms = 1250
             .unwrap_err();
             assert_eq!(error.to_string(), diagnostic);
         }
+    }
+
+    #[test]
+    fn triggers_resolve_database_queue_and_enabled_schedule() {
+        let enabled = "\
+[app]
+name = 'test'
+
+[queue]
+driver = 'database'
+poll_interval_ms = 250
+max_jobs = 5
+max_time_ms = 5000
+
+[schedule]
+enabled = true
+tick_interval_secs = 15
+";
+        let config = ManifestConfig::resolve(Path::new("laravel.toml"), enabled, &[], |_| {
+            Err(VarError::NotPresent)
+        })
+        .unwrap();
+        assert_eq!(
+            config.options.triggers,
+            TriggersConfig {
+                queue: Some(QueueTrigger {
+                    poll_interval: Duration::from_millis(250),
+                    max_jobs: 5,
+                    max_time_ms: 5_000,
+                    connection: Some("database".into()),
+                    queues: Vec::new(),
+                }),
+                schedule: Some(ScheduleTrigger {
+                    tick_interval: Duration::from_secs(15),
+                }),
+            }
+        );
+
+        let disabled = "\
+[app]
+name = 'test'
+
+[queue]
+driver = 'sync'
+
+[schedule]
+enabled = false
+";
+        let config = ManifestConfig::resolve(Path::new("laravel.toml"), disabled, &[], |_| {
+            Err(VarError::NotPresent)
+        })
+        .unwrap();
+        assert!(!config.options.triggers.is_enabled());
     }
 }

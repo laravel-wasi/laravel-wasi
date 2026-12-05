@@ -70,6 +70,55 @@ pub fn signing_key(env: &[(String, String)]) -> wasmtime::Result<Vec<u8>> {
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
+/// `POST` to a signed reserved route `path` with JSON `body`, signed with `key` at `timestamp`
+/// (Unix seconds) with `nonce`.
+#[must_use]
+pub(crate) fn sign_post(
+    key: &[u8],
+    path: &str,
+    body: Vec<u8>,
+    timestamp: u64,
+    nonce: &str,
+) -> Request<Full<Bytes>> {
+    let timestamp = timestamp.to_string();
+    let canonical = format!(
+        "POST\n{path}\n{timestamp}\n{nonce}\n{}",
+        hex::encode(Sha256::digest(&body))
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(canonical.as_bytes());
+    let signature = format!("v1={}", hex::encode(mac.finalize().into_bytes()));
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-laravel-wasi-timestamp", timestamp)
+        .header("x-laravel-wasi-nonce", nonce)
+        .header("x-laravel-wasi-signature", signature)
+        .body(Full::new(Bytes::from(body)))
+        .expect("the request's parts are valid")
+}
+
+/// `POST` to a signed reserved route `path` with JSON `body` using the current system clock and a
+/// fresh random nonce.
+pub(crate) fn signed_post(
+    key: &[u8],
+    path: &str,
+    body: Vec<u8>,
+    host: &str,
+) -> wasmtime::Result<Request<Full<Bytes>>> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("the clock is before 1970")?
+        .as_secs();
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| wasmtime::format_err!("couldn't make a nonce: {error}"))?;
+    let mut request = sign_post(key, path, body, timestamp, &hex::encode(nonce));
+    request.headers_mut().insert(header::HOST, host.parse()?);
+    Ok(request)
+}
+
 /// `POST /__laravel/console` running `argv`, signed with `key` at `timestamp` (Unix seconds) with
 /// `nonce`.
 ///
@@ -85,23 +134,7 @@ pub fn signed_request(
 ) -> Request<Full<Bytes>> {
     let body = serde_json::to_vec(&serde_json::json!({ "argv": argv }))
         .expect("strings are written as JSON");
-    let timestamp = timestamp.to_string();
-    let canonical = format!(
-        "POST\n{CONSOLE}\n{timestamp}\n{nonce}\n{}",
-        hex::encode(Sha256::digest(&body))
-    );
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
-    mac.update(canonical.as_bytes());
-    let signature = format!("v1={}", hex::encode(mac.finalize().into_bytes()));
-    Request::builder()
-        .method(Method::POST)
-        .uri(CONSOLE)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-laravel-wasi-timestamp", timestamp)
-        .header("x-laravel-wasi-nonce", nonce)
-        .header("x-laravel-wasi-signature", signature)
-        .body(Full::new(Bytes::from(body)))
-        .expect("the request's parts are valid")
+    sign_post(key, CONSOLE, body, timestamp, nonce)
 }
 
 /// Runs `argv` in `host`'s component, signed with the key from `host`'s guest environment.
@@ -250,16 +283,9 @@ fn console_uri(site: &str, allow_plaintext: bool) -> wasmtime::Result<Uri> {
 }
 
 fn signed(key: &[u8], argv: &[String], host: &str) -> wasmtime::Result<Request<Full<Bytes>>> {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("the clock is before 1970")?
-        .as_secs();
-    let mut nonce = [0; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| wasmtime::format_err!("couldn't make a nonce: {error}"))?;
-    let mut request = signed_request(key, argv, timestamp, &hex::encode(nonce));
-    request.headers_mut().insert(header::HOST, host.parse()?);
-    Ok(request)
+    let body = serde_json::to_vec(&serde_json::json!({ "argv": argv }))
+        .expect("strings are written as JSON");
+    signed_post(key, CONSOLE, body, host)
 }
 
 /// The bridge's answer: its output frames, or why it didn't run the command.
