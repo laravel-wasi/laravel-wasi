@@ -555,6 +555,140 @@ fn web_routes(route: &mut Router) {
             .with_status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     });
+
+    route.get("/schedule/wasi", || async move {
+        use laravel::config::Env;
+        use laravel::config::cache::{DatabaseStore, StoreConfig};
+        use laravel::config::database::ConnectionConfig as DbConfig;
+        use laravel::container::Inject;
+        use laravel::schedule::{ScheduleTickOptions, run_tick};
+
+        #[derive(Clone, Default)]
+        struct ConformanceScheduleLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl ConformanceScheduleLog {
+            fn push(&self, entry: impl Into<String>) {
+                self.0.lock().unwrap().push(entry.into());
+            }
+            fn all(&self) -> Vec<String> {
+                let mut v = self.0.lock().unwrap().clone();
+                v.sort();
+                v
+            }
+        }
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let transport: std::sync::Arc<dyn laravel::db::sqlx_wasi::SqlTransport> =
+                std::sync::Arc::new(laravel::db::sqlx_wasi::MemorySqlTransport::new());
+            let log = ConformanceScheduleLog::default();
+            let log_for_app = log.clone();
+
+            let app = Application::configure()
+                .replace_env(Env::default())
+                .with_config(move |config, _| {
+                    config.app.env = laravel::config::app::Environment::Local;
+                    config.app.key =
+                        Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
+                    config.database.default = "wasi".into();
+                    config.database.connections.insert(
+                        "wasi".into(),
+                        DbConfig::wasi_transport(
+                            "conformance-schedule",
+                            std::sync::Arc::clone(&transport),
+                        ),
+                    );
+                    config.cache.default = "database".into();
+                    config.cache.stores.insert(
+                        "database".into(),
+                        StoreConfig::Database(DatabaseStore {
+                            connection: Some("wasi".into()),
+                            table: "cache".into(),
+                            lock_connection: Some("wasi".into()),
+                            lock_table: "cache_locks".into(),
+                            prune_every: None,
+                        }),
+                    );
+                })
+                .with_services(move |services| {
+                    services.instance(log_for_app);
+                })
+                .with_schedule(|schedule, _| {
+                    schedule.use_cache("database");
+                    schedule
+                        .call(|log: Inject<ConformanceScheduleLog>| async move {
+                            log.push("every_minute");
+                        })
+                        .name("conformance_every_minute")
+                        .every_minute()
+                        .without_overlapping();
+                    schedule
+                        .call(|log: Inject<ConformanceScheduleLog>| async move {
+                            log.push("hourly_once");
+                        })
+                        .name("conformance_hourly_once")
+                        .hourly()
+                        .on_one_runner();
+                })
+                .create();
+
+            let (r1, r2, r3) = app
+                .scope(async || -> laravel::Result<_> {
+                    let conn = laravel::db::connection("wasi")?;
+                    conn.schema()
+                        .create("cache", |table| {
+                            table.string("key").primary();
+                            table.text("value");
+                            table.timestamp("expiration").index();
+                        })
+                        .await?;
+                    conn.schema()
+                        .create("cache_locks", |table| {
+                            table.string("key").primary();
+                            table.string("owner");
+                            table.timestamp("expiration").index();
+                        })
+                        .await?;
+
+                    // 2026-01-01T00:15:00Z -> only every_minute is due
+                    let r1 = run_tick(ScheduleTickOptions {
+                        now_unix_ms: Some(1_767_226_500_000),
+                    })
+                    .await?;
+                    // 2026-01-01T01:00:00Z -> both due
+                    let r2 = run_tick(ScheduleTickOptions {
+                        now_unix_ms: Some(1_767_229_200_000),
+                    })
+                    .await?;
+                    // Same :00 minute -> hourly_once skipped by on_one_runner lock
+                    let r3 = run_tick(ScheduleTickOptions {
+                        now_unix_ms: Some(1_767_229_200_000),
+                    })
+                    .await?;
+                    Ok((r1, r2, r3))
+                })
+                .await?;
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "tick1_due": r1.due,
+                "tick1_ran": r1.ran,
+                "tick2_due": r2.due,
+                "tick2_ran": r2.ran,
+                "tick3_ran": r3.ran,
+                "tick3_skipped_locked": r3.skipped_locked,
+                "recorded": log.all(),
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
 }
 
 fn api_routes(route: &mut Router) {

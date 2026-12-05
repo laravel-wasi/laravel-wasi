@@ -139,10 +139,12 @@ jobs:
           RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test database --no-default-features --features "database-wasi,runtime-wasi" database_wasi
           RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test cache_wasi --no-default-features --features "database-wasi,runtime-wasi"
           RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test queue_wasi --no-default-features --features "database-wasi,runtime-wasi"
+          RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test schedule_wasi --no-default-features --features "database-wasi,runtime-wasi"
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p sqlx-wasi --target wasm32-unknown-unknown -- -D warnings
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-database --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-cache --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-queue --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
+          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-schedule --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
 
       - name: An application behind laravel::main! under wasmtime serve, Spin and the laravel-wasi host
         run: ./scripts/test-wasi-app.sh
