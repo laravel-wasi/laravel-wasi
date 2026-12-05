@@ -442,8 +442,8 @@ fn web_routes(route: &mut Router) {
                 })
                 .create();
 
-            let (tick1_processed, tick1_remaining, tick2_processed, failed_count, push_acked) =
-                app.scope(async || -> laravel::Result<(u64, bool, u64, i64, bool)> {
+            let (tick1_processed, tick1_remaining, tick2_processed, failed_count, push_acked) = app
+                .scope(async || -> laravel::Result<(u64, bool, u64, i64, bool)> {
                     let conn = laravel::db::default_connection()?;
                     conn.query(
                         "CREATE TABLE IF NOT EXISTS jobs (
@@ -525,7 +525,13 @@ fn web_routes(route: &mut Router) {
                     let push_ok = delivered.outcome == JobOutcome::Succeeded
                         && delivered.action == DeliveryAction::Ack;
 
-                    Ok((t1.processed, t1.remaining_hint, t2.processed, failed, push_ok))
+                    Ok((
+                        t1.processed,
+                        t1.remaining_hint,
+                        t2.processed,
+                        failed,
+                        push_ok,
+                    ))
                 })
                 .await?;
 

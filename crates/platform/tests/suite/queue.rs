@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig as DbConfig;
-use laravel::config::queue::{
-    ConnectionConfig as QueueConfig, DatabaseFailedJobs, DatabaseQueue, FailedJobs,
-};
+use laravel::config::queue::{ConnectionConfig as QueueConfig, DatabaseFailedJobs, DatabaseQueue, FailedJobs};
 use laravel::container::Inject;
 use laravel::queue::events::JobOutcome;
 use laravel::queue::{Attempt, DeliveryAction, Queueable, TickOptions, job};
@@ -193,12 +191,10 @@ async fn dispatch_and_work_tick(cfg: &QueueSuiteConfig) -> Result<(), String> {
             .dispatch()
             .await
             .map_err(text)?;
-        SuiteRecordJob {
-            label: "second".into(),
-        }
-        .dispatch()
-        .await
-        .map_err(text)?;
+        SuiteRecordJob { label: "second".into() }
+            .dispatch()
+            .await
+            .map_err(text)?;
 
         let first = laravel::queue::work_tick(TickOptions {
             max_jobs: 1,
@@ -207,16 +203,16 @@ async fn dispatch_and_work_tick(cfg: &QueueSuiteConfig) -> Result<(), String> {
         })
         .await
         .map_err(text)?;
-        check(first.processed == 1 && first.failed == 0 && first.remaining_hint, || {
-            format!("unexpected first tick: {first:?}")
-        })?;
+        check(
+            first.processed == 1 && first.failed == 0 && first.remaining_hint,
+            || format!("unexpected first tick: {first:?}"),
+        )?;
 
-        let second = laravel::queue::work_tick(TickOptions::default())
-            .await
-            .map_err(text)?;
-        check(second.processed == 1 && second.failed == 0 && !second.remaining_hint, || {
-            format!("unexpected second tick: {second:?}")
-        })?;
+        let second = laravel::queue::work_tick(TickOptions::default()).await.map_err(text)?;
+        check(
+            second.processed == 1 && second.failed == 0 && !second.remaining_hint,
+            || format!("unexpected second tick: {second:?}"),
+        )?;
 
         let recorded = log.all();
         check(recorded == ["first", "second"], || {
@@ -274,12 +270,10 @@ async fn retries_failed_jobs_and_push_delivery(cfg: &QueueSuiteConfig) -> Result
         })?;
 
         // Push-delivery path (Workers Queues consumer settlement).
-        SuiteRecordJob {
-            label: "pushed".into(),
-        }
-        .dispatch()
-        .await
-        .map_err(text)?;
+        SuiteRecordJob { label: "pushed".into() }
+            .dispatch()
+            .await
+            .map_err(text)?;
         let payload: String = laravel::db::default_connection()
             .map_err(text)?
             .table("d2_jobs")

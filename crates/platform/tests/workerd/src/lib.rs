@@ -49,9 +49,11 @@ async fn fetch(_request: Request, env: Env, _context: Context) -> Result<Respons
     };
     let (cache_ok, cache_report) = cache::run(&platform, BINDINGS.kv).await;
     report.push_str(&cache_report);
-    Ok(Response::ok(report)?.with_status(if platform_ok && db_ok && queue_ok && cache_ok {
-        200
-    } else {
-        500
-    }))
+    Ok(
+        Response::ok(report)?.with_status(if platform_ok && db_ok && queue_ok && cache_ok {
+            200
+        } else {
+            500
+        }),
+    )
 }
