@@ -88,6 +88,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "database_wasi_memory",
             run: case_database_wasi_memory,
         },
+        ConformanceCase {
+            id: "rate_limit_and_cache_wasi",
+            run: case_rate_limit_and_cache_wasi,
+        },
     ]
 }
 
@@ -359,6 +363,30 @@ fn case_database_wasi_memory(
             || json["names"] != serde_json::json!(["alpha", "beta"])
         {
             return Err(format!("unexpected /db/wasi JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_rate_limit_and_cache_wasi(
+    client: HttpClient,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/rate-limit/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["counter"] != 5
+            || json["lock_acquired"] != true
+            || json["lock_contended"] != true
+            || json["first_remaining"] != 1
+            || json["second_remaining"] != 0
+            || json["throttled"] != true
+            || json["reset_remaining"] != 1
+            || json["kv_hit"] != true
+            || json["kv_rejects_atomic"] != true
+        {
+            return Err(format!("unexpected /rate-limit/wasi JSON: {json}"));
         }
         Ok(())
     })

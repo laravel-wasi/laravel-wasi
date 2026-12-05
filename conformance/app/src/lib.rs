@@ -172,6 +172,185 @@ fn web_routes(route: &mut Router) {
             .with_status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     });
+
+    route.get("/rate-limit/wasi", || async {
+        use laravel::cache::{self, KvBackend, KvStore, Store};
+        use laravel::config::Env;
+        use laravel::config::cache::{DatabaseStore as DatabaseStoreConfig, StoreConfig};
+        use laravel::config::database::ConnectionConfig;
+        use laravel::db;
+        use laravel::db::sqlx_wasi::{MemorySqlTransport, SqlTransport};
+        use laravel::rate_limit::{self, Limit};
+        use std::collections::BTreeMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct LocalKv(Mutex<BTreeMap<String, Vec<u8>>>);
+
+        impl KvBackend for LocalKv {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> Pin<Box<dyn Future<Output = laravel::Result<Option<Vec<u8>>>> + Send + 'a>>
+            {
+                let value = self.0.lock().expect("kv lock").get(key).cloned();
+                Box::pin(async move { Ok(value) })
+            }
+
+            fn put<'a>(
+                &'a self,
+                key: &'a str,
+                value: Vec<u8>,
+                _ttl: Option<Duration>,
+            ) -> Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>> {
+                self.0
+                    .lock()
+                    .expect("kv lock")
+                    .insert(key.to_owned(), value);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn delete<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>> {
+                self.0.lock().expect("kv lock").remove(key);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn list<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> Pin<Box<dyn Future<Output = laravel::Result<Vec<String>>> + Send + 'a>>
+            {
+                let keys = self
+                    .0
+                    .lock()
+                    .expect("kv lock")
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                Box::pin(async move { Ok(keys) })
+            }
+        }
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let transport: Arc<dyn SqlTransport> = Arc::new(MemorySqlTransport::new());
+            let app = Application::configure()
+                .replace_env(Env::default())
+                .with_config(move |config, _| {
+                    config.database.default = "wasi".into();
+                    config.database.connections.insert(
+                        "wasi".into(),
+                        ConnectionConfig::wasi_transport("conformance-rl", Arc::clone(&transport)),
+                    );
+                    config.cache.default = "database".into();
+                    config.cache.add_store(
+                        "database",
+                        StoreConfig::Database(DatabaseStoreConfig::default()),
+                    );
+                })
+                .create();
+
+            let (
+                counter,
+                lock_acquired,
+                lock_contended,
+                first_rem,
+                second_rem,
+                throttled,
+                reset_rem,
+            ) = app
+                .scope(async || -> laravel::Result<_> {
+                    let conn = db::default_connection()?;
+                    conn.schema()
+                        .create("cache", |table| {
+                            table.string("key").primary();
+                            table.text("value");
+                            table.timestamp("expiration").index();
+                        })
+                        .await?;
+                    conn.schema()
+                        .create("cache_locks", |table| {
+                            table.string("key").primary();
+                            table.string("owner");
+                            table.timestamp("expiration").index();
+                        })
+                        .await?;
+
+                    let c1 = cache::increment_or_add("hits", 2, Duration::from_secs(60)).await?;
+                    let c2 = cache::increment_or_add("hits", 3, Duration::from_secs(60)).await?;
+                    let _ = c1;
+
+                    let lock = cache::lock("conformance:job", Duration::from_secs(30))?;
+                    let lock_acquired = lock.acquire().await?;
+                    let contender = cache::lock("conformance:job", Duration::from_secs(30))?;
+                    let lock_contended = !contender.acquire().await?;
+                    let _ = lock.release().await?;
+
+                    let limit = Limit::per_minute(2);
+                    let first = rate_limit::attempt("conformance:rl", limit)
+                        .await?
+                        .expect("first attempt allowed");
+                    let second = rate_limit::attempt("conformance:rl", limit)
+                        .await?
+                        .expect("second attempt allowed");
+                    let third = rate_limit::attempt("conformance:rl", limit).await?;
+                    let throttled = third
+                        .err()
+                        .is_some_and(|denied| denied.retry_after().as_secs() > 0);
+                    rate_limit::clear("conformance:rl").await?;
+                    let reset = rate_limit::attempt("conformance:rl", limit)
+                        .await?
+                        .expect("allowed after clear");
+
+                    Ok((
+                        c2,
+                        lock_acquired,
+                        lock_contended,
+                        first.remaining(),
+                        second.remaining(),
+                        throttled,
+                        reset.remaining(),
+                    ))
+                })
+                .await?;
+
+            // Also verify KvStore plain value round-trip and non-atomic rejection.
+            let kv_store = KvStore::new(Arc::new(LocalKv::default()));
+            kv_store
+                .put("k", "\"v\"".into(), Duration::from_secs(60))
+                .await?;
+            let kv_hit = kv_store.get("k").await?.as_deref() == Some("\"v\"");
+            let kv_rejects_atomic = kv_store.increment("k", 1).await.is_err();
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "counter": counter,
+                "lock_acquired": lock_acquired,
+                "lock_contended": lock_contended,
+                "first_remaining": first_rem,
+                "second_remaining": second_rem,
+                "throttled": throttled,
+                "reset_remaining": reset_rem,
+                "kv_hit": kv_hit,
+                "kv_rejects_atomic": kv_rejects_atomic,
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
 }
 
 fn api_routes(route: &mut Router) {

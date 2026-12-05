@@ -23,6 +23,8 @@
 //! value. Counters, rate limits and locks go through [`Sql`], whose [`Sql::batch`] is atomic.
 
 pub mod fake;
+#[cfg(feature = "cache")]
+pub mod kv_cache;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", feature = "runtime-wasi"))]
 pub mod spin;
 pub mod sql_transport;

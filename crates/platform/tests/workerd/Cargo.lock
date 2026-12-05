@@ -1001,6 +1001,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-cache"
+version = "0.1.5"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "jiff",
+ "laravel-rust-core",
+ "laravel-rust-redis",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "laravel-rust-core"
 version = "0.1.5"
 dependencies = [
@@ -1115,12 +1134,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-redis"
+version = "0.1.5"
+dependencies = [
+ "futures-util",
+ "inventory",
+ "laravel-rust-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "laravel-wasi-platform"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "getrandom 0.4.3",
  "js-sys",
+ "laravel-rust-cache",
  "laravel-wasi-rt",
  "serde",
  "sqlx-wasi",
@@ -1133,6 +1167,7 @@ name = "laravel-wasi-platform-workerd"
 version = "0.0.0"
 dependencies = [
  "console_error_panic_hook",
+ "laravel-rust-cache",
  "laravel-rust-database",
  "laravel-wasi-platform",
  "sqlx-wasi",

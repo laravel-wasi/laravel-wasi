@@ -6,6 +6,8 @@ use laravel_platform::sql_transport::register_spin_sqlite;
 use wstd::http::body::Body;
 use wstd::http::{Error, Request, Response, StatusCode};
 
+#[path = "../../suite/cache.rs"]
+mod cache;
 #[path = "../../suite/database.rs"]
 mod database;
 #[path = "../../suite/mod.rs"]
@@ -26,7 +28,8 @@ const BINDINGS: suite::Bindings = suite::Bindings {
 #[wstd::http_server]
 async fn main(_request: Request<Body>) -> Result<Response<Body>, Error> {
     let (passed, report) = laravel_rt::block_on(async {
-        let (platform_ok, mut report) = suite::run(&SpinPlatform::new(), BINDINGS).await;
+        let platform = SpinPlatform::new();
+        let (platform_ok, mut report) = suite::run(&platform, BINDINGS).await;
         let db_ok = match register_spin_sqlite(BINDINGS.sql) {
             Ok(transport) => {
                 let cfg = database::DbSuiteConfig {
@@ -43,7 +46,9 @@ async fn main(_request: Request<Body>) -> Result<Response<Body>, Error> {
                 false
             }
         };
-        (platform_ok && db_ok, report)
+        let (cache_ok, cache_report) = cache::run(&platform, BINDINGS.kv).await;
+        report.push_str(&cache_report);
+        (platform_ok && db_ok && cache_ok, report)
     });
     let status = if passed {
         StatusCode::OK
