@@ -9,6 +9,8 @@ use worker::{Context, Env, Request, Response, Result, event};
 mod cache;
 #[path = "../../suite/database.rs"]
 mod database;
+#[path = "../../suite/queue.rs"]
+mod queue;
 #[path = "../../suite/mod.rs"]
 mod suite;
 
@@ -25,23 +27,31 @@ async fn fetch(_request: Request, env: Env, _context: Context) -> Result<Respons
     console_error_panic_hook::set_once();
     let platform = WorkersPlatform::new(env.clone());
     let (platform_ok, mut report) = suite::run(&platform, BINDINGS).await;
-    let db_ok = match register_d1(&env, BINDINGS.sql) {
+    let (db_ok, queue_ok) = match register_d1(&env, BINDINGS.sql) {
         Ok(transport) => {
+            let url = format!("d1://{}", BINDINGS.sql);
             let cfg = database::DbSuiteConfig {
-                url: format!("d1://{}", BINDINGS.sql),
-                transport,
+                url: url.clone(),
+                transport: transport.clone(),
                 interactive_transactions: false,
             };
             let (ok, db_report) = database::run(&cfg).await;
             report.push_str(&db_report);
-            ok
+            let qcfg = queue::QueueSuiteConfig { url, transport };
+            let (q_ok, q_report) = queue::run(&qcfg).await;
+            report.push_str(&q_report);
+            (ok, q_ok)
         }
         Err(err) => {
             report.push_str(&format!("FAIL register_d1: {err}\n"));
-            false
+            (false, false)
         }
     };
     let (cache_ok, cache_report) = cache::run(&platform, BINDINGS.kv).await;
     report.push_str(&cache_report);
-    Ok(Response::ok(report)?.with_status(if platform_ok && db_ok && cache_ok { 200 } else { 500 }))
+    Ok(Response::ok(report)?.with_status(if platform_ok && db_ok && queue_ok && cache_ok {
+        200
+    } else {
+        500
+    }))
 }

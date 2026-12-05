@@ -31,6 +31,8 @@ pub mod sql_transport;
 pub mod system;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi"), feature = "runtime-workers"))]
 pub mod workers;
+#[cfg(feature = "queue")]
+pub mod workers_queue;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

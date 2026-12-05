@@ -10,10 +10,12 @@ crate-type = ["cdylib"]
 
 [dependencies]
 console_error_panic_hook = "0.1"
+laravel = { package = "laravel-rust", path = "../../../../framework", default-features = false, features = ["database-wasi", "runtime-workers"] }
 laravel_cache = { package = "laravel-rust-cache", path = "../../../../framework/crates/cache", default-features = false }
 laravel_database = { package = "laravel-rust-database", path = "../../../../framework/crates/database", default-features = false, features = ["database-wasi"] }
-laravel-wasi-platform = { path = "../..", default-features = false, features = ["runtime-workers", "cache"] }
+laravel-wasi-platform = { path = "../..", default-features = false, features = ["runtime-workers", "cache", "queue"] }
+serde = { version = "1", features = ["derive"] }
 sqlx-wasi = { path = "../../../../framework/crates/sqlx-wasi" }
-worker = { version = "0.9", features = ["d1"] }
+worker = { version = "0.9", features = ["d1", "queue"] }
 
 [workspace]
