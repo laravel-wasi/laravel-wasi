@@ -6,8 +6,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+laravel_database = { package = "laravel-rust-database", path = "../../../../framework/crates/database", default-features = false, features = ["database-wasi"] }
 laravel-wasi-platform = { path = "../..", default-features = false, features = ["runtime-wasi"] }
 laravel-wasi-rt = { path = "../../../../framework/crates/rt", default-features = false, features = ["runtime-wasi"] }
+sqlx-wasi = { path = "../../../../framework/crates/sqlx-wasi" }
 wstd = "0.6.8"
 
 [features]
