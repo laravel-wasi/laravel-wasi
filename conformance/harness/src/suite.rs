@@ -96,6 +96,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "queue_wasi",
             run: case_queue_wasi,
         },
+        ConformanceCase {
+            id: "schedule_wasi",
+            run: case_schedule_wasi,
+        },
     ]
 }
 
@@ -410,6 +414,34 @@ fn case_queue_wasi(client: HttpClient) -> Pin<Box<dyn Future<Output = Result<(),
             || json["recorded"] != serde_json::json!(["one", "retry:ok@2", "pushed"])
         {
             return Err(format!("unexpected /queue/wasi JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_schedule_wasi(
+    client: HttpClient,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/schedule/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["tick1_due"] != 1
+            || json["tick1_ran"] != 1
+            || json["tick2_due"] != 2
+            || json["tick2_ran"] != 2
+            || json["tick3_ran"] != 1
+            || json["tick3_skipped_locked"] != 1
+            || json["recorded"]
+                != serde_json::json!([
+                    "every_minute",
+                    "every_minute",
+                    "every_minute",
+                    "hourly_once"
+                ])
+        {
+            return Err(format!("unexpected /schedule/wasi JSON: {json}"));
         }
         Ok(())
     })
