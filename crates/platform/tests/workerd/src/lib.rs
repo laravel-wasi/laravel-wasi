@@ -5,6 +5,8 @@ use laravel_platform::sql_transport::register_d1;
 use laravel_platform::workers::WorkersPlatform;
 use worker::{Context, Env, Request, Response, Result, event};
 
+#[path = "../../suite/cache.rs"]
+mod cache;
 #[path = "../../suite/database.rs"]
 mod database;
 #[path = "../../suite/mod.rs"]
@@ -21,7 +23,8 @@ const BINDINGS: suite::Bindings = suite::Bindings {
 #[event(fetch)]
 async fn fetch(_request: Request, env: Env, _context: Context) -> Result<Response> {
     console_error_panic_hook::set_once();
-    let (platform_ok, mut report) = suite::run(&WorkersPlatform::new(env.clone()), BINDINGS).await;
+    let platform = WorkersPlatform::new(env.clone());
+    let (platform_ok, mut report) = suite::run(&platform, BINDINGS).await;
     let db_ok = match register_d1(&env, BINDINGS.sql) {
         Ok(transport) => {
             let cfg = database::DbSuiteConfig {
@@ -38,5 +41,7 @@ async fn fetch(_request: Request, env: Env, _context: Context) -> Result<Respons
             false
         }
     };
-    Ok(Response::ok(report)?.with_status(if platform_ok && db_ok { 200 } else { 500 }))
+    let (cache_ok, cache_report) = cache::run(&platform, BINDINGS.kv).await;
+    report.push_str(&cache_report);
+    Ok(Response::ok(report)?.with_status(if platform_ok && db_ok && cache_ok { 200 } else { 500 }))
 }

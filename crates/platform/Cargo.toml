@@ -16,10 +16,14 @@ runtime-wasi = ["laravel_rt/runtime-wasi", "dep:wit-bindgen"]
 # Disks through `laravel-wasi:blob`, which only the laravel-wasi host provides.
 host-blob = ["runtime-wasi"]
 runtime-workers = ["laravel_rt/runtime-workers", "dep:js-sys", "dep:serde", "dep:worker"]
+# Bridges `crate::Kv` to `laravel_cache::cache::KvStore` / `KvBackend`.
+cache = ["dep:futures-util", "dep:laravel_cache"]
 
 [dependencies]
 async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, optional = true }
 getrandom = "0.4"
+laravel_cache = { package = "laravel-rust-cache", path = "../../framework/crates/cache", default-features = false, optional = true }
 laravel_rt = { package = "laravel-wasi-rt", path = "../../framework/crates/rt", default-features = false }
 sqlx-wasi = { path = "../../framework/crates/sqlx-wasi" }
 thiserror = "2"
