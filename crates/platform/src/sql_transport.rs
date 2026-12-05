@@ -64,7 +64,10 @@ impl PlatformSqlTransport {
     ///
     /// When `interactive_transactions` is `true`, [`SqlTransport::open_session`] opens a fresh
     /// underlying [`crate::Sql`] handle from `platform` so concurrent or `outside_transaction()`
-    /// connections do not share an active SQLite transaction handle.
+    /// connections do not share an active SQLite transaction handle. This assumes `platform.sql(name)`
+    /// connects to the same shared/file-backed database across handles (as in `laravel-wasi` host
+    /// and file-backed Spin SQLite); for a single-handle in-memory SQLite binding, construct via
+    /// [`PlatformSqlTransport::new`] instead so leases reuse that handle.
     ///
     /// # Errors
     ///
