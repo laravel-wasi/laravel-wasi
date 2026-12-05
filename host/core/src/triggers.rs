@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use http::StatusCode;
 use http_body_util::BodyExt as _;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use wasmtime::error::Context as _;
 
 use crate::{Host, console};
@@ -269,7 +269,7 @@ fn parse_schedule_report(status: StatusCode, body: &[u8]) -> wasmtime::Result<Sc
 /// Running background trigger loops owned by [`Host::serve`].
 pub(crate) struct TriggerGuard {
     stop: watch::Sender<bool>,
-    handles: Vec<JoinHandle<()>>,
+    tasks: JoinSet<()>,
 }
 
 impl TriggerGuard {
@@ -287,25 +287,25 @@ impl TriggerGuard {
         if !triggers.is_enabled() {
             return Ok(Self {
                 stop,
-                handles: Vec::new(),
+                tasks: JoinSet::new(),
             });
         }
         let key = console::signing_key(&host.handler.state().options.env)?;
-        let mut handles = Vec::new();
+        let mut tasks = JoinSet::new();
 
         if let Some(queue) = triggers.queue.clone() {
             let host = host.clone();
             let key = key.clone();
             let rx = rx.clone();
-            handles.push(tokio::spawn(run_queue_loop(host, key, queue, rx)));
+            tasks.spawn(run_queue_loop(host, key, queue, rx));
         }
 
         if let Some(schedule) = triggers.schedule.clone() {
             let host = host.clone();
-            handles.push(tokio::spawn(run_schedule_loop(host, key, schedule, rx)));
+            tasks.spawn(run_schedule_loop(host, key, schedule, rx));
         }
 
-        Ok(Self { stop, handles })
+        Ok(Self { stop, tasks })
     }
 
     /// Signals all trigger loops to stop starting new ticks immediately.
@@ -317,21 +317,13 @@ impl TriggerGuard {
     /// Any trigger task still running after `limit` is aborted so it cannot outlive shutdown.
     pub(crate) async fn shutdown(mut self, limit: Duration) {
         self.signal_stop();
-        if self.handles.is_empty() {
+        if self.tasks.is_empty() {
             return;
         }
-        let wait_all = async {
-            for handle in &mut self.handles {
-                let _ = handle.await;
-            }
-        };
+        let wait_all = async { while self.tasks.join_next().await.is_some() {} };
         if tokio::time::timeout(limit, wait_all).await.is_err() {
-            for handle in &self.handles {
-                handle.abort();
-            }
-            for handle in self.handles {
-                let _ = handle.await;
-            }
+            self.tasks.abort_all();
+            while self.tasks.join_next().await.is_some() {}
             tracing::warn!(
                 "background triggers were still in flight {limit:?} after shutdown started, and were aborted"
             );
@@ -554,22 +546,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_aborts_stuck_trigger_tasks_after_deadline() {
+    async fn shutdown_aborts_stuck_trigger_tasks_after_partial_drain() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let (stop, _rx) = watch::channel(false);
-        let completed_after_deadline = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&completed_after_deadline);
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            flag.store(true, Ordering::SeqCst);
+        let (stop, mut rx) = watch::channel(false);
+        let fast_stopped = Arc::new(AtomicBool::new(false));
+        let fast_flag = Arc::clone(&fast_stopped);
+        let stuck_completed = Arc::new(AtomicBool::new(false));
+        let stuck_flag = Arc::clone(&stuck_completed);
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _ = rx.changed().await;
+            fast_flag.store(true, Ordering::SeqCst);
         });
-        let guard = TriggerGuard {
-            stop,
-            handles: vec![handle],
-        };
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            stuck_flag.store(true, Ordering::SeqCst);
+        });
+
+        let guard = TriggerGuard { stop, tasks };
         guard.shutdown(Duration::from_millis(20)).await;
-        assert!(!completed_after_deadline.load(Ordering::SeqCst));
+        assert!(fast_stopped.load(Ordering::SeqCst));
+        assert!(!stuck_completed.load(Ordering::SeqCst));
     }
 }
