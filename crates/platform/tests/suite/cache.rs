@@ -55,8 +55,9 @@ fn text<E: std::fmt::Display>(error: E) -> String {
 }
 
 async fn plain_kv_roundtrip(kv: Arc<dyn Kv>) -> Result<(), String> {
-    let store = kv_store(kv);
+    let store = kv_store(Arc::clone(&kv));
     let key = "d1:cache:greeting";
+    kv.set("d1:outside:keep", b"stay").await.map_err(text)?;
 
     store
         .put(key, "\"hello-d1\"".into(), Duration::from_secs(60))
@@ -84,6 +85,11 @@ async fn plain_kv_roundtrip(kv: Arc<dyn Kv>) -> Result<(), String> {
     check(after_flush.is_none(), || {
         format!("expected None after flush, got {after_flush:?}")
     })?;
+    let kept = kv.get("d1:outside:keep").await.map_err(text)?;
+    check(kept.as_deref() == Some(b"stay".as_slice()), || {
+        format!("flush deleted non-cache key: {kept:?}")
+    })?;
+    kv.delete("d1:outside:keep").await.map_err(text)?;
     Ok(())
 }
 

@@ -2,8 +2,11 @@
 //!
 //! Plain cache values live in the target's KV binding (Spin `key-value@2.0.0`, host KV, or
 //! Cloudflare Workers KV) with the expiry timestamp embedded inside the stored JSON envelope by
-//! [`KvStore`]. Because [`crate::Kv`] is not atomic, counters, rate limits, and distributed locks
-//! must use a SQL-backed store (which can be attached for locks via [`kv_store_with_locks`]).
+//! [`KvStore`]. Keys are namespaced under a prefix (default [`DEFAULT_KEY_PREFIX`]) so
+//! `KvStore::flush` never deletes unrelated keys sharing the same KV binding.
+//!
+//! Because [`crate::Kv`] is not atomic, counters, rate limits, and distributed locks must use a
+//! SQL-backed store (which can be attached for locks via [`kv_store_with_locks`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,17 +16,31 @@ use laravel_cache::cache::{KvBackend, KvStore, Store};
 
 use crate::{Kv, KvError, Platform};
 
+/// Default key prefix isolating cache entries from unrelated keys in the same KV binding.
+pub const DEFAULT_KEY_PREFIX: &str = "laravel_cache:";
+
 /// Adapts an `Arc<dyn crate::Kv>` into a [`laravel_cache::cache::KvBackend`].
 #[derive(Clone, Debug)]
 pub struct PlatformKvBackend {
     kv: Arc<dyn Kv>,
+    prefix: String,
 }
 
 impl PlatformKvBackend {
-    /// Wraps an already-opened [`Kv`] capability.
+    /// Wraps an already-opened [`Kv`] capability using [`DEFAULT_KEY_PREFIX`].
     #[must_use]
     pub fn new(kv: Arc<dyn Kv>) -> Self {
-        Self { kv }
+        Self {
+            kv,
+            prefix: DEFAULT_KEY_PREFIX.to_owned(),
+        }
+    }
+
+    /// Sets a custom key namespace prefix isolating cache keys from other keys in the binding.
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
     }
 
     /// Opens a named KV binding from `platform` and wraps it as a [`PlatformKvBackend`].
@@ -36,13 +53,28 @@ impl PlatformKvBackend {
     pub fn inner(&self) -> &Arc<dyn Kv> {
         &self.kv
     }
+
+    /// Returns the key namespace prefix applied to every KV operation.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn scoped_key(&self, key: &str) -> String {
+        if self.prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{}{key}", self.prefix)
+        }
+    }
 }
 
 impl KvBackend for PlatformKvBackend {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel_cache::Result<Option<Vec<u8>>>> {
+        let scoped = self.scoped_key(key);
         Box::pin(async move {
             self.kv
-                .get(key)
+                .get(&scoped)
                 .await
                 .map_err(|err| laravel_cache::Error::from(anyhow_like(err)))
         })
@@ -54,30 +86,38 @@ impl KvBackend for PlatformKvBackend {
         value: Vec<u8>,
         _ttl: Option<Duration>,
     ) -> BoxFuture<'a, laravel_cache::Result<()>> {
+        let scoped = self.scoped_key(key);
         Box::pin(async move {
             self.kv
-                .set(key, &value)
+                .set(&scoped, &value)
                 .await
                 .map_err(|err| laravel_cache::Error::from(anyhow_like(err)))
         })
     }
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel_cache::Result<()>> {
+        let scoped = self.scoped_key(key);
         Box::pin(async move {
             self.kv
-                .delete(key)
+                .delete(&scoped)
                 .await
                 .map_err(|err| laravel_cache::Error::from(anyhow_like(err)))
         })
     }
 
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, laravel_cache::Result<Vec<String>>> {
-        let prefix = (!prefix.is_empty()).then_some(prefix);
+        let scoped = self.scoped_key(prefix);
         Box::pin(async move {
-            self.kv
-                .keys(prefix)
+            let filter = (!scoped.is_empty()).then_some(scoped.as_str());
+            let keys = self
+                .kv
+                .keys(filter)
                 .await
-                .map_err(|err| laravel_cache::Error::from(anyhow_like(err)))
+                .map_err(|err| laravel_cache::Error::from(anyhow_like(err)))?;
+            Ok(keys
+                .into_iter()
+                .filter_map(|key| key.strip_prefix(&self.prefix).map(str::to_owned))
+                .collect())
         })
     }
 }
@@ -108,6 +148,9 @@ mod tests {
     #[tokio::test]
     async fn platform_kv_store_roundtrip_and_non_atomic_errors() {
         let kv: Arc<dyn Kv> = Arc::new(MemoryKv::new());
+        kv.set("unrelated:keep", b"untouched")
+            .await
+            .expect("seed unrelated key");
         let store = kv_store(Arc::clone(&kv));
 
         store
@@ -135,6 +178,11 @@ mod tests {
             .expect("put a");
         store.flush().await.expect("flush");
         assert_eq!(store.get("a").await.expect("get after flush"), None);
+        assert_eq!(
+            kv.get("unrelated:keep").await.expect("get unrelated"),
+            Some(b"untouched".to_vec()),
+            "flush must not delete non-cache keys sharing the KV binding"
+        );
     }
 
     #[tokio::test]
