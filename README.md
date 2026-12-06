@@ -2,7 +2,7 @@
 
 **Laravel for Rust, compiled to WebAssembly.** Write one Laravel-style Rust app and ship it to Wasmtime, Spin, Cloudflare Workers, or a plain native server.
 
-> **Status: early and in active development.** Application fixtures build and serve on Wasmtime, Spin, and Workers. The [laravel-wasi host](docs/host.md) can load a `laravel.toml` manifest, but the starter and CLI are not ready. Follow [PLAN.md](PLAN.md) for what is done and what is next.
+> **Status: active development toward v1.** The starter app, CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`), host runtime, and conformance matrix run across native, `laravel-wasi-host` (Wasmtime), Spin, and Cloudflare Workers (`workerd`). Follow [PLAN.md](PLAN.md) for remaining hardening gates and [docs/index.md](docs/index.md) for documentation.
 
 ## Why
 
@@ -68,6 +68,19 @@ These ran as throwaway spikes before any framework code was written. Details and
 2. **Preview 1:** the starter app with auth and Postgres on the laravel-wasi host, Wasmtime and Spin.
 3. **Preview 2:** the same app on Cloudflare Workers with D1.
 4. **v1:** queues, scheduler, cache, storage, mail, the `laravel-wasi` CLI and the cloud packagers.
+
+## Documentation
+
+- [Documentation Home](docs/index.md)
+- [Installation & Quick Start](docs/install.md)
+- [Project Structure](docs/structure.md)
+- [Targets & Per-Target Limits](docs/targets.md)
+- [Support Matrix (generated from F1 conformance)](docs/support-matrix.md)
+- [Host Runtime (`laravel-wasi-host`)](docs/host.md)
+- [Contracts & Request Signing](docs/contracts.md)
+- [Database on WASI & Workers](docs/database-wasi.md)
+- [Authentication & Sessions](docs/auth.md)
+- [Benchmarks & Budgets](docs/benchmarks.md)
 
 ## Development
 
