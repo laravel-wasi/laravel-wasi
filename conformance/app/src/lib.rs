@@ -83,12 +83,21 @@ impl ConformanceFlakyJob {
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_config(|config, _| {
+            use laravel::config::features::Store as FeatureStore;
             use laravel::config::mail::{MailerConfig, Resend};
+            use laravel::config::workflow::StoreConfig as WorkflowStore;
             config.mail.from = laravel::mail::Address::new("no-reply@conformance.test");
             config.mail.add_mailer("log", MailerConfig::Log);
             config
                 .mail
                 .add_mailer("resend", Resend::new("re_conformance_key"));
+            config.queue.default = "sync".into();
+            config.workflow.default = "memory".into();
+            config
+                .workflow
+                .stores
+                .insert("memory".into(), WorkflowStore::Memory);
+            config.features.store = FeatureStore::Memory;
         })
         .with_views(|views, _| {
             views.embed(laravel::embed!("resources/views"));
@@ -846,6 +855,82 @@ fn web_routes(route: &mut Router) {
                 "resend_requests": resend_requests,
                 "mail_fake_ok": true,
                 "notification_fake_ok": true,
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
+
+    // D7: events, workflows (memory store), and feature flags (memory store).
+    route.get("/d7/wasi", || async {
+        use laravel::event::{self, Event};
+        use laravel::feature::{HasFeatures, ScopeKey, flag};
+        use laravel::queue::Queueable;
+        use laravel::workflow::{self, Run, Status, workflow};
+
+        #[derive(Event, Clone)]
+        struct ConformancePing;
+
+        #[derive(Queueable)]
+        struct ConformanceFlow {
+            seed: u32,
+        }
+
+        #[workflow(name = "conformance.d7.flow", queue = "default")]
+        impl ConformanceFlow {
+            async fn handle(self, run: &Run) -> laravel::Result<u32> {
+                let step_val = run
+                    .step("compute", async { Ok::<_, laravel::Error>(self.seed + 10) })
+                    .await?;
+                Ok(step_val)
+            }
+        }
+
+        struct ConformanceMember(u64);
+        impl HasFeatures for ConformanceMember {
+            fn feature_key(&self) -> ScopeKey {
+                ScopeKey::new("conformance_member", self.0)
+            }
+        }
+
+        #[flag]
+        async fn conformance_flag(member: &ConformanceMember) -> bool {
+            member.0.is_multiple_of(2)
+        }
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let ev_fake = event::fake();
+            ConformancePing.dispatch().await?;
+            ev_fake.assert_dispatched::<ConformancePing>();
+            drop(ev_fake);
+
+            let run_id = ConformanceFlow { seed: 32 }.start().await?;
+            let info = workflow::find(run_id).await?;
+            let workflow_output = info
+                .as_ref()
+                .filter(|r| r.status() == Status::Completed)
+                .and_then(|r| r.output::<u32>().ok().flatten());
+
+            let even = ConformanceMember(2);
+            let odd = ConformanceMember(3);
+            let even_default = even.features().active(conformance_flag).await?;
+            let odd_default = odd.features().active(conformance_flag).await?;
+            odd.features().activate(conformance_flag).await?;
+            let odd_override = odd.features().active(conformance_flag).await?;
+            odd.features().forget(conformance_flag).await?;
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "event_fake_ok": true,
+                "workflow_output": workflow_output,
+                "feature_ok": even_default && !odd_default && odd_override,
             }))
         };
 

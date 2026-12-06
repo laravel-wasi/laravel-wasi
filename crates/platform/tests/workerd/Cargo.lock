@@ -2182,6 +2182,7 @@ dependencies = [
  "laravel-rust-http",
  "laravel-rust-queue",
  "laravel-rust-queue-macros",
+ "laravel-wasi-rt",
  "serde",
  "serde_json",
  "serde_urlencoded",

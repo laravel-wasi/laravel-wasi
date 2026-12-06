@@ -63,7 +63,9 @@ fn configure() -> ApplicationBuilder {
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             {
+                use laravel::config::features::Store as FeatureStore;
                 use laravel::config::mail::{MailerConfig, Resend, Ses};
+                use laravel::config::workflow::StoreConfig as WorkflowStore;
                 config.mail.from = laravel::mail::Address::new("no-reply@workers.test");
                 config.mail.add_mailer(
                     "resend",
@@ -77,6 +79,13 @@ fn configure() -> ApplicationBuilder {
                         .credentials("AKIAWORKERS", "workers-secret-key"),
                 );
                 config.mail.add_mailer("log", MailerConfig::Log);
+                config.queue.default = "sync".into();
+                config.workflow.default = "memory".into();
+                config
+                    .workflow
+                    .stores
+                    .insert("memory".into(), WorkflowStore::Memory);
+                config.features.store = FeatureStore::Memory;
             }
             #[cfg(all(
                 not(target_os = "wasi"),
@@ -327,6 +336,69 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     resend_sent.id().unwrap_or("none"),
                     ses_sent.id().unwrap_or("none"),
                     if log_sent.id().is_none() { "ok" } else { "unexpected" },
+                ))
+            });
+            // D7: events, durable workflows (laravel_rt Instant/interval_at/timeout), and feature
+            // flags live inside Cloudflare Workers (workerd).
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            route.get("/d7-roundtrip", || async {
+                use laravel::event::{self, Event};
+                use laravel::feature::{self, flag};
+                use laravel::queue::Queueable;
+                use laravel::workflow::{self, Run, Status, workflow};
+
+                #[derive(Event, Clone)]
+                struct WorkersPing;
+
+                #[derive(Queueable)]
+                struct WorkersFlow {
+                    seed: u32,
+                }
+
+                #[workflow(name = "workers.d7.flow", queue = "default")]
+                impl WorkersFlow {
+                    async fn handle(self, run: &Run) -> laravel::Result<u32> {
+                        let doubled = run
+                            .step("double", async { Ok::<_, laravel::Error>(self.seed * 2) })
+                            .await?;
+                        let bonus = run
+                            .wait_for::<u32>(format!("workers.bonus.{}", self.seed))
+                            .await?;
+                        Ok(doubled + bonus)
+                    }
+                }
+
+                #[flag]
+                async fn workers_d7_flag() -> bool {
+                    false
+                }
+
+                // 1. Events + fake
+                let ev_fake = event::fake();
+                WorkersPing.dispatch().await?;
+                ev_fake.assert_dispatched::<WorkersPing>();
+                drop(ev_fake);
+
+                // 2. Workflow: start -> advance (runs step & suspends) -> resume -> complete
+                // (exercises laravel_rt::Instant + laravel_rt::interval_at in workerd).
+                let run_id = WorkersFlow { seed: 21 }.start().await?;
+                workflow::resume("workers.bonus.21", 8_u32).await?;
+                let info = workflow::find(run_id).await?;
+                let workflow_ok = info
+                    .as_ref()
+                    .is_some_and(|r| r.status() == Status::Completed && r.output::<u32>().ok().flatten() == Some(50));
+
+                // 3. Feature flags: default -> activate -> deactivate -> forget
+                let initially_inactive = !feature::active(workers_d7_flag).await?;
+                feature::activate(workers_d7_flag).await?;
+                let now_active = feature::active(workers_d7_flag).await?;
+                feature::forget(workers_d7_flag).await?;
+                let feature_ok = initially_inactive && now_active;
+
+                Ok::<_, laravel::Error>(format!(
+                    "event=ok|workflow={}|feature={}",
+                    if workflow_ok { "ok" } else { "fail" },
+                    if feature_ok { "ok" } else { "fail" },
                 ))
             });
             // The fixture manifest allows `127.0.0.1:55436` over HTTP, `localhost:55436` over TCP and
