@@ -277,7 +277,13 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
             )?);
         }
         PackageTarget::Ec2 => {
-            let service = render_systemd_unit(&manifest, &component);
+            let explicit_component =
+                if opts.component_override.is_some() || manifest.app.component.is_none() {
+                    Some(component.as_str())
+                } else {
+                    None
+                };
+            let service = render_systemd_unit(&manifest, explicit_component);
             let env_example = render_env_example(&manifest);
             written.push(write_file(
                 &out_dir.join(format!("{}.service", manifest.app.name)),
@@ -405,7 +411,7 @@ fn spin_outbound_host(entry: &str) -> String {
     let Ok(parsed) = AllowedHost::parse(entry) else {
         return entry.to_owned();
     };
-    if parsed.scheme == "http" || parsed.scheme == "https" {
+    if matches!(parsed.scheme.as_str(), "http" | "https" | "udp") {
         return entry.to_owned();
     }
     let host = if parsed.host.contains(':') {
@@ -414,6 +420,22 @@ fn spin_outbound_host(entry: &str) -> String {
         parsed.host
     };
     format!("tcp://{host}:{}", parsed.port)
+}
+
+fn systemd_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn toml_string(s: &str) -> String {
@@ -746,8 +768,12 @@ node_modules
 }
 
 /// Renders a systemd service unit for EC2 / Linux VM deployment.
+///
+/// When `component_override` is `None`, the unit omits the positional component
+/// argument so `laravel-wasi-host` resolves `app.component` from the deployed
+/// `/srv/<app>/laravel.toml` on each restart.
 #[must_use]
-pub fn render_systemd_unit(manifest: &Manifest, component: &str) -> String {
+pub fn render_systemd_unit(manifest: &Manifest, component_override: Option<&str>) -> String {
     let app = &manifest.app.name;
     let port = manifest
         .deploy
@@ -756,10 +782,21 @@ pub fn render_systemd_unit(manifest: &Manifest, component: &str) -> String {
         .and_then(|o| o.port)
         .unwrap_or(8080);
     let mem_max_mb = manifest.limits.max_memory_mb.saturating_mul(2).max(256);
-    let component_arg = if Path::new(component).is_absolute() {
-        component.to_owned()
-    } else {
-        format!("/srv/{app}/{component}")
+    let exec_start = match component_override {
+        Some(component) => {
+            let component_arg = if Path::new(component).is_absolute() {
+                component.to_owned()
+            } else {
+                format!("/srv/{app}/{component}")
+            };
+            format!(
+                "/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port} {}",
+                systemd_quote(&component_arg)
+            )
+        }
+        None => format!(
+            "/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port}"
+        ),
     };
 
     format!(
@@ -775,7 +812,7 @@ User=laravel
 Group=laravel
 WorkingDirectory=/srv/{app}
 EnvironmentFile=/etc/{app}/env
-ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port} {component_arg}
+ExecStart={exec_start}
 Restart=on-failure
 RestartSec=2
 MemoryMax={mem_max_mb}M
@@ -824,10 +861,12 @@ pub fn render_azure_host_json(manifest: &Manifest) -> String {
   }},
   "customHandler": {{
     "description": {{
-      "defaultExecutablePath": "sh",
+      "defaultExecutablePath": "laravel-wasi-host",
       "arguments": [
-        "-c",
-        "exec laravel-wasi-host --manifest laravel.toml --listen \"127.0.0.1:${{FUNCTIONS_CUSTOMHANDLER_PORT}}\""
+        "--manifest",
+        "laravel.toml",
+        "--listen",
+        "127.0.0.1:%FUNCTIONS_CUSTOMHANDLER_PORT%"
       ]
     }},
     "enableForwardingHttpRequest": true
@@ -946,7 +985,7 @@ APP_ENV = { env = "APP_ENV", default = "production" }
 APP_KEY = { env = "APP_KEY", secret = true }
 
 [outbound]
-allowed_hosts = ["https://api.resend.com", "postgres://db.internal:5432"]
+allowed_hosts = ["https://api.resend.com", "postgres://db.internal:5432", "udp://metrics.internal:8125"]
 
 [limits]
 max_memory_mb = 256
@@ -975,7 +1014,7 @@ route_prefix = "api"
         assert!(spin.contains("route = \"/app/...\""));
         assert!(spin.contains("key_value_stores = [\"default\"]"));
         assert!(spin.contains(
-            "allowed_outbound_hosts = [\"https://api.resend.com\", \"tcp://db.internal:5432\"]"
+            "allowed_outbound_hosts = [\"https://api.resend.com\", \"tcp://db.internal:5432\", \"udp://metrics.internal:8125\"]"
         ));
         assert!(spin.contains("APP_NAME = \"Demo App\""));
         assert!(spin.contains("APP_ENV = \"production\""));
@@ -1018,17 +1057,21 @@ route_prefix = "api"
             "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${PORT:-9000} /app/app.wasm\"]"
         ));
 
-        let unit = render_systemd_unit(&manifest, "build/custom.wasm");
-        assert!(unit.contains(
-            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000 /srv/demo-app/build/custom.wasm"
+        let manifest_unit = render_systemd_unit(&manifest, None);
+        assert!(manifest_unit.contains(
+            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000\n"
         ));
-        assert!(unit.contains("MemoryMax=512M"));
+        assert!(manifest_unit.contains("MemoryMax=512M"));
+
+        let override_unit = render_systemd_unit(&manifest, Some("build/prod release%1$v.wasm"));
+        assert!(override_unit.contains(
+            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000 \"/srv/demo-app/build/prod release%%1$$v.wasm\"\n"
+        ));
 
         let azure = render_azure_host_json(&manifest);
         assert!(azure.contains("\"routePrefix\": \"api\""));
-        assert!(azure.contains("\"defaultExecutablePath\": \"sh\""));
-        assert!(azure.contains("--listen"));
-        assert!(azure.contains("FUNCTIONS_CUSTOMHANDLER_PORT"));
+        assert!(azure.contains("\"defaultExecutablePath\": \"laravel-wasi-host\""));
+        assert!(azure.contains("\"127.0.0.1:%FUNCTIONS_CUSTOMHANDLER_PORT%\""));
 
         let gcp = render_gcp_service_yaml(&manifest);
         assert!(gcp.contains("kind: Service"));
