@@ -266,6 +266,10 @@ def smoke_cloudrun(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
     if "${PORT:-8080}" not in dockerfile or "kind: Service" not in service_yaml:
         raise RuntimeError("generated GCP Cloud Run package missing $PORT contract or Knative Service")
 
+    # Stage a temporary manifest in `out` so host SQLite lives inside `tmp` rather than `starter/`.
+    staged_manifest = out / "laravel.toml"
+    shutil.copy2(STARTER / "laravel.toml", staged_manifest)
+
     port = free_port()
     env = os.environ.copy()
     env["PORT"] = str(port)
@@ -276,9 +280,9 @@ def smoke_cloudrun(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         [
             "sh",
             "-c",
-            f'exec laravel-wasi-host --manifest "{STARTER / "laravel.toml"}" --listen "127.0.0.1:${{PORT:-8080}}" "{STARTER / "target/wasm32-wasip2/release/laravel-wasi-starter.wasm"}"',
+            f'exec laravel-wasi-host --manifest "{staged_manifest}" --listen "127.0.0.1:${{PORT:-8080}}" "{STARTER / "target/wasm32-wasip2/release/laravel-wasi-starter.wasm"}"',
         ],
-        cwd=STARTER,
+        cwd=out,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -289,7 +293,7 @@ def smoke_cloudrun(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         wait_ready(f"{base}/up", timeout=30.0, proc=proc)
         run_migrate(base)
         exercise_starter(base)
-        return "packaged GCP Dockerfile + service.yaml verified $PORT contract"
+        return "packaged GCP Dockerfile + service.yaml verified host $PORT contract"
     finally:
         stop_proc(proc)
 
@@ -301,6 +305,9 @@ def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
     if "laravel-wasi-host" not in dockerfile or "EXPOSE 8080" not in dockerfile:
         raise RuntimeError("generated OCI package missing laravel-wasi-host or EXPOSE 8080")
 
+    staged_manifest = out / "laravel.toml"
+    shutil.copy2(STARTER / "laravel.toml", staged_manifest)
+
     port = free_port()
     env = os.environ.copy()
     env["APP_KEY"] = APP_KEY
@@ -310,12 +317,12 @@ def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         [
             str(host_bin),
             "--manifest",
-            str(STARTER / "laravel.toml"),
+            str(staged_manifest),
             "--listen",
             f"127.0.0.1:{port}",
             str(STARTER / "target/wasm32-wasip2/release/laravel-wasi-starter.wasm"),
         ],
-        cwd=STARTER,
+        cwd=out,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -326,7 +333,7 @@ def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         wait_ready(f"{base}/up", timeout=30.0, proc=proc)
         run_migrate(base)
         exercise_starter(base)
-        return "packaged OCI container + Lambda Web Adapter /up & HTTP contract verified"
+        return "packaged OCI Dockerfile + host Lambda Web Adapter /up contract verified"
     finally:
         stop_proc(proc)
 
@@ -378,7 +385,7 @@ def smoke_azure(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         wait_ready(f"{base}/up", timeout=30.0, proc=proc)
         run_migrate(base)
         exercise_starter(base)
-        return "packaged Azure host.json (%FUNCTIONS_CUSTOMHANDLER_PORT%) + function.json verified"
+        return "packaged Azure host.json (%FUNCTIONS_CUSTOMHANDLER_PORT%) + function.json host contract verified"
     finally:
         stop_proc(proc)
 
