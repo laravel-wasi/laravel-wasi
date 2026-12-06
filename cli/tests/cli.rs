@@ -385,7 +385,21 @@ APP_KEY = { env = "APP_KEY", secret = true }
     }
 
     assert!(dir.join("out/spin/spin.toml").is_file());
+    let spin_toml = fs::read_to_string(dir.join("out/spin/spin.toml")).unwrap();
+    assert!(
+        spin_toml.contains("source = \"../../target/wasm32-wasip2/release/packaged-app.wasm\""),
+        "unexpected spin.toml:\n{spin_toml}"
+    );
     assert!(dir.join("out/workers/wrangler.toml").is_file());
+    let wrangler_toml = fs::read_to_string(dir.join("out/workers/wrangler.toml")).unwrap();
+    assert!(
+        wrangler_toml.contains("main = \"../../build/worker/shim.mjs\""),
+        "unexpected wrangler.toml:\n{wrangler_toml}"
+    );
+    assert!(
+        wrangler_toml.contains("cwd = \"../..\""),
+        "unexpected wrangler.toml:\n{wrangler_toml}"
+    );
     assert!(dir.join("out/workers/migrations/0001_users.sql").is_file());
     assert!(dir.join("out/oci/Dockerfile").is_file());
     assert!(dir.join("out/oci/.dockerignore").is_file());

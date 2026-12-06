@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use laravel_wasi_manifest::{DatabaseDriver, DiskDriver, Manifest, QueueDriver, VariableSpec};
+use laravel_wasi_manifest::{
+    AllowedHost, DatabaseDriver, DiskDriver, Manifest, QueueDriver, VariableSpec,
+};
 
 use crate::find_manifest;
 
@@ -202,7 +204,12 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     match opts.target {
         PackageTarget::Spin => {
-            let content = render_spin_toml(&manifest, &component);
+            let spin_component = if opts.component_override.is_some() {
+                component.clone()
+            } else {
+                path_relative_to_out(&project_dir, &out_dir, &component)
+            };
+            let content = render_spin_toml(&manifest, &spin_component);
             written.push(write_file(
                 &out_dir.join("spin.toml"),
                 &content,
@@ -210,7 +217,13 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
             )?);
         }
         PackageTarget::Workers => {
-            let content = render_wrangler_toml(&manifest);
+            let workers_root = if project_dir.join("workers").join("Cargo.toml").is_file() {
+                project_dir.join("workers")
+            } else {
+                project_dir.clone()
+            };
+            let project_rel = relative_dir(&out_dir, &workers_root);
+            let content = render_wrangler_toml(&manifest, project_rel.as_deref());
             written.push(write_file(
                 &out_dir.join("wrangler.toml"),
                 &content,
@@ -320,6 +333,85 @@ fn write_file(path: &Path, content: &str, force: bool) -> Result<PathBuf, String
     }
     fs::write(path, content).map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
     Ok(path.to_path_buf())
+}
+
+fn canonical_or_abs(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn diff_paths(from_dir: &Path, target: &Path) -> PathBuf {
+    let from = canonical_or_abs(from_dir);
+    let to = canonical_or_abs(target);
+    let from_comps: Vec<_> = from.components().collect();
+    let to_comps: Vec<_> = to.components().collect();
+    let common = from_comps
+        .iter()
+        .zip(&to_comps)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    rel
+}
+
+fn path_relative_to_out(project_dir: &Path, out_dir: &Path, component: &str) -> String {
+    let comp_path = Path::new(component);
+    if comp_path.is_absolute() {
+        return component.to_owned();
+    }
+    let target = project_dir.join(comp_path);
+    let rel = diff_paths(out_dir, &target);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn relative_dir(out_dir: &Path, project_dir: &Path) -> Option<String> {
+    let rel = diff_paths(out_dir, project_dir);
+    let s = rel.to_string_lossy().replace('\\', "/");
+    if s.is_empty() || s == "." {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn spin_outbound_host(entry: &str) -> String {
+    let Ok(parsed) = AllowedHost::parse(entry) else {
+        return entry.to_owned();
+    };
+    if parsed.scheme == "http" || parsed.scheme == "https" {
+        return entry.to_owned();
+    }
+    let host = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host
+    };
+    format!("tcp://{host}:{}", parsed.port)
 }
 
 fn toml_string(s: &str) -> String {
@@ -452,7 +544,7 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
             .outbound
             .allowed_hosts
             .iter()
-            .map(|h| toml_string(h))
+            .map(|h| toml_string(&spin_outbound_host(h)))
             .collect();
         let _ = writeln!(out, "allowed_outbound_hosts = [{}]", hosts.join(", "));
     }
@@ -475,19 +567,30 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
 }
 
 /// Renders a Cloudflare Workers `wrangler.toml`.
+///
+/// When `project_rel` is `Some` (e.g. `"../.."` or `"../../workers"` for
+/// `dist/workers/wrangler.toml`), `main` and `[build].cwd` point back to the
+/// Workers Cargo crate where `worker-build` emits `build/worker/shim.mjs`.
 #[must_use]
-pub fn render_wrangler_toml(manifest: &Manifest) -> String {
+pub fn render_wrangler_toml(manifest: &Manifest, project_rel: Option<&str>) -> String {
     let cf = manifest.deploy.cloudflare.as_ref();
     let compat_date = cf
         .and_then(|c| c.compatibility_date.as_deref())
         .unwrap_or("2026-01-01");
+    let main_path = match project_rel {
+        Some(rel) => format!("{rel}/build/worker/shim.mjs"),
+        None => "build/worker/shim.mjs".to_owned(),
+    };
 
     let mut out = String::new();
     let _ = writeln!(out, "name = {}", toml_string(&manifest.app.name));
-    let _ = writeln!(out, "main = \"build/worker/shim.mjs\"");
+    let _ = writeln!(out, "main = {}", toml_string(&main_path));
     let _ = writeln!(out, "compatibility_date = {}", toml_string(compat_date));
     let _ = writeln!(out, "\n[build]");
     let _ = writeln!(out, "command = \"worker-build --release\"");
+    if let Some(rel) = project_rel {
+        let _ = writeln!(out, "cwd = {}", toml_string(rel));
+    }
 
     let (plain, secrets) = split_variables(manifest);
     if !plain.is_empty() || !secrets.is_empty() {
@@ -600,7 +703,7 @@ pub fn render_oci_dockerfile(manifest: &Manifest, component: &str, cloud_run: bo
         "COPY laravel-wasi-host /usr/local/bin/laravel-wasi-host"
     );
     let _ = writeln!(out, "COPY laravel.toml /app/laravel.toml");
-    let _ = writeln!(out, "COPY {component} /app/{component}");
+    let _ = writeln!(out, "COPY {component} /app/app.wasm");
     if let Some(assets) = &manifest.app.assets_dir {
         let _ = writeln!(out, "COPY {assets} /app/{assets}");
     }
@@ -609,12 +712,12 @@ pub fn render_oci_dockerfile(manifest: &Manifest, component: &str, cloud_run: bo
     if cloud_run {
         let _ = writeln!(
             out,
-            "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host serve --manifest /app/laravel.toml --bind 0.0.0.0:${{PORT:-{port}}}\"]"
+            "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${{PORT:-{port}}} /app/app.wasm\"]"
         );
     } else {
         let _ = writeln!(
             out,
-            "ENTRYPOINT [\"laravel-wasi-host\", \"serve\", \"--manifest\", \"/app/laravel.toml\", \"--bind\", \"0.0.0.0:{port}\"]"
+            "ENTRYPOINT [\"laravel-wasi-host\", \"--manifest\", \"/app/laravel.toml\", \"--listen\", \"0.0.0.0:{port}\", \"/app/app.wasm\"]"
         );
     }
     out
@@ -656,7 +759,7 @@ User=laravel
 Group=laravel
 WorkingDirectory=/srv/{app}
 EnvironmentFile=/etc/{app}/env
-ExecStart=/usr/local/bin/laravel-wasi-host serve --manifest /srv/{app}/laravel.toml --bind 0.0.0.0:{port}
+ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port}
 Restart=on-failure
 RestartSec=2
 MemoryMax={mem_max_mb}M
@@ -705,13 +808,10 @@ pub fn render_azure_host_json(manifest: &Manifest) -> String {
   }},
   "customHandler": {{
     "description": {{
-      "defaultExecutablePath": "laravel-wasi-host",
+      "defaultExecutablePath": "sh",
       "arguments": [
-        "serve",
-        "--manifest",
-        "laravel.toml",
-        "--bind",
-        "127.0.0.1:${{FUNCTIONS_CUSTOMHANDLER_PORT}}"
+        "-c",
+        "exec laravel-wasi-host --manifest laravel.toml --listen \"127.0.0.1:${{FUNCTIONS_CUSTOMHANDLER_PORT}}\""
       ]
     }},
     "enableForwardingHttpRequest": true
@@ -830,7 +930,7 @@ APP_ENV = { env = "APP_ENV", default = "production" }
 APP_KEY = { env = "APP_KEY", secret = true }
 
 [outbound]
-allowed_hosts = ["https://api.resend.com"]
+allowed_hosts = ["https://api.resend.com", "postgres://db.internal:5432"]
 
 [limits]
 max_memory_mb = 256
@@ -858,7 +958,9 @@ route_prefix = "api"
         assert!(spin.contains("spin_manifest_version = 2"));
         assert!(spin.contains("route = \"/app/...\""));
         assert!(spin.contains("key_value_stores = [\"default\"]"));
-        assert!(spin.contains("allowed_outbound_hosts = [\"https://api.resend.com\"]"));
+        assert!(spin.contains(
+            "allowed_outbound_hosts = [\"https://api.resend.com\", \"tcp://db.internal:5432\"]"
+        ));
         assert!(spin.contains("APP_NAME = \"Demo App\""));
         assert!(spin.contains("APP_ENV = \"production\""));
         assert!(spin.contains("# APP_KEY ="));
@@ -867,7 +969,9 @@ route_prefix = "api"
     #[test]
     fn workers_packager_renders_d1_kv_r2_queues_and_crons() {
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
-        let wrangler = render_wrangler_toml(&manifest);
+        let wrangler = render_wrangler_toml(&manifest, Some("../.."));
+        assert!(wrangler.contains("main = \"../../build/worker/shim.mjs\""));
+        assert!(wrangler.contains("cwd = \"../..\""));
         assert!(wrangler.contains("compatibility_date = \"2026-06-01\""));
         assert!(wrangler.contains("[[d1_databases]]"));
         assert!(wrangler.contains("database_id = \"11111111-2222-3333-4444-555555555555\""));
@@ -885,18 +989,29 @@ route_prefix = "api"
     fn oci_ec2_azure_and_gcp_packagers_render_valid_outputs() {
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
 
-        let oci = render_oci_dockerfile(&manifest, "app.wasm", false);
+        let oci = render_oci_dockerfile(&manifest, "build/custom.wasm", false);
         assert!(oci.contains("EXPOSE 9000"));
+        assert!(oci.contains("COPY build/custom.wasm /app/app.wasm"));
         assert!(oci.contains("COPY public/build /app/public/build"));
-        assert!(oci.contains("laravel-wasi-host"));
+        assert!(oci.contains(
+            "ENTRYPOINT [\"laravel-wasi-host\", \"--manifest\", \"/app/laravel.toml\", \"--listen\", \"0.0.0.0:9000\", \"/app/app.wasm\"]"
+        ));
+
+        let cloud_run = render_oci_dockerfile(&manifest, "build/custom.wasm", true);
+        assert!(cloud_run.contains(
+            "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${PORT:-9000} /app/app.wasm\"]"
+        ));
 
         let unit = render_systemd_unit(&manifest);
-        assert!(unit.contains("ExecStart=/usr/local/bin/laravel-wasi-host serve"));
+        assert!(unit.contains(
+            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000"
+        ));
         assert!(unit.contains("MemoryMax=512M"));
-        assert!(unit.contains("--bind 0.0.0.0:9000"));
 
         let azure = render_azure_host_json(&manifest);
         assert!(azure.contains("\"routePrefix\": \"api\""));
+        assert!(azure.contains("\"defaultExecutablePath\": \"sh\""));
+        assert!(azure.contains("--listen"));
         assert!(azure.contains("FUNCTIONS_CUSTOMHANDLER_PORT"));
 
         let gcp = render_gcp_service_yaml(&manifest);
