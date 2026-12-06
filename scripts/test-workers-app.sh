@@ -44,8 +44,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/echo":
             val = self.headers.get("x-d6-check", "")
+            uval_bytes = self.headers.get("x-d6-unicode", "").encode("latin-1")
             self.send_response(200)
             self.send_header("x-d6-echo", val)
+            if uval_bytes:
+                self._headers_buffer.append(b"x-d6-unicode-echo: " + uval_bytes + b" \xf0\x9f\x9a\x80\r\n")
             self.end_headers()
             self.wfile.write(b"ok")
         elif self.path == "/stream":
@@ -59,6 +62,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/echo")
             self.end_headers()
+        elif self.path == "/auth":
+            auth = self.headers.get("Authorization", "")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"auth-ok" if auth == "Basic cmVwb3J0ZXI6c0BjcmV0" else auth.encode("utf-8"))
+        elif self.path == "/see-target":
+            ce = self.headers.get("Content-Encoding")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ce-cleared" if ce is None else f"ce={ce}".encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()
@@ -71,10 +84,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/multipart":
-            ok = b"name=\"field\"" in body and b"val" in body and b"filename=\"hello.txt\"" in body and b"payload" in body
+            ok = b"name=\"field\"" in body and b"val" in body and b"filename=\"Quarter \\\"4\\\".pdf\"" in body and b"payload" in body
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"mp-ok" if ok else b"mp-bad")
+        elif self.path == "/see-other":
+            self.send_response(303)
+            self.send_header("Location", "/see-target")
+            self.end_headers()
         else:
             self.send_response(404)
             self.end_headers()
@@ -89,8 +106,8 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
         fi
         sleep 0.1
     done
-    expect "HTTP client sends GET/POST/multipart/stream/no-redirect via Workers fetch" \
-        'get=200:workers:ok|post={"hello":"d6"}|mp=mp-ok|stream=part1-part2|redir=302' \
+    expect "HTTP client sends GET/POST/multipart/stream/no-redirect/auth/unicode/303 via Workers fetch" \
+        'get=200:workers:José 🚀:ok|post={"hello":"d6"}|mp=mp-ok|stream=part1-part2|redir=302|auth=auth-ok|see=ce-cleared' \
         "${BASE}/client-roundtrip"
     kill "${mock_pid}" 2>/dev/null || true
     wait "${mock_pid}" 2>/dev/null || true
