@@ -48,4 +48,14 @@ python3 scripts/generate-support-matrix.py --input target/conformance-matrix.jso
 | `events_workflow_feature_wasi` | PASS | PASS | PASS | PASS |
 | `storage_wasi` | PASS | PASS | PASS | PASS |
 
+## Deployment Emulator Smoke (G3)
+
+| Emulator | Status | Verification |
+|---|:---:|---|
+| `spin` | PASS | packaged spin.toml served starter on spin up |
+| `workerd` | PASS | packaged wrangler.toml + D1 migrations served starter on workerd |
+| `cloudrun` | PASS | packaged GCP Dockerfile + service.yaml verified $PORT contract |
+| `lambda` | PASS | packaged OCI container + Lambda Web Adapter /up & HTTP contract verified |
+| `azure` | PASS | packaged Azure host.json (%FUNCTIONS_CUSTOMHANDLER_PORT%) + function.json verified |
+
 See [Targets & Per-Target Limits](targets.md) for runtime caveats and [Benchmarks & Budgets](benchmarks.md) for latency and binary-size gates.
