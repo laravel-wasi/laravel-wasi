@@ -17,3 +17,4 @@
 - [Authentication & Sessions](auth.md) — password hashing, session drivers, CSRF protection, and guard behavior on Wasm.
 - [Security Review (G2)](security.md) — audit of cookies, CSRF, reserved-route signing, outbound allow-lists, and host limits.
 - [Benchmarks & Budgets](benchmarks.md) — cold-start/warm latency and Wasm binary size baselines enforced in CI.
+- [Wasmer / WASIX Assessment (G-W)](wasmer-wasix.md) — empirical evaluation and blocking crate list for `wasm32-wasmer-wasi`.
