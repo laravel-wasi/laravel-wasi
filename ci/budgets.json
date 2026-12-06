@@ -1,0 +1,38 @@
+{
+  "sizes": {
+    "conformance_wasi": {
+      "max_raw_bytes": 18000000,
+      "max_gzip_bytes": 6000000
+    },
+    "conformance_workers": {
+      "max_raw_bytes": 13000000,
+      "max_gzip_bytes": 5000000
+    },
+    "starter_wasi": {
+      "max_raw_bytes": 20000000,
+      "max_gzip_bytes": 6500000
+    },
+    "starter_workers": {
+      "max_raw_bytes": 14000000,
+      "max_gzip_bytes": 5500000
+    }
+  },
+  "latency": {
+    "native": {
+      "max_cold_p95_ms": 250,
+      "max_warm_p95_ms": 15
+    },
+    "host": {
+      "max_cold_p95_ms": 1500,
+      "max_warm_p95_ms": 30
+    },
+    "spin": {
+      "max_cold_p95_ms": 2000,
+      "max_warm_p95_ms": 35
+    },
+    "workerd": {
+      "max_cold_p95_ms": 10000,
+      "max_warm_p95_ms": 50
+    }
+  }
+}

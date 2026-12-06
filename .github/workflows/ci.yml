@@ -349,6 +349,18 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict
 
+      - name: G1 binary size and latency budgets
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          cargo build --release -p laravel-wasi-host-core --bin laravel-wasi-host
+          ./scripts/bench-g1.sh \
+            --artifacts conformance_wasi,conformance_workers \
+            --targets native,host,spin,workerd \
+            --cold-runs 3 \
+            --warm-requests 30 \
+            --enforce
+
   framework-native:
     name: Framework (Native Tests)
     needs: preflight

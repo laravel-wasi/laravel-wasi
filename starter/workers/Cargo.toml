@@ -15,3 +15,7 @@ laravel = { package = "laravel-rust", path = "../../framework", default-features
 worker = "0.9"
 
 [workspace]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"

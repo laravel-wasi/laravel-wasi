@@ -29,3 +29,8 @@ laravel = { package = "laravel-rust", path = "../../framework", default-features
 laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "minijinja", "database-wasi"] }
 
 [workspace]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
