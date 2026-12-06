@@ -279,6 +279,14 @@ def main() -> int:
     parser.add_argument("--json", dest="json_out", default="")
     args = parser.parse_args()
 
+    if not args.sizes_only:
+        if args.cold_runs < 1:
+            print("error: --cold-runs must be >= 1", file=sys.stderr)
+            return 2
+        if args.warm_requests < 1:
+            print("error: --warm-requests must be >= 1", file=sys.stderr)
+            return 2
+
     selected_artifacts = [a.strip() for a in args.artifacts.split(",") if a.strip()]
     report: dict = {"sizes": measure_sizes(selected_artifacts or None), "latency": {}}
 
@@ -294,6 +302,12 @@ def main() -> int:
         Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n")
 
     if args.enforce:
+        if not report["sizes"]:
+            print(
+                "\nG1 budget error: no Wasm artifacts found to measure (build release artifacts first).",
+                file=sys.stderr,
+            )
+            return 1
         violations = check_budgets(report, Path(args.budgets))
         if violations:
             print("\nG1 budget violations:", file=sys.stderr)
