@@ -46,6 +46,10 @@ impl PlatformBlobBackend {
 
 /// Opens a named [`Blob`] binding from `platform` and wraps it directly as a
 /// [`laravel_http::storage::Disk`].
+///
+/// Register the disk once via `laravel::storage::register_disk` (or clone the returned [`Disk`])
+/// rather than calling `disk_from_platform` twice for the same bucket, so cross-disk self-move
+/// detection (`Arc::ptr_eq`) recognizes handles to the same backing bucket.
 pub fn disk_from_platform(platform: &dyn Platform, disk: &str) -> Result<Disk, BlobError> {
     let backend = PlatformBlobBackend::from_platform(platform, disk)?;
     Ok(Disk::from_backend(disk, Arc::new(backend)))
@@ -117,6 +121,24 @@ impl BlobBackend for PlatformBlobBackend {
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel_http::Result<()>> {
         let key = key.to_owned();
         Box::pin(async move { self.blob.delete(&key).await.map_err(map_err) })
+    }
+
+    fn delete_if<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, laravel_http::Result<bool>> {
+        let key = key.to_owned();
+        let etag = etag.to_owned();
+        Box::pin(async move {
+            // `crate::Blob` (and Cloudflare R2's JS `R2Bucket.delete`) has no atomic conditional
+            // delete; verify the current ETag with `head` first so a concurrent upload that
+            // replaced the object during `move_to` is not deleted.
+            let Some(meta) = self.blob.head(&key).await.map_err(map_err)? else {
+                return Ok(false);
+            };
+            if meta.etag.as_deref() != Some(etag.as_str()) {
+                return Ok(false);
+            }
+            self.blob.delete(&key).await.map_err(map_err)?;
+            Ok(true)
+        })
     }
 
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, laravel_http::Result<Vec<String>>> {
