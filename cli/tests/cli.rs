@@ -397,8 +397,8 @@ APP_KEY = { env = "APP_KEY", secret = true }
         "unexpected wrangler.toml:\n{wrangler_toml}"
     );
     assert!(
-        wrangler_toml.contains("cwd = \"../..\""),
-        "unexpected wrangler.toml:\n{wrangler_toml}"
+        !wrangler_toml.contains("cwd = "),
+        "root-crate wrangler.toml should not override cwd:\n{wrangler_toml}"
     );
     assert!(dir.join("out/workers/migrations/0001_users.sql").is_file());
     assert!(dir.join("out/oci/Dockerfile").is_file());

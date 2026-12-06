@@ -217,13 +217,15 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
             )?);
         }
         PackageTarget::Workers => {
-            let workers_root = if project_dir.join("workers").join("Cargo.toml").is_file() {
+            let has_workers_subdir = project_dir.join("workers").join("Cargo.toml").is_file();
+            let workers_root = if has_workers_subdir {
                 project_dir.join("workers")
             } else {
                 project_dir.clone()
             };
-            let project_rel = relative_dir(&out_dir, &workers_root);
-            let content = render_wrangler_toml(&manifest, project_rel.as_deref());
+            let main_rel = relative_dir(&out_dir, &workers_root);
+            let build_cwd = has_workers_subdir.then_some("workers");
+            let content = render_wrangler_toml(&manifest, main_rel.as_deref(), build_cwd);
             written.push(write_file(
                 &out_dir.join("wrangler.toml"),
                 &content,
@@ -275,7 +277,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
             )?);
         }
         PackageTarget::Ec2 => {
-            let service = render_systemd_unit(&manifest);
+            let service = render_systemd_unit(&manifest, &component);
             let env_example = render_env_example(&manifest);
             written.push(write_file(
                 &out_dir.join(format!("{}.service", manifest.app.name)),
@@ -568,28 +570,37 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
 
 /// Renders a Cloudflare Workers `wrangler.toml`.
 ///
-/// When `project_rel` is `Some` (e.g. `"../.."` or `"../../workers"` for
-/// `dist/workers/wrangler.toml`), `main` and `[build].cwd` point back to the
-/// Workers Cargo crate where `worker-build` emits `build/worker/shim.mjs`.
+/// `main_rel` rebases `main` from the output directory to the Workers crate
+/// directory (Wrangler resolves `main` relative to `wrangler.toml`), while
+/// `build_cwd` is resolved by Wrangler relative to the caller's working
+/// directory (the project root when running `wrangler deploy --config ...`).
 #[must_use]
-pub fn render_wrangler_toml(manifest: &Manifest, project_rel: Option<&str>) -> String {
+pub fn render_wrangler_toml(
+    manifest: &Manifest,
+    main_rel: Option<&str>,
+    build_cwd: Option<&str>,
+) -> String {
     let cf = manifest.deploy.cloudflare.as_ref();
     let compat_date = cf
         .and_then(|c| c.compatibility_date.as_deref())
         .unwrap_or("2026-01-01");
-    let main_path = match project_rel {
+    let main_path = match main_rel {
         Some(rel) => format!("{rel}/build/worker/shim.mjs"),
         None => "build/worker/shim.mjs".to_owned(),
     };
 
     let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Deploy from the project root: `wrangler deploy --config <this-file>`"
+    );
     let _ = writeln!(out, "name = {}", toml_string(&manifest.app.name));
     let _ = writeln!(out, "main = {}", toml_string(&main_path));
     let _ = writeln!(out, "compatibility_date = {}", toml_string(compat_date));
     let _ = writeln!(out, "\n[build]");
     let _ = writeln!(out, "command = \"worker-build --release\"");
-    if let Some(rel) = project_rel {
-        let _ = writeln!(out, "cwd = {}", toml_string(rel));
+    if let Some(cwd) = build_cwd {
+        let _ = writeln!(out, "cwd = {}", toml_string(cwd));
     }
 
     let (plain, secrets) = split_variables(manifest);
@@ -736,7 +747,7 @@ node_modules
 
 /// Renders a systemd service unit for EC2 / Linux VM deployment.
 #[must_use]
-pub fn render_systemd_unit(manifest: &Manifest) -> String {
+pub fn render_systemd_unit(manifest: &Manifest, component: &str) -> String {
     let app = &manifest.app.name;
     let port = manifest
         .deploy
@@ -745,6 +756,11 @@ pub fn render_systemd_unit(manifest: &Manifest) -> String {
         .and_then(|o| o.port)
         .unwrap_or(8080);
     let mem_max_mb = manifest.limits.max_memory_mb.saturating_mul(2).max(256);
+    let component_arg = if Path::new(component).is_absolute() {
+        component.to_owned()
+    } else {
+        format!("/srv/{app}/{component}")
+    };
 
     format!(
         "\
@@ -759,7 +775,7 @@ User=laravel
 Group=laravel
 WorkingDirectory=/srv/{app}
 EnvironmentFile=/etc/{app}/env
-ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port}
+ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port} {component_arg}
 Restart=on-failure
 RestartSec=2
 MemoryMax={mem_max_mb}M
@@ -969,9 +985,9 @@ route_prefix = "api"
     #[test]
     fn workers_packager_renders_d1_kv_r2_queues_and_crons() {
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
-        let wrangler = render_wrangler_toml(&manifest, Some("../.."));
-        assert!(wrangler.contains("main = \"../../build/worker/shim.mjs\""));
-        assert!(wrangler.contains("cwd = \"../..\""));
+        let wrangler = render_wrangler_toml(&manifest, Some("../../workers"), Some("workers"));
+        assert!(wrangler.contains("main = \"../../workers/build/worker/shim.mjs\""));
+        assert!(wrangler.contains("cwd = \"workers\""));
         assert!(wrangler.contains("compatibility_date = \"2026-06-01\""));
         assert!(wrangler.contains("[[d1_databases]]"));
         assert!(wrangler.contains("database_id = \"11111111-2222-3333-4444-555555555555\""));
@@ -1002,9 +1018,9 @@ route_prefix = "api"
             "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${PORT:-9000} /app/app.wasm\"]"
         ));
 
-        let unit = render_systemd_unit(&manifest);
+        let unit = render_systemd_unit(&manifest, "build/custom.wasm");
         assert!(unit.contains(
-            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000"
+            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000 /srv/demo-app/build/custom.wasm"
         ));
         assert!(unit.contains("MemoryMax=512M"));
 
