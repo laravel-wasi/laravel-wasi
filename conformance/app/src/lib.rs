@@ -82,6 +82,14 @@ impl ConformanceFlakyJob {
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
+        .with_config(|config, _| {
+            use laravel::config::mail::{MailerConfig, Resend};
+            config.mail.from = laravel::mail::Address::new("no-reply@conformance.test");
+            config.mail.add_mailer("log", MailerConfig::Log);
+            config
+                .mail
+                .add_mailer("resend", Resend::new("re_conformance_key"));
+        })
         .with_views(|views, _| {
             views.embed(laravel::embed!("resources/views"));
         })
@@ -749,6 +757,95 @@ fn web_routes(route: &mut Router) {
                 "uploaded": upload_body["uploaded"],
                 "streamed": streamed,
                 "sent_count": fake.recorded().len(),
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
+
+    route.get("/mail/wasi", || async {
+        use laravel::http::client;
+        use laravel::mail::{self, Address, Attachment, Mailable, Message};
+        use laravel::notification::{self, ReceivesMail};
+
+        struct ConformanceUser;
+        impl ReceivesMail for ConformanceUser {
+            fn mail_address(&self) -> Option<Address> {
+                Some(Address::new("user@conformance.test"))
+            }
+        }
+
+        struct ConformanceAlert;
+        #[laravel::notification]
+        impl ConformanceAlert {
+            fn mail(&self, _: &ConformanceUser) -> laravel::Result<impl Mailable> {
+                Ok(Message::new().subject("Conformance Alert").text("Hello"))
+            }
+        }
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let log_sent = mail::mailer("log")
+                .to("log@conformance.test")
+                .send(Message::new().subject("Log").text("Body"))
+                .await?;
+
+            let http_fake =
+                client::fake().with("https://api.resend.com/emails", |req: &client::Request| {
+                    let bearer_ok =
+                        req.header("authorization") == Some("Bearer re_conformance_key");
+                    let idem_ok = req.header("idempotency-key").is_some();
+                    if bearer_ok && idem_ok {
+                        client::response().json(serde_json::json!({ "id": "re_conf_1" }))
+                    } else {
+                        client::response()
+                            .status(401)
+                            .json(serde_json::json!({ "message": "bad auth" }))
+                    }
+                });
+            let resend_sent = mail::mailer("resend")
+                .to("api@conformance.test")
+                .send(
+                    Message::new()
+                        .subject("Resend Conformance")
+                        .text("Body")
+                        .attach(Attachment::from_bytes(b"hi".to_vec(), "a.txt")),
+                )
+                .await?;
+            let resend_requests = http_fake.recorded().len();
+            drop(http_fake);
+
+            let mail_fake = mail::fake();
+            mail::to("fake@conformance.test")
+                .send(
+                    Message::new()
+                        .subject("Fake Conformance")
+                        .text("Recorded")
+                        .attach(Attachment::from_bytes(b"ok".to_vec(), "b.txt")),
+                )
+                .await?;
+            mail_fake.assert_sent_times::<Message>(1);
+            drop(mail_fake);
+
+            let notif_fake = notification::fake();
+            notification::to(&ConformanceUser)
+                .send(ConformanceAlert)
+                .await?;
+            notif_fake.assert_sent_times::<ConformanceAlert>(1);
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "log_empty_id": log_sent.id().is_none(),
+                "resend_id": resend_sent.id(),
+                "resend_requests": resend_requests,
+                "mail_fake_ok": true,
+                "notification_fake_ok": true,
             }))
         };
 

@@ -92,6 +92,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(303)
             self.send_header("Location", "/see-target")
             self.end_headers()
+        elif self.path == "/emails":
+            import json
+            auth_ok = self.headers.get("Authorization") == "Bearer re_workers_secret"
+            idem_ok = bool(self.headers.get("Idempotency-Key"))
+            data = json.loads(body.decode("utf-8"))
+            body_ok = (
+                data.get("subject") == "Workers Resend"
+                and data.get("to") == ["worker@example.com"]
+                and len(data.get("attachments", [])) == 1
+                and data["attachments"][0].get("filename") == "hi.txt"
+            )
+            if auth_ok and idem_ok and body_ok:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{\"id\":\"re_workers_1\"}")
+            else:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"{\"message\":\"bad resend payload\"}")
+        elif self.path == "/v2/email/outbound-emails":
+            import base64, hashlib, json
+            auth = self.headers.get("Authorization", "")
+            amz_date = self.headers.get("x-amz-date", "")
+            payload_hash = self.headers.get("x-amz-content-sha256", "")
+            expected_hash = hashlib.sha256(body).hexdigest()
+            data = json.loads(body.decode("utf-8"))
+            raw_mime = base64.b64decode(data.get("Content", {}).get("Raw", {}).get("Data", "")).decode("utf-8", "replace")
+            ok = (
+                auth.startswith(f"AWS4-HMAC-SHA256 Credential=AKIAWORKERS/{amz_date[:8]}/us-east-1/ses/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=")
+                and payload_hash == expected_hash
+                and data.get("Destination", {}).get("ToAddresses") == ["worker@example.com"]
+                and "Workers SES" in raw_mime
+                and "Hi from SES HTTP" in raw_mime
+            )
+            if ok:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{\"MessageId\":\"ses_workers_1\"}")
+            else:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"{\"message\":\"bad ses sigv4 payload\"}")
         else:
             self.send_response(404)
             self.end_headers()
@@ -109,6 +153,9 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
     expect "HTTP client sends GET/POST/multipart/stream/no-redirect/auth/unicode/303 via Workers fetch" \
         'get=200:workers:José 🚀:ok|post={"hello":"d6"}|mp=mp-ok|stream=part1-part2|redir=302|auth=auth-ok|see=ce-cleared' \
         "${BASE}/client-roundtrip"
+    expect "Mail sends via Resend, SES HTTP (SigV4), log, and fake on Workers" \
+        'resend=re_workers_1|ses=ses_workers_1|log=ok|fake=1' \
+        "${BASE}/mail-roundtrip"
     kill "${mock_pid}" 2>/dev/null || true
     wait "${mock_pid}" 2>/dev/null || true
 }
