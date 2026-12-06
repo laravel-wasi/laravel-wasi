@@ -53,6 +53,10 @@ def is_documented(path: str, documented: set[str]) -> bool:
     return False
 
 
+UPSTREAM_URL = "https://github.com/laravel/rust-framework.git"
+DEFAULT_BASE = "7e1ad76a9cefbfe39f0fade31560c33253ab5c1b"  # laravel/rust-framework v0.1.6
+
+
 def resolve_commit(ref: str) -> str:
     res = subprocess.run(
         ["git", "-C", str(FRAMEWORK), "rev-parse", "--verify", f"{ref}^{{commit}}"],
@@ -61,15 +65,30 @@ def resolve_commit(ref: str) -> str:
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"ref {ref!r} not found in {FRAMEWORK}: {res.stderr.strip()}")
+        raise RuntimeError(
+            f"ref {ref!r} not found in {FRAMEWORK}; fetch upstream tags first with:\n"
+            f"  git -C framework fetch {UPSTREAM_URL} --tags"
+        )
     return res.stdout.strip()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit DOORS.md and rehearse upstream merge")
-    parser.add_argument("--base", default="v0.1.6", help="Upstream base ref/tag (default: v0.1.6)")
+    parser.add_argument(
+        "--base",
+        default=DEFAULT_BASE,
+        help=f"Upstream base commit/tag (default: {DEFAULT_BASE[:8]}, v0.1.6)",
+    )
     parser.add_argument("--target", default="", help="Optional upstream ref/tag to dry-run merge")
     args = parser.parse_args()
+
+    if not (FRAMEWORK / ".git").exists():
+        print(
+            f"ERROR: submodule {FRAMEWORK} is not initialized; run:\n"
+            "  git submodule update --init --recursive",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         base_sha = resolve_commit(args.base)
