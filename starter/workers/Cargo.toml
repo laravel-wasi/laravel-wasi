@@ -11,7 +11,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 app = { package = "laravel-wasi-starter", path = ".." }
-laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "inertia", "minijinja"] }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "database-wasi", "inertia", "minijinja"] }
+laravel-platform = { package = "laravel-wasi-platform", path = "../../crates/platform", default-features = false, features = ["runtime-workers"] }
+laravel-workers-entry = { path = "../../framework/crates/workers" }
 worker = "0.9"
 
 [workspace]

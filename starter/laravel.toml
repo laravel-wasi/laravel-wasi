@@ -9,8 +9,10 @@ profile = "release"
 watch = ["src", "database", "resources", "Cargo.toml", "laravel.toml"]
 
 [database.default]
-driver = "postgres"
-url_env = "DATABASE_URL"
+driver = "sqlite"
+
+[queue]
+driver = "database"
 
 [variables]
 APP_NAME = "Laravel WASI Starter"
@@ -20,7 +22,9 @@ APP_ENV = { env = "APP_ENV", default = "production" }
 APP_DEBUG = { env = "APP_DEBUG", default = "false" }
 APP_KEY = { env = "APP_KEY", secret = true }
 SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
-DATABASE_URL = { env = "DATABASE_URL", secret = true }
+QUEUE_CONNECTION = { env = "QUEUE_CONNECTION", default = "database" }
+MAIL_MAILER = { env = "MAIL_MAILER", default = "log" }
+DATABASE_URL = { env = "DATABASE_URL", default = "wasi-sqlite://default" }
 
 [outbound]
 allowed_hosts = ["postgres://localhost:5432", "postgres://127.0.0.1:5432"]

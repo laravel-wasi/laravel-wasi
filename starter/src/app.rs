@@ -5,19 +5,28 @@ use crate::http::middleware::handle_inertia_requests::HandleInertiaRequests;
 use crate::routes;
 
 pub fn configure() -> ApplicationBuilder {
-    let builder = Application::configure();
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    {
+        // Register the `default` Spin/host SQLite binding when available so
+        // `DATABASE_URL = "wasi-sqlite://default"` works on both `laravel-wasi-host` and Spin.
+        let _ = laravel_platform::sql_transport::register_spin_sqlite("default");
+    }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let builder = builder
+    Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));
         })
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<crate::models::user::User>>();
-        });
-
-    builder
+        })
+        .with_config(|config, _| {
+            use laravel::config::mail::MailerConfig;
+            if config.mail.from.email().is_empty() {
+                config.mail.from = laravel::mail::Address::new("no-reply@laravel-wasi.test");
+            }
+            config.mail.add_mailer("log", MailerConfig::Log);
+        })
         .with_views(|views, _| {
             views
                 .embed(laravel::embed!("resources/views"))

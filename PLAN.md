@@ -257,7 +257,7 @@ Each task lists its goal, the only paths it may edit, what it needs, and a check
 |---|---|---|---|---|
 | F1 | Conformance app and harness: one app, one test list, run against native, host, Spin, workerd. Starts on day 1 against native so other tracks have a target. | W0-7 | Harness reports a pass/fail matrix per feature per target in CI. | 4–5 |
 | F2 | Run upstream test suites under Wasmtime (`CARGO_TARGET_WASM32_WASIP2_RUNNER`). | A2 | Baseline file lists every upstream test as pass/fail/skip on wasm. | 2–3 |
-| F3 | Starter: port of `laravel/rust` (auth pages, Inertia + React, users/cache/jobs migrations) building for all three modes. | B4, B6, C5 | Register, log in, CRUD and a queued mail work on host, Spin and workerd. | 3–4 |
+| F3 | **Implemented:** Starter (`starter/`, `starter/workers/`): auth, posts CRUD, Inertia + React, users/cache/jobs/posts migrations (including D1 SQL migration `starter/workers/migrations/0001_initial.sql`), and queued `SendWelcomeEmail` job (`starter/src/jobs.rs`) building and passing end-to-end (`scripts/test-starter-f3.sh`) on native, host, Spin, and workerd. | B4, B6, C5 | Register, log in, CRUD and a queued mail work on host, Spin and workerd. | 3–4 |
 | F4 | Docs: install, structure, per-target limits, support matrix generated from F1's results. | F1 | Docs site builds; matrix is generated, not hand-written. | 3–4 |
 
 ### Track G: gates and hardening (after the tracks converge)
