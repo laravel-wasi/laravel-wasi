@@ -22,6 +22,8 @@
 //! expiry, no atomic counters, no compare-and-swap. A cache driver stores the expiry inside the
 //! value. Counters, rate limits and locks go through [`Sql`], whose [`Sql::batch`] is atomic.
 
+#[cfg(all(target_family = "wasm", feature = "storage"))]
+pub mod blob_storage;
 pub mod fake;
 #[cfg(feature = "cache")]
 pub mod kv_cache;

@@ -112,6 +112,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "events_workflow_feature_wasi",
             run: case_events_workflow_feature_wasi,
         },
+        ConformanceCase {
+            id: "storage_wasi",
+            run: case_storage_wasi,
+        },
     ]
 }
 
@@ -509,6 +513,26 @@ fn case_events_workflow_feature_wasi(
             || json["feature_ok"] != true
         {
             return Err(format!("unexpected /d7/wasi JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_storage_wasi(
+    client: HttpClient,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/storage/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["exists"] != true
+            || json["body"] != "hello storage"
+            || json["moved"] != "hello storage"
+            || json["copied_missing"] != true
+            || json["dir_gone"] != true
+        {
+            return Err(format!("unexpected /storage/wasi JSON: {json}"));
         }
         Ok(())
     })

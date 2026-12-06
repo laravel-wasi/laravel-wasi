@@ -13,6 +13,8 @@ mod database;
 mod queue;
 #[path = "../../suite/schedule.rs"]
 mod schedule;
+#[path = "../../suite/storage.rs"]
+mod storage;
 #[path = "../../suite/mod.rs"]
 mod suite;
 
@@ -57,11 +59,13 @@ async fn fetch(_request: Request, env: Env, _context: Context) -> Result<Respons
     };
     let (cache_ok, cache_report) = cache::run(&platform, BINDINGS.kv).await;
     report.push_str(&cache_report);
-    Ok(
-        Response::ok(report)?.with_status(if platform_ok && db_ok && queue_ok && schedule_ok && cache_ok {
+    let (storage_ok, storage_report) = storage::run(&platform, "BUCKET").await;
+    report.push_str(&storage_report);
+    Ok(Response::ok(report)?.with_status(
+        if platform_ok && db_ok && queue_ok && schedule_ok && cache_ok && storage_ok {
             200
         } else {
             500
-        }),
-    )
+        },
+    ))
 }

@@ -1,0 +1,129 @@
+//! Bridges [`crate::Blob`] (such as Cloudflare Workers R2) to
+//! [`laravel_http::storage::BlobBackend`] and [`laravel_http::storage::Disk`].
+//!
+//! ```ignore
+//! use laravel_platform::blob_storage::disk_from_platform;
+//! use laravel_platform::workers::WorkersPlatform;
+//!
+//! let platform = WorkersPlatform::new(env);
+//! let disk = disk_from_platform(&platform, "BUCKET")?;
+//! disk.put("uploads/hello.txt", "hi").await?;
+//! ```
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use laravel_http::storage::{BlobBackend, BlobEntry, Disk, Metadata};
+
+use crate::{Blob, BlobError, BlobMetadata, Platform};
+
+/// Adapts an `Arc<dyn crate::Blob>` (Cloudflare R2, host blob, or `FakeBlob`) into a
+/// [`laravel_http::storage::BlobBackend`].
+#[derive(Clone, Debug)]
+pub struct PlatformBlobBackend {
+    blob: Arc<dyn Blob>,
+}
+
+impl PlatformBlobBackend {
+    /// Wraps an already-opened [`Blob`] capability.
+    #[must_use]
+    pub fn new(blob: Arc<dyn Blob>) -> Self {
+        Self { blob }
+    }
+
+    /// Opens a named blob binding from `platform` and wraps it as a [`PlatformBlobBackend`].
+    pub fn from_platform(platform: &dyn Platform, disk: &str) -> Result<Self, BlobError> {
+        Ok(Self::new(platform.blob(disk)?))
+    }
+
+    /// Returns the underlying [`Blob`] capability.
+    #[must_use]
+    pub fn inner(&self) -> &Arc<dyn Blob> {
+        &self.blob
+    }
+}
+
+/// Opens a named [`Blob`] binding from `platform` and wraps it directly as a
+/// [`laravel_http::storage::Disk`].
+pub fn disk_from_platform(platform: &dyn Platform, disk: &str) -> Result<Disk, BlobError> {
+    let backend = PlatformBlobBackend::from_platform(platform, disk)?;
+    Ok(Disk::from_backend(disk, Arc::new(backend)))
+}
+
+fn to_metadata(meta: &BlobMetadata) -> Metadata {
+    Metadata::new(meta.size, meta.content_type.clone(), None)
+}
+
+fn map_err(err: BlobError) -> laravel_http::Error {
+    laravel_http::Error::from(anyhow_like(err))
+}
+
+#[derive(Debug)]
+struct PlatformBlobError(BlobError);
+
+impl std::fmt::Display for PlatformBlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PlatformBlobError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn anyhow_like(err: BlobError) -> PlatformBlobError {
+    PlatformBlobError(err)
+}
+
+impl BlobBackend for PlatformBlobBackend {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel_http::Result<Option<BlobEntry>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let Some(obj) = self.blob.get(&key).await.map_err(map_err)? else {
+                return Ok(None);
+            };
+            let meta = to_metadata(&obj.metadata);
+            Ok(Some((meta, obj.metadata.etag, Bytes::from(obj.bytes))))
+        })
+    }
+
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel_http::Result<Option<Metadata>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let meta = self.blob.head(&key).await.map_err(map_err)?;
+            Ok(meta.as_ref().map(to_metadata))
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        content_type: Option<String>,
+    ) -> BoxFuture<'a, laravel_http::Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.blob
+                .put(&key, bytes.to_vec(), content_type)
+                .await
+                .map_err(map_err)?;
+            Ok(())
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel_http::Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move { self.blob.delete(&key).await.map_err(map_err) })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, laravel_http::Result<Vec<String>>> {
+        let prefix = (!prefix.is_empty()).then(|| prefix.to_owned());
+        Box::pin(async move {
+            let objects = self.blob.list(prefix.as_deref()).await.map_err(map_err)?;
+            Ok(objects.into_iter().map(|m| m.key).collect())
+        })
+    }
+}

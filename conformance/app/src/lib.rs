@@ -943,6 +943,42 @@ fn web_routes(route: &mut Router) {
             .with_status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     });
+
+    // D5: storage disk operations via storage::fake (in-memory backend on Wasm, temp dir on native).
+    route.get("/storage/wasi", || async {
+        use laravel::storage;
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let disk = storage::fake("public")?;
+            disk.put("d5/hello.txt", "hello storage").await?;
+            let exists = disk.exists("d5/hello.txt").await?;
+            let got = disk.get("d5/hello.txt").await?;
+            disk.copy("d5/hello.txt", "d5/copied.txt").await?;
+            disk.move_to("d5/copied.txt", "d5/moved.txt").await?;
+            let moved_bytes = disk.get("d5/moved.txt").await?;
+            let copied_missing = disk.missing("d5/copied.txt").await?;
+            disk.delete_directory("d5").await?;
+            let dir_gone = !disk.directory_exists("d5").await?;
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "exists": exists,
+                "body": String::from_utf8_lossy(&got),
+                "moved": String::from_utf8_lossy(&moved_bytes),
+                "copied_missing": copied_missing,
+                "dir_gone": dir_gone,
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
 }
 
 fn api_routes(route: &mut Router) {
