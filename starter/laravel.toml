@@ -11,6 +11,9 @@ watch = ["src", "database", "resources", "Cargo.toml", "laravel.toml"]
 [database.default]
 driver = "sqlite"
 
+[queue]
+driver = "database"
+
 [variables]
 APP_NAME = "Laravel WASI Starter"
 # Safe when unset, as on a deployment that forgets them. For development, set `APP_ENV=local` and

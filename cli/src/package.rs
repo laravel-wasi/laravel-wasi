@@ -235,9 +235,15 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 let mig_out = out_dir.join("migrations");
                 fs::create_dir_all(&mig_out)
                     .map_err(|e| format!("failed to create `{}`: {e}", mig_out.display()))?;
-                let src_mig = project_dir.join("database").join("migrations");
+                let mig_candidates = [
+                    workers_root.join("migrations"),
+                    project_dir.join("database").join("migrations"),
+                ];
                 let mut copied = 0usize;
-                if src_mig.is_dir() {
+                for src_mig in mig_candidates {
+                    if !src_mig.is_dir() {
+                        continue;
+                    }
                     let mut entries: Vec<PathBuf> = fs::read_dir(&src_mig)
                         .map_err(|e| format!("failed to read `{}`: {e}", src_mig.display()))?
                         .filter_map(|e| e.ok().map(|de| de.path()))
@@ -251,6 +257,9 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                             written.push(write_file(&mig_out.join(name), &body, opts.force)?);
                             copied += 1;
                         }
+                    }
+                    if copied > 0 {
+                        break;
                     }
                 }
                 if copied == 0 {
@@ -626,10 +635,24 @@ pub fn render_wrangler_toml(
     }
 
     let (plain, secrets) = split_variables(manifest);
+    let default_d1_binding = manifest
+        .database
+        .get("default")
+        .filter(|db| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
+        .map(|_| "DB");
     if !plain.is_empty() || !secrets.is_empty() {
         let _ = writeln!(out, "\n[vars]");
         for (k, v) in &plain {
-            let _ = writeln!(out, "{k} = {}", toml_string(v));
+            let rendered = if k == "DATABASE_URL" && v.starts_with("wasi-sqlite://") {
+                if let Some(binding) = default_d1_binding {
+                    format!("d1://{binding}")
+                } else {
+                    v.clone()
+                }
+            } else {
+                v.clone()
+            };
+            let _ = writeln!(out, "{k} = {}", toml_string(&rendered));
         }
         for key in &secrets {
             let _ = writeln!(out, "# Secret: run `wrangler secret put {key}`");
