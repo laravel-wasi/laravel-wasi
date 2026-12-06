@@ -317,9 +317,14 @@ impl Host {
         let deadline = now
             .checked_add(state.options.limits.request)
             .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365));
-        let Ok(permit) = Arc::clone(&state.permits).acquire_owned().await else {
-            return plain(StatusCode::SERVICE_UNAVAILABLE);
-        };
+        let permit =
+            match tokio::time::timeout_at(deadline, Arc::clone(&state.permits).acquire_owned())
+                .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return plain(StatusCode::SERVICE_UNAVAILABLE),
+                Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
+            };
         // A file under `/build/` takes a turn and its deadline as the guest's requests do.
         if let Some(assets_dir) = &state.options.assets_dir {
             let if_none_match = request

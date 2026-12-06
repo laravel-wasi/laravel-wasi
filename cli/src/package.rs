@@ -421,6 +421,9 @@ fn spin_outbound_host(entry: &str) -> String {
         return entry.to_owned();
     };
     if matches!(parsed.scheme.as_str(), "http" | "https" | "udp") {
+        if let Some((_, rest)) = entry.split_once("://") {
+            return format!("{}://{rest}", parsed.scheme);
+        }
         return entry.to_owned();
     }
     let host = if parsed.host.contains(':') {

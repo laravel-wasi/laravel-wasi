@@ -15,4 +15,5 @@
 - [Contracts & Request Signing](contracts.md) — reserved `/__laravel/*` routes, HMAC-SHA256 signing, and WIT world boundaries.
 - [Database on WASI & Workers](database-wasi.md) — SQLite (`wasi-sqlite://`), Postgres over WASI sockets, and Cloudflare D1 (`d1://`).
 - [Authentication & Sessions](auth.md) — password hashing, session drivers, CSRF protection, and guard behavior on Wasm.
+- [Security Review (G2)](security.md) — audit of cookies, CSRF, reserved-route signing, outbound allow-lists, and host limits.
 - [Benchmarks & Budgets](benchmarks.md) — cold-start/warm latency and Wasm binary size baselines enforced in CI.
