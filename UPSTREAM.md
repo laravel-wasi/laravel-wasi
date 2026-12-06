@@ -32,3 +32,14 @@ the new `framework` commit here. A pull request here must point at a commit that
 2. Drop any carried fix the release already contains, update `DOORS.md`, and push `wasi`.
 3. Here: `git add framework`, open a pull request. CI runs upstream's native suite and the WASI and Workers checks
    against the new commit; a failure there is the list of doors to repair.
+
+## G4 Sync Rehearsal Record
+
+Use `scripts/rehearse-upstream-sync.py` to verify that every change on `wasi` is listed in `framework/DOORS.md` and to dry-run merging a new upstream tag in a detached worktree:
+
+```sh
+python3 scripts/rehearse-upstream-sync.py --base v0.1.6 --target v0.2.0
+```
+
+- **Actual merge (`v0.1.5` → `v0.1.6`, `7e1ad76a`):** completed with **1 conflict**, solely in `Cargo.toml` (`[workspace.dependencies]` version bump `=0.1.5` → `=0.1.6`, the first door in `DOORS.md`). Native, `wasm32-wasip2`, and `wasm32-unknown-unknown` builds all passed without any door repairs.
+- **Forward dry-run (`v0.1.6` → `v0.2.0`, `9d3d535f`):** also conflicted solely in `Cargo.toml` (zero conflicts in any non-door file).
