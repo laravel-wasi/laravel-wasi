@@ -281,7 +281,7 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: "false"
         run: |
-          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked --force
           ./scripts/test-rt-workerd.sh
 
       - name: Platform adapter contract suite in workerd (D1, KV, R2)
@@ -333,7 +333,7 @@ jobs:
           ./scripts/install-wasmtime.sh
           ./scripts/install-wasi-sdk.sh
           ./scripts/install-spin.sh
-          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked --force
 
       - name: Starter app tests (native) and cross-target checks (WASI, Workers)
         env:
