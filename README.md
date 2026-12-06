@@ -80,6 +80,7 @@ These ran as throwaway spikes before any framework code was written. Details and
 - [Contracts & Request Signing](docs/contracts.md)
 - [Database on WASI & Workers](docs/database-wasi.md)
 - [Authentication & Sessions](docs/auth.md)
+- [Security Review (G2)](docs/security.md)
 - [Benchmarks & Budgets](docs/benchmarks.md)
 
 ## Development

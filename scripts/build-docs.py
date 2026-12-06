@@ -24,6 +24,7 @@ NAV_ORDER = [
     ("contracts.md", "Contracts & Signing"),
     ("database-wasi.md", "Database on WASI"),
     ("auth.md", "Auth & Sessions"),
+    ("security.md", "Security Review"),
     ("benchmarks.md", "Benchmarks & Budgets"),
 ]
 
