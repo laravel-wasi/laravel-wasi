@@ -24,7 +24,7 @@ def status_badge(status: str) -> str:
     return status.upper()
 
 
-def render_markdown(data: dict) -> str:
+def render_markdown(data: dict, deploy_data: dict | None = None) -> str:
     targets = data.get("targets", [])
     case_ids = data.get("case_ids", [])
     if not targets or not case_ids:
@@ -41,7 +41,8 @@ def render_markdown(data: dict) -> str:
         "",
         "```sh",
         "cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict --format json --output target/conformance-matrix.json",
-        "python3 scripts/generate-support-matrix.py --input target/conformance-matrix.json",
+        "./scripts/smoke-g3.sh --targets spin,workerd,cloudrun,lambda,azure --output target/g3-deploy-smoke.json",
+        "python3 scripts/generate-support-matrix.py --input target/conformance-matrix.json --deploy-json target/g3-deploy-smoke.json",
         "```",
         "",
         "## Target Summary",
@@ -91,6 +92,22 @@ def render_markdown(data: dict) -> str:
         cells = [status_badge(lookup[n].get(case_id, "skip")) for n in target_names]
         lines.append(f"| `{case_id}` | " + " | ".join(cells) + " |")
 
+    if deploy_data and deploy_data.get("emulators"):
+        lines.extend(
+            [
+                "",
+                "## Deployment Emulator Smoke (G3)",
+                "",
+                "| Emulator | Status | Verification |",
+                "|---|:---:|---|",
+            ]
+        )
+        for item in deploy_data["emulators"]:
+            emu = str(item["emulator"])
+            st = status_badge(str(item["status"]))
+            detail = str(item.get("detail", ""))
+            lines.append(f"| `{emu}` | {st} | {detail} |")
+
     lines.extend(
         [
             "",
@@ -104,6 +121,7 @@ def render_markdown(data: dict) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate docs/support-matrix.md from F1 conformance JSON")
     parser.add_argument("--input", required=True, help="Path to conformance JSON produced by laravel-wasi-conformance --format json")
+    parser.add_argument("--deploy-json", default="", help="Optional G3 deploy smoke JSON produced by scripts/smoke-g3.sh")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="Output Markdown path (default: docs/support-matrix.md)")
     parser.add_argument("--check", action="store_true", help="Fail if existing output differs from freshly generated content")
     args = parser.parse_args()
@@ -111,7 +129,8 @@ def main() -> int:
     src = Path(args.input)
     out = Path(args.output)
     data = json.loads(src.read_text(encoding="utf-8"))
-    rendered = render_markdown(data)
+    deploy_data = json.loads(Path(args.deploy_json).read_text(encoding="utf-8")) if args.deploy_json else None
+    rendered = render_markdown(data, deploy_data)
 
     if args.check:
         if not out.exists():

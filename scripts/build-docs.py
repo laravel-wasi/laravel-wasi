@@ -267,6 +267,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build laravel-wasi documentation site")
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="Output directory (default: target/docs-site)")
     parser.add_argument("--matrix-json", default="", help="Optional F1 conformance JSON to verify docs/support-matrix.md against")
+    parser.add_argument("--deploy-json", default="", help="Optional G3 deploy smoke JSON to verify docs/support-matrix.md against")
     args = parser.parse_args()
 
     matrix_path = DOCS_DIR / "support-matrix.md"
@@ -279,18 +280,18 @@ def main() -> int:
         return 1
 
     if args.matrix_json:
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "generate-support-matrix.py"),
-                "--input",
-                args.matrix_json,
-                "--output",
-                str(matrix_path),
-                "--check",
-            ],
-            check=False,
-        )
+        cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "generate-support-matrix.py"),
+            "--input",
+            args.matrix_json,
+            "--output",
+            str(matrix_path),
+            "--check",
+        ]
+        if args.deploy_json:
+            cmd.extend(["--deploy-json", args.deploy_json])
+        res = subprocess.run(cmd, check=False)
         if res.returncode != 0:
             return res.returncode
 

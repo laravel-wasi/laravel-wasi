@@ -349,9 +349,6 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict --format json --output target/conformance-matrix.json
 
-      - name: F4 docs site build and generated support matrix check
-        run: python3 scripts/build-docs.py --matrix-json target/conformance-matrix.json
-
       - name: G1 binary size and latency budgets
         env:
           WRANGLER_SEND_METRICS: "false"
@@ -368,6 +365,16 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: "false"
         run: ./scripts/test-starter-f3.sh --targets host,spin,workerd
+
+      - name: G3 deploy smoke on emulators (spin, workerd, cloudrun, lambda, azure)
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          cargo build -p laravel-wasi-cli --bin laravel-wasi
+          ./scripts/smoke-g3.sh --targets spin,workerd,cloudrun,lambda,azure --output target/g3-deploy-smoke.json
+
+      - name: F4 docs site build and generated support matrix check
+        run: python3 scripts/build-docs.py --matrix-json target/conformance-matrix.json --deploy-json target/g3-deploy-smoke.json
 
   framework-native:
     name: Framework (Native Tests)
