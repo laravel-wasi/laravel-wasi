@@ -162,11 +162,12 @@ impl BlobBackend for PlatformBlobBackend {
         let prefix = (!prefix.is_empty()).then(|| prefix.to_owned());
         Box::pin(async move {
             let objects = self.blob.list(prefix.as_deref()).await.map_err(map_err)?;
-            // Exclude zero-byte folder marker objects (e.g. `reports/` created by the R2 dashboard).
+            // Exclude zero-byte folder marker objects (e.g. `reports/` created by the R2 dashboard)
+            // while keeping any non-empty slash-suffixed raw objects so `delete_directory` removes them.
             Ok(objects
                 .into_iter()
+                .filter(|m| m.size != 0 || !m.key.ends_with('/'))
                 .map(|m| m.key)
-                .filter(|k| !k.ends_with('/'))
                 .collect())
         })
     }
