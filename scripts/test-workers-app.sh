@@ -156,6 +156,9 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
     expect "Mail sends via Resend, SES HTTP (SigV4), log, and fake on Workers" \
         'resend=re_workers_1|ses=ses_workers_1|log=ok|fake=1' \
         "${BASE}/mail-roundtrip"
+    expect "Events, workflows (laravel_rt timers), and feature flags work on Workers" \
+        'event=ok|workflow=ok|feature=ok' \
+        "${BASE}/d7-roundtrip"
     kill "${mock_pid}" 2>/dev/null || true
     wait "${mock_pid}" 2>/dev/null || true
 }

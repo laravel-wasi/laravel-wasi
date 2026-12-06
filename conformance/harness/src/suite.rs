@@ -108,6 +108,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "mail_wasi",
             run: case_mail_wasi,
         },
+        ConformanceCase {
+            id: "events_workflow_feature_wasi",
+            run: case_events_workflow_feature_wasi,
+        },
     ]
 }
 
@@ -487,6 +491,24 @@ fn case_mail_wasi(client: HttpClient) -> Pin<Box<dyn Future<Output = Result<(), 
             || json["notification_fake_ok"] != true
         {
             return Err(format!("unexpected /mail/wasi JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_events_workflow_feature_wasi(
+    client: HttpClient,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/d7/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["event_fake_ok"] != true
+            || json["workflow_output"] != 42
+            || json["feature_ok"] != true
+        {
+            return Err(format!("unexpected /d7/wasi JSON: {json}"));
         }
         Ok(())
     })
