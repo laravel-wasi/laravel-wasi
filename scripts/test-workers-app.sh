@@ -91,7 +91,6 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
     done
     expect "HTTP client sends GET/POST/multipart/stream/no-redirect via Workers fetch" \
         'get=200:workers:ok|post={"hello":"d6"}|mp=mp-ok|stream=part1-part2|redir=302' \
-        -H "x-d6-base: http://127.0.0.1:${mock_port}" \
         "${BASE}/client-roundtrip"
     kill "${mock_pid}" 2>/dev/null || true
     wait "${mock_pid}" 2>/dev/null || true

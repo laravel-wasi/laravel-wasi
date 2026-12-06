@@ -197,16 +197,13 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 }
             });
             // Exercises the HTTP client end-to-end (GET + headers, POST JSON, multipart, streaming,
-            // and redirect::Policy::none) against a local mock server passed via `x-d6-base`.
-            route.get("/client-roundtrip", |request: Request| async move {
-                use laravel::http::client::{self, Attachment};
+            // and redirect::Policy::none) against the local mock server started by `test-workers-app.sh`.
+            route.get("/client-roundtrip", || async move {
                 use laravel::http::client::reqwest::redirect::Policy;
+                use laravel::http::client::{self, Attachment};
                 use laravel::stream::StreamExt as _;
 
-                let base = request
-                    .header("x-d6-base")
-                    .ok_or_else(|| laravel::abort_with(400, "missing x-d6-base header"))?
-                    .to_owned();
+                let base = "http://127.0.0.1:18796";
 
                 let get_resp = client::get(format!("{base}/echo"))
                     .header("x-d6-check", "workers")
