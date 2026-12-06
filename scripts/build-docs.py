@@ -65,8 +65,8 @@ def render_inline(text: str) -> str:
     work = BOLD_RE.sub(r"<strong>\1</strong>", work)
     work = ITALIC_RE.sub(r"<em>\1</em>", work)
 
-    for idx, tok in enumerate(tokens):
-        work = work.replace(f"\x00CODE{idx}\x00", tok)
+    for idx in range(len(tokens) - 1, -1, -1):
+        work = work.replace(f"\x00CODE{idx}\x00", tokens[idx])
     return work
 
 
