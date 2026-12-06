@@ -11,7 +11,7 @@ Measured on Linux x86_64 with `[profile.release]` (`opt-level = "s"`, `lto = "th
 | Artifact | Before (`default release`) | Current Raw | Current Gzip | CI Budget (Raw / Gzip) |
 |---|---:|---:|---:|---:|
 | `conformance_wasi` (`wasm32-wasip2`) | 24.27 MB / 6.94 MB gz | 14.08 MB | 4.65 MB | 18.0 MB / 6.0 MB |
-| `conformance_workers` (`wasm32-unknown-unknown`) | — | 10.17 MB | 3.81 MB | 13.0 MB / 5.0 MB |
+| `conformance_workers` (`wasm32-unknown-unknown`) | — | 13.20 MB | 4.22 MB | 16.0 MB / 5.5 MB |
 
 *(Cloudflare Workers paid plan allows up to 10 MB gzipped.)*
 

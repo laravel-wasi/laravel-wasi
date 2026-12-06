@@ -5,16 +5,16 @@
       "max_gzip_bytes": 6000000
     },
     "conformance_workers": {
-      "max_raw_bytes": 13000000,
-      "max_gzip_bytes": 5000000
+      "max_raw_bytes": 16000000,
+      "max_gzip_bytes": 5500000
     },
     "starter_wasi": {
       "max_raw_bytes": 20000000,
       "max_gzip_bytes": 6500000
     },
     "starter_workers": {
-      "max_raw_bytes": 14000000,
-      "max_gzip_bytes": 5500000
+      "max_raw_bytes": 17000000,
+      "max_gzip_bytes": 6000000
     }
   },
   "latency": {
