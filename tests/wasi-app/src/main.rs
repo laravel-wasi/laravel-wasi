@@ -61,7 +61,27 @@ fn configure() -> ApplicationBuilder {
                 }
                 config.database.add_connection("verified", verified);
             }
-            #[cfg(not(target_os = "wasi"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                use laravel::config::mail::{MailerConfig, Resend, Ses};
+                config.mail.from = laravel::mail::Address::new("no-reply@workers.test");
+                config.mail.add_mailer(
+                    "resend",
+                    Resend::new("re_workers_secret").endpoint("http://127.0.0.1:18796"),
+                );
+                config.mail.add_mailer(
+                    "ses",
+                    Ses::new()
+                        .region("us-east-1")
+                        .endpoint("http://127.0.0.1:18796")
+                        .credentials("AKIAWORKERS", "workers-secret-key"),
+                );
+                config.mail.add_mailer("log", MailerConfig::Log);
+            }
+            #[cfg(all(
+                not(target_os = "wasi"),
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
             let _ = config;
         })
         .with_auth(|auth, _| {
@@ -265,6 +285,48 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
 
                 Ok::<_, laravel::Error>(format!(
                     "get={get_status}:{echoed_header}:{echoed_unicode}:{get_body}|post={post_body}|mp={mp_body}|stream={streamed_text}|redir={redir_status}|auth={auth_body}|see={see_other_body}"
+                ))
+            });
+            // D4: live Resend, SES HTTP (SigV4), log mailer, and mail::fake() on Cloudflare Workers.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            route.get("/mail-roundtrip", || async {
+                use laravel::mail::{self, Attachment, Message};
+
+                let resend_sent = mail::mailer("resend")
+                    .to("worker@example.com")
+                    .send(
+                        Message::new()
+                            .subject("Workers Resend")
+                            .text("Hi from workerd")
+                            .attach(Attachment::from_bytes(b"att".to_vec(), "hi.txt")),
+                    )
+                    .await?;
+                let ses_sent = mail::mailer("ses")
+                    .to("worker@example.com")
+                    .send(
+                        Message::new()
+                            .subject("Workers SES")
+                            .html("<p>Hi from SES HTTP</p>")
+                            .text("Hi from SES HTTP")
+                            .attach(Attachment::from_bytes(b"ses-att".to_vec(), "ses.txt")),
+                    )
+                    .await?;
+                let log_sent = mail::mailer("log")
+                    .to("worker@example.com")
+                    .send(Message::new().subject("Log").text("Logged"))
+                    .await?;
+
+                let fake = mail::fake();
+                mail::to("fake@example.com")
+                    .send(Message::new().subject("Fake").text("Recorded"))
+                    .await?;
+                fake.assert_sent_times::<Message>(1);
+
+                Ok::<_, laravel::Error>(format!(
+                    "resend={}|ses={}|log={}|fake=1",
+                    resend_sent.id().unwrap_or("none"),
+                    ses_sent.id().unwrap_or("none"),
+                    if log_sent.id().is_none() { "ok" } else { "unexpected" },
                 ))
             });
             // The fixture manifest allows `127.0.0.1:55436` over HTTP, `localhost:55436` over TCP and

@@ -104,6 +104,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "http_client_wasi",
             run: case_http_client_wasi,
         },
+        ConformanceCase {
+            id: "mail_wasi",
+            run: case_mail_wasi,
+        },
     ]
 }
 
@@ -465,6 +469,24 @@ fn case_http_client_wasi(
             || json["sent_count"] != 4
         {
             return Err(format!("unexpected /http/client JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_mail_wasi(client: HttpClient) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/mail/wasi").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["log_empty_id"] != true
+            || json["resend_id"] != "re_conf_1"
+            || json["resend_requests"] != 1
+            || json["mail_fake_ok"] != true
+            || json["notification_fake_ok"] != true
+        {
+            return Err(format!("unexpected /mail/wasi JSON: {json}"));
         }
         Ok(())
     })
