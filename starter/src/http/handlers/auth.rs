@@ -4,6 +4,7 @@ use laravel::http::Redirect;
 use laravel::model::create;
 use laravel::prelude::*;
 
+use crate::jobs::SendWelcomeEmail;
 use crate::models::User;
 
 #[laravel::input]
@@ -45,6 +46,13 @@ pub async fn register(
     })
     .await?;
     auth.login(&user).await?;
+
+    SendWelcomeEmail {
+        name: user.name.clone(),
+        email: user.email.clone(),
+    }
+    .dispatch()
+    .await?;
 
     Ok(Redirect::to("/dashboard"))
 }

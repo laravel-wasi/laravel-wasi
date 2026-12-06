@@ -10,6 +10,7 @@ component = "app"
 
 [component.app]
 source = "target/wasm32-wasip2/release/laravel-wasi-starter.wasm"
+sqlite_databases = ["default"]
 allowed_outbound_hosts = ["tcp://localhost:5432", "tcp://127.0.0.1:5432"]
 files = [{ source = "public/build", destination = "/build" }]
 
@@ -19,4 +20,7 @@ APP_NAME = "Laravel WASI Starter"
 # `local` and `testing` seed the demo login.
 APP_ENV = "production"
 APP_DEBUG = "false"
+DATABASE_URL = "wasi-sqlite://default"
 SESSION_DRIVER = "database"
+QUEUE_CONNECTION = "database"
+MAIL_MAILER = "log"

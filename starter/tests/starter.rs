@@ -16,6 +16,7 @@ async fn guest_cannot_access_dashboard(app: Application) {
 
 #[laravel::test]
 async fn register_login_logout_and_post_crud(app: Application) {
+    let mail = laravel::mail::fake();
     let reg = app
         .post("/register")
         .json(json!({
@@ -26,6 +27,8 @@ async fn register_login_logout_and_post_crud(app: Application) {
         .await;
     reg.assert_redirect();
     assert_eq!(reg.header("location"), Some("/dashboard"));
+    mail.assert_sent_times::<laravel::mail::Message>(1);
+    drop(mail);
 
     app.get("/dashboard")
         .with_cookies_from(&reg)
@@ -45,12 +48,12 @@ async fn register_login_logout_and_post_crud(app: Application) {
 
     app.get("/posts").await.assert_ok();
 
-    app.get(&format!("/posts/{id}"))
+    app.get(format!("/posts/{id}"))
         .await
         .assert_ok()
         .assert_json(json!({ "title": "First post" }));
 
-    app.put(&format!("/posts/{id}"))
+    app.put(format!("/posts/{id}"))
         .with_cookies_from(&reg)
         .json(json!({
             "title": "Updated post",
@@ -60,7 +63,7 @@ async fn register_login_logout_and_post_crud(app: Application) {
         .assert_ok()
         .assert_json(json!({ "title": "Updated post" }));
 
-    app.delete(&format!("/posts/{id}"))
+    app.delete(format!("/posts/{id}"))
         .with_cookies_from(&reg)
         .await
         .assert_no_content();

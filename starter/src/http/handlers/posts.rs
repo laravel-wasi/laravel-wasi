@@ -45,7 +45,7 @@ pub async fn update(
 ) -> laravel::Result<Json<Post>> {
     let mut post = Post::find_or_fail(id).await?;
     if post.user_id != user.id {
-        return Err(laravel::abort(StatusCode::FORBIDDEN).into());
+        return Err(laravel::abort(StatusCode::FORBIDDEN));
     }
     update!(post {
         title: &form.title,
@@ -61,7 +61,7 @@ pub async fn destroy(
 ) -> laravel::Result<StatusCode> {
     let post = Post::find_or_fail(id).await?;
     if post.user_id != user.id {
-        return Err(laravel::abort(StatusCode::FORBIDDEN).into());
+        return Err(laravel::abort(StatusCode::FORBIDDEN));
     }
     post.delete().await?;
     Ok(StatusCode::NO_CONTENT)
