@@ -196,6 +196,53 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     Err(_) => "no connection".to_owned(),
                 }
             });
+            // Exercises the HTTP client end-to-end (GET + headers, POST JSON, multipart, streaming,
+            // and redirect::Policy::none) against a local mock server passed via `x-d6-base`.
+            route.get("/client-roundtrip", |request: Request| async move {
+                use laravel::http::client::{self, Attachment};
+                use laravel::http::client::reqwest::redirect::Policy;
+                use laravel::stream::StreamExt as _;
+
+                let base = request
+                    .header("x-d6-base")
+                    .ok_or_else(|| laravel::abort_with(400, "missing x-d6-base header"))?
+                    .to_owned();
+
+                let get_resp = client::get(format!("{base}/echo"))
+                    .header("x-d6-check", "workers")
+                    .await?;
+                let get_status = get_resp.status().as_u16();
+                let echoed_header = get_resp.header("x-d6-echo").unwrap_or_default().to_owned();
+                let get_body = get_resp.text().into_owned();
+
+                let post_resp = client::post(format!("{base}/json"))
+                    .body(r#"{"hello":"d6"}"#, "application/json")
+                    .await?;
+                let post_body = post_resp.text().into_owned();
+
+                let mp_resp = client::post(format!("{base}/multipart"))
+                    .form([("field", "val")])
+                    .attach("note", Attachment::from_data(b"payload".as_slice(), "hello.txt"))
+                    .await?;
+                let mp_body = mp_resp.text().into_owned();
+
+                let streamed = client::get(format!("{base}/stream")).stream().await?;
+                let mut chunks = streamed.chunks();
+                let mut streamed_text = String::new();
+                while let Some(chunk) = chunks.next().await {
+                    let bytes = chunk?;
+                    streamed_text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+
+                let redir_resp = client::get(format!("{base}/redirect"))
+                    .configure_transport(|t| t.redirect(Policy::none()))
+                    .await?;
+                let redir_status = redir_resp.status().as_u16();
+
+                Ok::<_, laravel::Error>(format!(
+                    "get={get_status}:{echoed_header}:{get_body}|post={post_body}|mp={mp_body}|stream={streamed_text}|redir={redir_status}"
+                ))
+            });
             // The fixture manifest allows `127.0.0.1:55436` over HTTP, `localhost:55436` over TCP and
             // PostgreSQL on `localhost`, and no other port; `scripts/test-wasi-app.sh` serves 55436 and
             // 55437. The framework's client speaks HTTP over `wasi:sockets`, not `wasi:http`, so the

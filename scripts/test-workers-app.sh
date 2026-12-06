@@ -33,6 +33,68 @@ host_checks() {
         "http://localhost:${PORT}/build/assets/app-4f1c2a9b.js"
     # workerd keeps the isolate, and with it the application, from one request to the next.
     expect "the application is booted once for every request" "boots=1 requests=2" "${BASE}/instance"
+
+    # D6: outbound HTTP client over Cloudflare Workers `fetch` (GET, POST JSON, multipart, streaming, redirect::Policy::none).
+    local mock_port=18796
+    python3 -c '
+import http.server, json, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path == "/echo":
+            val = self.headers.get("x-d6-check", "")
+            self.send_response(200)
+            self.send_header("x-d6-echo", val)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        elif self.path == "/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"part1-")
+            self.wfile.flush()
+            self.wfile.write(b"part2")
+        elif self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/echo")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        if self.path == "/json":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/multipart":
+            ok = b"name=\"field\"" in body and b"val" in body and b"filename=\"hello.txt\"" in body and b"payload" in body
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"mp-ok" if ok else b"mp-bad")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+' "${mock_port}" &
+    local mock_pid=$!
+    # Wait briefly for the mock HTTP server to bind.
+    for _ in $(seq 1 30); do
+        if curl -sf "http://127.0.0.1:${mock_port}/echo" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    expect "HTTP client sends GET/POST/multipart/stream/no-redirect via Workers fetch" \
+        'get=200:workers:ok|post={"hello":"d6"}|mp=mp-ok|stream=part1-part2|redir=302' \
+        -H "x-d6-base: http://127.0.0.1:${mock_port}" \
+        "${BASE}/client-roundtrip"
+    kill "${mock_pid}" 2>/dev/null || true
+    wait "${mock_pid}" 2>/dev/null || true
 }
 
 # wrangler listens on IPv4 only, so `localhost` is never `::1`.
