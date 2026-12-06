@@ -38,6 +38,11 @@ the new `framework` commit here. A pull request here must point at a commit that
 Use `scripts/rehearse-upstream-sync.py` to verify that every change on `wasi` is listed in `framework/DOORS.md` and to dry-run merging a new upstream tag in a detached worktree:
 
 ```sh
+# Audit DOORS.md against the merged v0.1.6 commit (works immediately after --recurse-submodules):
+python3 scripts/rehearse-upstream-sync.py
+
+# Dry-run merging a newer upstream release tag:
+git -C framework fetch https://github.com/laravel/rust-framework.git --tags
 python3 scripts/rehearse-upstream-sync.py --base v0.1.6 --target v0.2.0
 ```
 
