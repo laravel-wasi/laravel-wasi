@@ -17,6 +17,9 @@ mod auth;
 #[cfg(target_os = "wasi")]
 mod triggers;
 
+#[cfg(target_os = "wasi")]
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 /// How many times the application was configured in this instance.
 static BOOTS: AtomicUsize = AtomicUsize::new(0);
 /// How many requests this instance has answered.
@@ -30,7 +33,7 @@ fn configure() -> ApplicationBuilder {
     // A guest runs its migrations when its host asks it to, over the console bridge.
     #[cfg(target_os = "wasi")]
     let application = application
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         // This crate isn't named `app`, where seeders are looked for.
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));

@@ -4,6 +4,8 @@ use laravel::foundation::ApplicationBuilder;
 use crate::http::middleware::handle_inertia_requests::HandleInertiaRequests;
 use crate::routes;
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub fn configure() -> ApplicationBuilder {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     {
@@ -13,7 +15,7 @@ pub fn configure() -> ApplicationBuilder {
     }
 
     Application::configure()
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));
         })
