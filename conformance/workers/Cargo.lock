@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-cache"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-client"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-console"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "cliclack",
@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database-macros"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-events"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-feature"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http-macros"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macro-support"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macros"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-model-macros"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "laravel-rust-macro-support",
  "pluralizer",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-notifications"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "comfy-table",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue-macros"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-redis"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures-util",
  "inventory",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-schedule"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "clap",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-search"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures-util",
  "hex",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-validation-macros"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "jiff 1.1.0",
  "laravel-rust-macro-support",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-workflow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "clap",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-entry"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "bytes",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-rt"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-workers-entry"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "http",
@@ -2457,9 +2457,9 @@ dependencies = [
 
 [[package]]
 name = "multer"
-version = "3.1.0"
+version = "4.0.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+checksum = "070cf84b7d8269407e0a30cc0b283cbc4c1f1ff9b151689640b75bb983ebaaaa"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-wasi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bigdecimal",
