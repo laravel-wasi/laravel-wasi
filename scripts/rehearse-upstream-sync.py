@@ -33,8 +33,7 @@ def expand_braces(pattern: str) -> list[str]:
     return results
 
 
-def parse_doors(doors_path: Path) -> set[str]:
-    text = doors_path.read_text(encoding="utf-8")
+def parse_doors_text(text: str) -> set[str]:
     documented: set[str] = set()
     for code in re.findall(r"`([^`]+)`", text):
         if "/" in code or code.endswith((".toml", ".lock", ".md", ".rs")) or code == ".gitignore":
@@ -54,19 +53,49 @@ def is_documented(path: str, documented: set[str]) -> bool:
     return False
 
 
+def resolve_commit(ref: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(FRAMEWORK), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"ref {ref!r} not found in {FRAMEWORK}: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit DOORS.md and rehearse upstream merge")
     parser.add_argument("--base", default="v0.1.6", help="Upstream base ref/tag (default: v0.1.6)")
     parser.add_argument("--target", default="", help="Optional upstream ref/tag to dry-run merge")
     args = parser.parse_args()
 
-    doors_path = FRAMEWORK / "DOORS.md"
-    documented = parse_doors(doors_path)
+    try:
+        base_sha = resolve_commit(args.base)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
-    base_sha = subprocess.check_output(
-        ["git", "-C", str(FRAMEWORK), "merge-base", args.base, "HEAD"],
+    # Ensure --base is actually merged into HEAD rather than silently auditing an older ancestor.
+    anc = subprocess.run(
+        ["git", "-C", str(FRAMEWORK), "merge-base", "--is-ancestor", base_sha, "HEAD"],
+        check=False,
+    )
+    if anc.returncode != 0:
+        print(
+            f"ERROR: --base {args.base} ({base_sha[:8]}) is not an ancestor of framework HEAD",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Read DOORS.md from HEAD so uncommitted working-tree edits cannot mask missing entries.
+    doors_text = subprocess.check_output(
+        ["git", "-C", str(FRAMEWORK), "show", "HEAD:DOORS.md"],
         text=True,
-    ).strip()
+    )
+    documented = parse_doors_text(doors_text)
+
     diff_out = subprocess.check_output(
         ["git", "-C", str(FRAMEWORK), "diff", "--name-status", f"{base_sha}..HEAD"],
         text=True,
@@ -91,6 +120,12 @@ def main() -> int:
     print("G4 DOORS.md audit: PASS (all modified/added files documented)")
 
     if args.target:
+        try:
+            target_sha = resolve_commit(args.target)
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
         with tempfile.TemporaryDirectory(prefix="laravel-wasi-g4-") as tmp:
             wt = Path(tmp) / "wt"
             subprocess.run(
@@ -101,7 +136,7 @@ def main() -> int:
             )
             try:
                 res = subprocess.run(
-                    ["git", "-C", str(wt), "merge", "--no-commit", "--no-ff", args.target],
+                    ["git", "-C", str(wt), "merge", "--no-commit", "--no-ff", target_sha],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -113,6 +148,12 @@ def main() -> int:
                         text=True,
                     )
                     conflicts = [c.strip() for c in c_out.splitlines() if c.strip()]
+                    if not conflicts:
+                        print(
+                            f"ERROR: git merge {args.target} failed without recording conflicts: {res.stderr.strip()}",
+                            file=sys.stderr,
+                        )
+                        return 1
                 subprocess.run(
                     ["git", "-C", str(wt), "merge", "--abort"],
                     check=False,
