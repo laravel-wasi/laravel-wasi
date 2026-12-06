@@ -82,6 +82,14 @@ def main() -> int:
     parser.add_argument("--target", default="", help="Optional upstream ref/tag to dry-run merge")
     args = parser.parse_args()
 
+    if not (FRAMEWORK / ".git").exists():
+        print(
+            f"ERROR: submodule {FRAMEWORK} is not initialized; run:\n"
+            "  git submodule update --init --recursive",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         base_sha = resolve_commit(args.base)
     except RuntimeError as exc:
