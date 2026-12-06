@@ -28,8 +28,9 @@
 //! elsewhere, and [`Kv::keys`] can lag behind it. Anything that must be read back at once belongs
 //! in [`Sql`].
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -48,13 +49,17 @@ use crate::{
 #[derive(Clone)]
 pub struct WorkersPlatform {
     env: Env,
+    blobs: Arc<Mutex<HashMap<String, Arc<dyn Blob>>>>,
 }
 
 impl WorkersPlatform {
     /// The platform of the Worker whose bindings are in `env`.
     #[must_use]
     pub fn new(env: Env) -> Self {
-        Self { env }
+        Self {
+            env,
+            blobs: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 }
 
@@ -85,14 +90,20 @@ impl Platform for WorkersPlatform {
     }
 
     fn blob(&self, disk: &str) -> Result<Arc<dyn Blob>, BlobError> {
+        let mut cache = self.blobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(disk) {
+            return Ok(Arc::clone(existing));
+        }
         let bucket = self
             .env
             .bucket(disk)
             .map_err(|_| BlobError::NoSuchBucket(disk.to_owned()))?;
-        Ok(Arc::new(R2Blob {
+        let handle: Arc<dyn Blob> = Arc::new(R2Blob {
             disk: disk.to_owned(),
             bucket: SendWrapper::new(bucket),
-        }))
+        });
+        cache.insert(disk.to_owned(), Arc::clone(&handle));
+        Ok(handle)
     }
 
     fn variables(&self) -> Arc<dyn Variables> {

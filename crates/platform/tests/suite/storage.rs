@@ -83,9 +83,27 @@ pub async fn run(platform: &dyn Platform, bucket: &str) -> (bool, String) {
                 return Err("copied.txt should be gone after move_to".into());
             }
 
+            // R2 dashboard folder markers (`d5/dir/`) must not be listed as files.
+            platform
+                .blob(bucket)
+                .map_err(|e| e.to_string())?
+                .put("d5/dir/", Vec::new(), None)
+                .await
+                .map_err(|e| e.to_string())?;
+
             let files: Vec<String> = disk.files("d5/dir").try_collect().await.map_err(|e| e.to_string())?;
             if files != vec!["d5/dir/moved.txt", "d5/dir/stream.txt"] {
                 return Err(format!("unexpected files listing: {files:?}"));
+            }
+
+            // Separately opened handles to the same bucket must refuse self-move and keep the object intact.
+            let second_handle = disk_from_platform(platform, bucket).map_err(|e| e.to_string())?;
+            if disk.move_to_disk(&second_handle, "d5/dir/moved.txt").await.is_ok() {
+                return Err("expected self-move across two handles to the same bucket to fail".into());
+            }
+            let intact = disk.get("d5/dir/moved.txt").await.map_err(|e| e.to_string())?;
+            if intact.as_ref() != b"part1:part2" {
+                return Err(format!("self-move corrupted object: {intact:?}"));
             }
 
             let public = disk.with_public_url("https://r2.example.com/");
@@ -95,6 +113,13 @@ pub async fn run(platform: &dyn Platform, bucket: &str) -> (bool, String) {
             }
 
             disk.delete_directory("d5").await.map_err(|e| e.to_string())?;
+            // Clean up the raw folder marker directly too.
+            platform
+                .blob(bucket)
+                .map_err(|e| e.to_string())?
+                .delete("d5/dir/")
+                .await
+                .map_err(|e| e.to_string())?;
             if disk.directory_exists("d5").await.map_err(|e| e.to_string())? {
                 return Err("expected d5 directory to be empty after delete_directory".into());
             }

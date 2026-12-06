@@ -10,7 +10,8 @@
 //! disk.put("uploads/hello.txt", "hi").await?;
 //! ```
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -37,6 +38,26 @@ impl PlatformBlobBackend {
         Ok(Self::new(platform.blob(disk)?))
     }
 
+    /// Returns a shared [`Arc<PlatformBlobBackend>`] for `blob`, reusing an existing live
+    /// wrapper for the same `Arc<dyn Blob>` so cross-disk self-move detection (`Arc::ptr_eq`)
+    /// recognizes separately opened handles to the same bucket.
+    #[must_use]
+    pub fn shared(blob: Arc<dyn Blob>) -> Arc<Self> {
+        static CACHE: OnceLock<Mutex<HashMap<usize, Weak<PlatformBlobBackend>>>> = OnceLock::new();
+        let key = Arc::as_ptr(&blob) as *const () as usize;
+        let mut guard = CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let backend = Arc::new(Self::new(blob));
+        guard.insert(key, Arc::downgrade(&backend));
+        backend
+    }
+
     /// Returns the underlying [`Blob`] capability.
     #[must_use]
     pub fn inner(&self) -> &Arc<dyn Blob> {
@@ -46,13 +67,9 @@ impl PlatformBlobBackend {
 
 /// Opens a named [`Blob`] binding from `platform` and wraps it directly as a
 /// [`laravel_http::storage::Disk`].
-///
-/// Register the disk once via `laravel::storage::register_disk` (or clone the returned [`Disk`])
-/// rather than calling `disk_from_platform` twice for the same bucket, so cross-disk self-move
-/// detection (`Arc::ptr_eq`) recognizes handles to the same backing bucket.
 pub fn disk_from_platform(platform: &dyn Platform, disk: &str) -> Result<Disk, BlobError> {
-    let backend = PlatformBlobBackend::from_platform(platform, disk)?;
-    Ok(Disk::from_backend(disk, Arc::new(backend)))
+    let backend = PlatformBlobBackend::shared(platform.blob(disk)?);
+    Ok(Disk::from_backend(disk, backend))
 }
 
 fn to_metadata(meta: &BlobMetadata) -> Metadata {
@@ -145,7 +162,12 @@ impl BlobBackend for PlatformBlobBackend {
         let prefix = (!prefix.is_empty()).then(|| prefix.to_owned());
         Box::pin(async move {
             let objects = self.blob.list(prefix.as_deref()).await.map_err(map_err)?;
-            Ok(objects.into_iter().map(|m| m.key).collect())
+            // Exclude zero-byte folder marker objects (e.g. `reports/` created by the R2 dashboard).
+            Ok(objects
+                .into_iter()
+                .map(|m| m.key)
+                .filter(|k| !k.ends_with('/'))
+                .collect())
         })
     }
 }
