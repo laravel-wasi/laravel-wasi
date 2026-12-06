@@ -327,3 +327,100 @@ async fn help_and_version_succeed() {
         ExitCode::SUCCESS
     );
 }
+
+#[tokio::test]
+async fn package_generates_all_six_targets_and_guards_overwrites() {
+    let dir = temp_dir("package-all");
+    let manifest_path = dir.join("laravel.toml");
+    fs::write(
+        &manifest_path,
+        r#"
+[app]
+name = "packaged-app"
+component = "target/wasm32-wasip2/release/packaged-app.wasm"
+
+[database.default]
+driver = "d1"
+
+[kv.default]
+driver = "sqlite"
+
+[storage.disks.uploads]
+driver = "r2"
+bucket = "packaged-uploads"
+
+[schedule]
+enabled = true
+crons = ["* * * * *"]
+
+[variables]
+APP_NAME = "Packaged App"
+APP_KEY = { env = "APP_KEY", secret = true }
+"#,
+    )
+    .unwrap();
+
+    // Seed a SQL migration to verify `workers` copies it into `migrations/`.
+    let mig_dir = dir.join("database").join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("0001_users.sql"),
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+    )
+    .unwrap();
+
+    let manifest_arg = manifest_path.to_string_lossy().into_owned();
+    for target in ["spin", "workers", "oci", "ec2", "azure", "gcp"] {
+        let out = dir.join("out").join(target);
+        let code = laravel_wasi_cli::run(&[
+            "package".into(),
+            target.into(),
+            "--manifest".into(),
+            manifest_arg.clone(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "target `{target}` failed");
+    }
+
+    assert!(dir.join("out/spin/spin.toml").is_file());
+    assert!(dir.join("out/workers/wrangler.toml").is_file());
+    assert!(dir.join("out/workers/migrations/0001_users.sql").is_file());
+    assert!(dir.join("out/oci/Dockerfile").is_file());
+    assert!(dir.join("out/oci/.dockerignore").is_file());
+    assert!(dir.join("out/ec2/packaged-app.service").is_file());
+    assert!(dir.join("out/ec2/packaged-app.env.example").is_file());
+    assert!(dir.join("out/azure/host.json").is_file());
+    assert!(dir.join("out/azure/http/function.json").is_file());
+    assert!(dir.join("out/gcp/Dockerfile").is_file());
+    assert!(dir.join("out/gcp/service.yaml").is_file());
+
+    // Without `--force`, re-running refuses to overwrite.
+    let out_spin = dir.join("out/spin").to_string_lossy().into_owned();
+    let refused = laravel_wasi_cli::run(&[
+        "package".into(),
+        "spin".into(),
+        "--manifest".into(),
+        manifest_arg.clone(),
+        "--out".into(),
+        out_spin.clone(),
+    ])
+    .await;
+    assert_eq!(refused, ExitCode::FAILURE);
+
+    // With `--force`, re-running succeeds.
+    let forced = laravel_wasi_cli::run(&[
+        "package".into(),
+        "spin".into(),
+        "--manifest".into(),
+        manifest_arg,
+        "--out".into(),
+        out_spin,
+        "--force".into(),
+    ])
+    .await;
+    assert_eq!(forced, ExitCode::SUCCESS);
+
+    let _ = fs::remove_dir_all(&dir);
+}
