@@ -241,7 +241,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 ];
                 let mut copied = 0usize;
                 for src_mig in mig_candidates {
-                    if !src_mig.is_dir() {
+                    if !src_mig.is_dir() || src_mig == mig_out {
                         continue;
                     }
                     let mut entries: Vec<PathBuf> = fs::read_dir(&src_mig)
@@ -635,20 +635,28 @@ pub fn render_wrangler_toml(
     }
 
     let (plain, secrets) = split_variables(manifest);
-    let default_d1_binding = manifest
-        .database
-        .get("default")
-        .filter(|db| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
-        .map(|_| "DB");
     if !plain.is_empty() || !secrets.is_empty() {
         let _ = writeln!(out, "\n[vars]");
         for (k, v) in &plain {
-            let rendered = if k == "DATABASE_URL" && v.starts_with("wasi-sqlite://") {
-                if let Some(binding) = default_d1_binding {
-                    format!("d1://{binding}")
-                } else {
-                    v.clone()
-                }
+            let rendered = if k == "DATABASE_URL" {
+                v.strip_prefix("wasi-sqlite://")
+                    .and_then(|rest| {
+                        let name = rest.split(['/', '?', '#']).next().unwrap_or("");
+                        manifest
+                            .database
+                            .get(name)
+                            .filter(|db| {
+                                matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite)
+                            })
+                            .map(|_| {
+                                if name == "default" {
+                                    "d1://DB".to_owned()
+                                } else {
+                                    format!("d1://{}", binding_ident(name))
+                                }
+                            })
+                    })
+                    .unwrap_or_else(|| v.clone())
             } else {
                 v.clone()
             };
