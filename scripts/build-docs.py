@@ -26,6 +26,7 @@ NAV_ORDER = [
     ("auth.md", "Auth & Sessions"),
     ("security.md", "Security Review"),
     ("benchmarks.md", "Benchmarks & Budgets"),
+    ("wasmer-wasix.md", "Wasmer / WASIX (G-W)"),
 ]
 
 LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
