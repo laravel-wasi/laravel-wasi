@@ -1,0 +1,1040 @@
+//! Deployment packagers (`laravel-wasi package <target>`).
+//!
+//! Generates target-specific deployment artifacts directly from `laravel.toml`:
+//! - `spin`    — Fermyon Spin v2 `spin.toml`
+//! - `workers` — Cloudflare Workers `wrangler.toml` (+ D1 `migrations/` directory)
+//! - `oci`     — OCI/Docker `Dockerfile` + `.dockerignore`
+//! - `ec2`     — Linux systemd unit (`<app>.service`) + `<app>.env.example`
+//! - `azure`   — Azure Functions Custom Handler (`host.json` + `http/function.json`)
+//! - `gcp`     — Google Cloud Run `Dockerfile` + Knative `service.yaml`
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use laravel_wasi_manifest::{
+    AllowedHost, DatabaseDriver, DiskDriver, Manifest, QueueDriver, VariableSpec,
+};
+
+use crate::find_manifest;
+
+const USAGE: &str = "\
+Usage: laravel-wasi package <target> [options]
+
+Targets:
+  spin      Generate a Fermyon Spin v2 manifest (spin.toml)
+  workers   Generate a Cloudflare Workers config (wrangler.toml + D1 migrations/)
+  oci       Generate a container image definition (Dockerfile + .dockerignore)
+  ec2       Generate a systemd service unit (<app>.service) + env template
+  azure     Generate an Azure Functions custom handler (host.json + http/function.json)
+  gcp       Generate a Google Cloud Run container + Knative service.yaml
+
+Options:
+  --manifest <path>   Path to laravel.toml (defaults to ./laravel.toml)
+  --out <dir>         Output directory (defaults to <project>/dist/<target>)
+  --component <path>  Override the .wasm component path written into manifests
+  --force             Overwrite existing generated files
+  -h, --help          Show this help";
+
+/// Supported deployment packaging targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageTarget {
+    /// Fermyon Spin v2 (`spin.toml`).
+    Spin,
+    /// Cloudflare Workers (`wrangler.toml` + D1 migrations).
+    Workers,
+    /// OCI / Docker container (`Dockerfile` + `.dockerignore`).
+    Oci,
+    /// AWS EC2 / Linux systemd unit (`<app>.service` + `<app>.env.example`).
+    Ec2,
+    /// Azure Functions custom handler (`host.json` + `http/function.json`).
+    Azure,
+    /// Google Cloud Run (`Dockerfile` + `service.yaml`).
+    Gcp,
+}
+
+impl PackageTarget {
+    /// Parses a target name from CLI arguments.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "spin" => Ok(Self::Spin),
+            "workers" | "cloudflare" | "cf" => Ok(Self::Workers),
+            "oci" | "docker" | "container" => Ok(Self::Oci),
+            "ec2" | "systemd" => Ok(Self::Ec2),
+            "azure" | "azure-functions" => Ok(Self::Azure),
+            "gcp" | "cloud-run" | "cloudrun" => Ok(Self::Gcp),
+            other => Err(format!(
+                "unknown package target `{other}`; expected one of: spin, workers, oci, ec2, azure, gcp"
+            )),
+        }
+    }
+
+    /// Canonical directory slug for this target.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Spin => "spin",
+            Self::Workers => "workers",
+            Self::Oci => "oci",
+            Self::Ec2 => "ec2",
+            Self::Azure => "azure",
+            Self::Gcp => "gcp",
+        }
+    }
+}
+
+/// Options for [`package_manifest`].
+#[derive(Clone, Debug)]
+pub struct PackageOptions {
+    /// Target platform to package for.
+    pub target: PackageTarget,
+    /// Optional explicit path to `laravel.toml`.
+    pub manifest: Option<PathBuf>,
+    /// Optional output directory (defaults to `<project>/dist/<target>`).
+    pub out_dir: Option<PathBuf>,
+    /// Optional override for the `.wasm` component path.
+    pub component_override: Option<String>,
+    /// Overwrite existing files if present.
+    pub force: bool,
+}
+
+/// CLI entry point for `laravel-wasi package`.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let Some(opts) = parse_args(args)? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let written = package_manifest(&opts)?;
+    println!(
+        "Packaged {} artifact(s) for `{}`:",
+        written.len(),
+        opts.target.slug()
+    );
+    for path in &written {
+        println!("  {}", path.display());
+    }
+    Ok(())
+}
+
+fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let mut target: Option<PackageTarget> = None;
+    let mut manifest: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut component_override: Option<String> = None;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--manifest" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "`--manifest` requires a file path".to_owned())?;
+                manifest = Some(PathBuf::from(value));
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "`--out` requires a directory path".to_owned())?;
+                out_dir = Some(PathBuf::from(value));
+            }
+            "--component" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "`--component` requires a path".to_owned())?;
+                component_override = Some(value.clone());
+            }
+            "--force" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option `{flag}` for `package`\n\n{USAGE}"));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument `{positional}`\n\n{USAGE}"
+                    ));
+                }
+                target = Some(PackageTarget::parse(positional)?);
+            }
+        }
+        i += 1;
+    }
+
+    let target = target.ok_or_else(|| format!("missing target for `package`\n\n{USAGE}"))?;
+    Ok(Some(PackageOptions {
+        target,
+        manifest,
+        out_dir,
+        component_override,
+        force,
+    }))
+}
+
+/// Generates deployment artifacts for `opts.target` and returns the list of written file paths.
+pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
+    let manifest_path = find_manifest(opts.manifest.as_deref())?;
+    let project_dir = manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+    let manifest = Manifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
+
+    let out_dir = opts
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| project_dir.join("dist").join(opts.target.slug()));
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+
+    let component = opts
+        .component_override
+        .clone()
+        .or_else(|| manifest.app.component.clone())
+        .unwrap_or_else(|| format!("target/wasm32-wasip2/release/{}.wasm", manifest.app.name));
+
+    let mut written = Vec::new();
+    match opts.target {
+        PackageTarget::Spin => {
+            let spin_component = if opts.component_override.is_some() {
+                component.clone()
+            } else {
+                path_relative_to_out(&project_dir, &out_dir, &component)
+            };
+            let content = render_spin_toml(&manifest, &spin_component);
+            written.push(write_file(
+                &out_dir.join("spin.toml"),
+                &content,
+                opts.force,
+            )?);
+        }
+        PackageTarget::Workers => {
+            let has_workers_subdir = project_dir.join("workers").join("Cargo.toml").is_file();
+            let workers_root = if has_workers_subdir {
+                project_dir.join("workers")
+            } else {
+                project_dir.clone()
+            };
+            let main_rel = relative_dir(&out_dir, &workers_root);
+            let build_cwd = has_workers_subdir.then_some("workers");
+            let content = render_wrangler_toml(&manifest, main_rel.as_deref(), build_cwd);
+            written.push(write_file(
+                &out_dir.join("wrangler.toml"),
+                &content,
+                opts.force,
+            )?);
+            if has_workers_d1(&manifest) {
+                let mig_out = out_dir.join("migrations");
+                fs::create_dir_all(&mig_out)
+                    .map_err(|e| format!("failed to create `{}`: {e}", mig_out.display()))?;
+                let src_mig = project_dir.join("database").join("migrations");
+                let mut copied = 0usize;
+                if src_mig.is_dir() {
+                    let mut entries: Vec<PathBuf> = fs::read_dir(&src_mig)
+                        .map_err(|e| format!("failed to read `{}`: {e}", src_mig.display()))?
+                        .filter_map(|e| e.ok().map(|de| de.path()))
+                        .filter(|p| p.extension().is_some_and(|ext| ext == "sql"))
+                        .collect();
+                    entries.sort();
+                    for sql in entries {
+                        if let Some(name) = sql.file_name() {
+                            let body = fs::read_to_string(&sql)
+                                .map_err(|e| format!("failed to read `{}`: {e}", sql.display()))?;
+                            written.push(write_file(&mig_out.join(name), &body, opts.force)?);
+                            copied += 1;
+                        }
+                    }
+                }
+                if copied == 0 {
+                    written.push(write_file(
+                        &mig_out.join("0001_init.sql"),
+                        "-- Add Cloudflare D1 SQL migrations here (applied via `wrangler d1 migrations apply`).\n",
+                        opts.force,
+                    )?);
+                }
+            }
+        }
+        PackageTarget::Oci => {
+            let dockerfile = render_oci_dockerfile(&manifest, &component, false);
+            let dockerignore = render_dockerignore();
+            written.push(write_file(
+                &out_dir.join("Dockerfile"),
+                &dockerfile,
+                opts.force,
+            )?);
+            written.push(write_file(
+                &out_dir.join(".dockerignore"),
+                &dockerignore,
+                opts.force,
+            )?);
+        }
+        PackageTarget::Ec2 => {
+            let service = render_systemd_unit(&manifest, &component);
+            let env_example = render_env_example(&manifest);
+            written.push(write_file(
+                &out_dir.join(format!("{}.service", manifest.app.name)),
+                &service,
+                opts.force,
+            )?);
+            written.push(write_file(
+                &out_dir.join(format!("{}.env.example", manifest.app.name)),
+                &env_example,
+                opts.force,
+            )?);
+        }
+        PackageTarget::Azure => {
+            let host_json = render_azure_host_json(&manifest);
+            let func_json = render_azure_function_json();
+            written.push(write_file(
+                &out_dir.join("host.json"),
+                &host_json,
+                opts.force,
+            )?);
+            let http_dir = out_dir.join("http");
+            fs::create_dir_all(&http_dir)
+                .map_err(|e| format!("failed to create `{}`: {e}", http_dir.display()))?;
+            written.push(write_file(
+                &http_dir.join("function.json"),
+                &func_json,
+                opts.force,
+            )?);
+        }
+        PackageTarget::Gcp => {
+            let dockerfile = render_oci_dockerfile(&manifest, &component, true);
+            let service_yaml = render_gcp_service_yaml(&manifest);
+            written.push(write_file(
+                &out_dir.join("Dockerfile"),
+                &dockerfile,
+                opts.force,
+            )?);
+            written.push(write_file(
+                &out_dir.join("service.yaml"),
+                &service_yaml,
+                opts.force,
+            )?);
+        }
+    }
+
+    Ok(written)
+}
+
+fn write_file(path: &Path, content: &str, force: bool) -> Result<PathBuf, String> {
+    if path.exists() && !force {
+        return Err(format!(
+            "refusing to overwrite existing `{}`; pass `--force` to overwrite",
+            path.display()
+        ));
+    }
+    fs::write(path, content).map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+    Ok(path.to_path_buf())
+}
+
+fn canonical_or_abs(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn diff_paths(from_dir: &Path, target: &Path) -> PathBuf {
+    let from = canonical_or_abs(from_dir);
+    let to = canonical_or_abs(target);
+    let from_comps: Vec<_> = from.components().collect();
+    let to_comps: Vec<_> = to.components().collect();
+    let common = from_comps
+        .iter()
+        .zip(&to_comps)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    rel
+}
+
+fn path_relative_to_out(project_dir: &Path, out_dir: &Path, component: &str) -> String {
+    let comp_path = Path::new(component);
+    if comp_path.is_absolute() {
+        return component.to_owned();
+    }
+    let target = project_dir.join(comp_path);
+    let rel = diff_paths(out_dir, &target);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn relative_dir(out_dir: &Path, project_dir: &Path) -> Option<String> {
+    let rel = diff_paths(out_dir, project_dir);
+    let s = rel.to_string_lossy().replace('\\', "/");
+    if s.is_empty() || s == "." {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn spin_outbound_host(entry: &str) -> String {
+    let Ok(parsed) = AllowedHost::parse(entry) else {
+        return entry.to_owned();
+    };
+    if parsed.scheme == "http" || parsed.scheme == "https" {
+        return entry.to_owned();
+    }
+    let host = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host
+    };
+    format!("tcp://{host}:{}", parsed.port)
+}
+
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_string(s: &str) -> String {
+    toml_string(s)
+}
+
+fn component_id(app_name: &str) -> String {
+    let mut id = String::with_capacity(app_name.len());
+    for ch in app_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            id.push(ch.to_ascii_lowercase());
+        } else {
+            id.push('-');
+        }
+    }
+    let trimmed = id.trim_matches('-');
+    if trimmed.is_empty() {
+        "app".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn binding_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "DEFAULT".to_owned()
+    } else {
+        out
+    }
+}
+
+fn has_workers_d1(manifest: &Manifest) -> bool {
+    manifest
+        .database
+        .values()
+        .any(|db| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
+}
+
+fn split_variables(manifest: &Manifest) -> (Vec<(String, String)>, Vec<String>) {
+    let mut plain = Vec::new();
+    let mut secrets = Vec::new();
+    for (key, spec) in &manifest.variables {
+        match spec {
+            VariableSpec::Literal(val) => plain.push((key.clone(), val.clone())),
+            VariableSpec::Detailed(binding) => {
+                if binding.secret {
+                    secrets.push(key.clone());
+                } else if let Some(default) = &binding.default {
+                    plain.push((key.clone(), default.clone()));
+                } else {
+                    secrets.push(key.clone());
+                }
+            }
+        }
+    }
+    (plain, secrets)
+}
+
+/// Renders a Fermyon Spin v2 `spin.toml`.
+#[must_use]
+pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
+    let comp = component_id(&manifest.app.name);
+    let route = manifest
+        .deploy
+        .spin
+        .as_ref()
+        .and_then(|s| s.route.as_deref())
+        .unwrap_or("/...");
+
+    let mut out = String::new();
+    let _ = writeln!(out, "spin_manifest_version = 2\n");
+    let _ = writeln!(out, "[application]");
+    let _ = writeln!(out, "name = {}", toml_string(&manifest.app.name));
+    let _ = writeln!(out, "version = \"0.1.0\"");
+    let _ = writeln!(
+        out,
+        "description = {}\n",
+        toml_string(&format!("{} (packaged by laravel-wasi)", manifest.app.name))
+    );
+
+    let _ = writeln!(out, "[[trigger.http]]");
+    let _ = writeln!(out, "route = {}", toml_string(route));
+    let _ = writeln!(out, "component = {}\n", toml_string(&comp));
+
+    let _ = writeln!(out, "[component.{comp}]");
+    let _ = writeln!(out, "source = {}", toml_string(component_source));
+
+    let sqlite_dbs: Vec<String> = manifest
+        .database
+        .iter()
+        .filter(|(_, db)| db.driver == DatabaseDriver::Sqlite)
+        .map(|(name, _)| toml_string(name))
+        .collect();
+    if !sqlite_dbs.is_empty() {
+        let _ = writeln!(out, "sqlite_databases = [{}]", sqlite_dbs.join(", "));
+    }
+
+    let kv_stores: Vec<String> = manifest.kv.keys().map(|k| toml_string(k)).collect();
+    if !kv_stores.is_empty() {
+        let _ = writeln!(out, "key_value_stores = [{}]", kv_stores.join(", "));
+    }
+
+    if !manifest.outbound.allowed_hosts.is_empty() {
+        let hosts: Vec<String> = manifest
+            .outbound
+            .allowed_hosts
+            .iter()
+            .map(|h| toml_string(&spin_outbound_host(h)))
+            .collect();
+        let _ = writeln!(out, "allowed_outbound_hosts = [{}]", hosts.join(", "));
+    }
+
+    let (plain, secrets) = split_variables(manifest);
+    if !plain.is_empty() || !secrets.is_empty() {
+        let _ = writeln!(out, "\n[component.{comp}.environment]");
+        for (k, v) in &plain {
+            let _ = writeln!(out, "{k} = {}", toml_string(v));
+        }
+        for key in &secrets {
+            let _ = writeln!(
+                out,
+                "# {key} = \"<set via Spin runtime variables / secret store>\""
+            );
+        }
+    }
+
+    out
+}
+
+/// Renders a Cloudflare Workers `wrangler.toml`.
+///
+/// `main_rel` rebases `main` from the output directory to the Workers crate
+/// directory (Wrangler resolves `main` relative to `wrangler.toml`), while
+/// `build_cwd` is resolved by Wrangler relative to the caller's working
+/// directory (the project root when running `wrangler deploy --config ...`).
+#[must_use]
+pub fn render_wrangler_toml(
+    manifest: &Manifest,
+    main_rel: Option<&str>,
+    build_cwd: Option<&str>,
+) -> String {
+    let cf = manifest.deploy.cloudflare.as_ref();
+    let compat_date = cf
+        .and_then(|c| c.compatibility_date.as_deref())
+        .unwrap_or("2026-01-01");
+    let main_path = match main_rel {
+        Some(rel) => format!("{rel}/build/worker/shim.mjs"),
+        None => "build/worker/shim.mjs".to_owned(),
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Deploy from the project root: `wrangler deploy --config <this-file>`"
+    );
+    let _ = writeln!(out, "name = {}", toml_string(&manifest.app.name));
+    let _ = writeln!(out, "main = {}", toml_string(&main_path));
+    let _ = writeln!(out, "compatibility_date = {}", toml_string(compat_date));
+    let _ = writeln!(out, "\n[build]");
+    let _ = writeln!(out, "command = \"worker-build --release\"");
+    if let Some(cwd) = build_cwd {
+        let _ = writeln!(out, "cwd = {}", toml_string(cwd));
+    }
+
+    let (plain, secrets) = split_variables(manifest);
+    if !plain.is_empty() || !secrets.is_empty() {
+        let _ = writeln!(out, "\n[vars]");
+        for (k, v) in &plain {
+            let _ = writeln!(out, "{k} = {}", toml_string(v));
+        }
+        for key in &secrets {
+            let _ = writeln!(out, "# Secret: run `wrangler secret put {key}`");
+        }
+    }
+
+    for (name, db) in &manifest.database {
+        if matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite) {
+            let binding = if name == "default" {
+                "DB".to_owned()
+            } else {
+                binding_ident(name)
+            };
+            let db_id = cf
+                .and_then(|c| c.d1_database_id.as_deref())
+                .unwrap_or("00000000-0000-0000-0000-000000000000");
+            let _ = writeln!(out, "\n[[d1_databases]]");
+            let _ = writeln!(out, "binding = {}", toml_string(&binding));
+            let _ = writeln!(
+                out,
+                "database_name = {}",
+                toml_string(&format!("{}-{name}", manifest.app.name))
+            );
+            let _ = writeln!(out, "database_id = {}", toml_string(db_id));
+            let _ = writeln!(out, "migrations_dir = \"migrations\"");
+        }
+    }
+
+    for name in manifest.kv.keys() {
+        let binding = if name == "default" {
+            "KV".to_owned()
+        } else {
+            binding_ident(name)
+        };
+        let kv_id = cf
+            .and_then(|c| c.kv_namespace_id.as_deref())
+            .unwrap_or("00000000000000000000000000000000");
+        let _ = writeln!(out, "\n[[kv_namespaces]]");
+        let _ = writeln!(out, "binding = {}", toml_string(&binding));
+        let _ = writeln!(out, "id = {}", toml_string(kv_id));
+    }
+
+    for (name, disk) in &manifest.storage.disks {
+        if matches!(disk.driver, DiskDriver::R2 | DiskDriver::Blob) {
+            let binding = binding_ident(name);
+            let bucket = disk
+                .bucket
+                .as_deref()
+                .or_else(|| cf.and_then(|c| c.r2_bucket_name.as_deref()))
+                .unwrap_or(name);
+            let _ = writeln!(out, "\n[[r2_buckets]]");
+            let _ = writeln!(out, "binding = {}", toml_string(&binding));
+            let _ = writeln!(out, "bucket_name = {}", toml_string(bucket));
+        }
+    }
+
+    if let Some(queue) = &manifest.queue
+        && queue.driver == QueueDriver::CloudflareQueues
+    {
+        let queue_name = format!("{}-jobs", manifest.app.name);
+        let _ = writeln!(out, "\n[[queues.producers]]");
+        let _ = writeln!(out, "binding = \"JOBS\"");
+        let _ = writeln!(out, "queue = {}", toml_string(&queue_name));
+        let _ = writeln!(out, "\n[[queues.consumers]]");
+        let _ = writeln!(out, "queue = {}", toml_string(&queue_name));
+        let _ = writeln!(out, "max_batch_size = {}", queue.max_jobs);
+    }
+
+    if let Some(schedule) = &manifest.schedule
+        && schedule.enabled
+        && !schedule.crons.is_empty()
+    {
+        let crons: Vec<String> = schedule.crons.iter().map(|c| toml_string(c)).collect();
+        let _ = writeln!(out, "\n[triggers]");
+        let _ = writeln!(out, "crons = [{}]", crons.join(", "));
+    }
+
+    out
+}
+
+/// Renders a container `Dockerfile` for OCI/Docker or Google Cloud Run.
+#[must_use]
+pub fn render_oci_dockerfile(manifest: &Manifest, component: &str, cloud_run: bool) -> String {
+    let oci = manifest.deploy.oci.as_ref();
+    let base_image = oci
+        .and_then(|o| o.base_image.as_deref())
+        .unwrap_or("debian:bookworm-slim");
+    let port = oci.and_then(|o| o.port).unwrap_or(8080);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Generated by `laravel-wasi package` for {}",
+        manifest.app.name
+    );
+    let _ = writeln!(out, "FROM {base_image}");
+    let _ = writeln!(
+        out,
+        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*"
+    );
+    let _ = writeln!(out, "WORKDIR /app");
+    let _ = writeln!(
+        out,
+        "COPY laravel-wasi-host /usr/local/bin/laravel-wasi-host"
+    );
+    let _ = writeln!(out, "COPY laravel.toml /app/laravel.toml");
+    let _ = writeln!(out, "COPY {component} /app/app.wasm");
+    if let Some(assets) = &manifest.app.assets_dir {
+        let _ = writeln!(out, "COPY {assets} /app/{assets}");
+    }
+    let _ = writeln!(out, "ENV PORT={port}");
+    let _ = writeln!(out, "EXPOSE {port}");
+    if cloud_run {
+        let _ = writeln!(
+            out,
+            "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${{PORT:-{port}}} /app/app.wasm\"]"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "ENTRYPOINT [\"laravel-wasi-host\", \"--manifest\", \"/app/laravel.toml\", \"--listen\", \"0.0.0.0:{port}\", \"/app/app.wasm\"]"
+        );
+    }
+    out
+}
+
+fn render_dockerignore() -> String {
+    "\
+.git
+.env
+target/debug
+dist
+node_modules
+"
+    .to_owned()
+}
+
+/// Renders a systemd service unit for EC2 / Linux VM deployment.
+#[must_use]
+pub fn render_systemd_unit(manifest: &Manifest, component: &str) -> String {
+    let app = &manifest.app.name;
+    let port = manifest
+        .deploy
+        .oci
+        .as_ref()
+        .and_then(|o| o.port)
+        .unwrap_or(8080);
+    let mem_max_mb = manifest.limits.max_memory_mb.saturating_mul(2).max(256);
+    let component_arg = if Path::new(component).is_absolute() {
+        component.to_owned()
+    } else {
+        format!("/srv/{app}/{component}")
+    };
+
+    format!(
+        "\
+[Unit]
+Description={app} (laravel-wasi-host)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=laravel
+Group=laravel
+WorkingDirectory=/srv/{app}
+EnvironmentFile=/etc/{app}/env
+ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/{app}/laravel.toml --listen 0.0.0.0:{port} {component_arg}
+Restart=on-failure
+RestartSec=2
+MemoryMax={mem_max_mb}M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/{app}/storage
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"
+    )
+}
+
+fn render_env_example(manifest: &Manifest) -> String {
+    let (plain, secrets) = split_variables(manifest);
+    let mut out = format!(
+        "# Environment template for {} (/etc/{}/env)\n",
+        manifest.app.name, manifest.app.name
+    );
+    for (k, v) in plain {
+        let _ = writeln!(out, "{k}={v}");
+    }
+    for key in secrets {
+        let _ = writeln!(out, "{key}=");
+    }
+    out
+}
+
+/// Renders Azure Functions `host.json` for a custom handler backed by `laravel-wasi-host`.
+#[must_use]
+pub fn render_azure_host_json(manifest: &Manifest) -> String {
+    let route_prefix = manifest
+        .deploy
+        .azure
+        .as_ref()
+        .and_then(|a| a.route_prefix.as_deref())
+        .unwrap_or("");
+    format!(
+        r#"{{
+  "version": "2.0",
+  "extensions": {{
+    "http": {{
+      "routePrefix": {}
+    }}
+  }},
+  "customHandler": {{
+    "description": {{
+      "defaultExecutablePath": "sh",
+      "arguments": [
+        "-c",
+        "exec laravel-wasi-host --manifest laravel.toml --listen \"127.0.0.1:${{FUNCTIONS_CUSTOMHANDLER_PORT}}\""
+      ]
+    }},
+    "enableForwardingHttpRequest": true
+  }}
+}}
+"#,
+        json_string(route_prefix)
+    )
+}
+
+fn render_azure_function_json() -> String {
+    r#"{
+  "bindings": [
+    {
+      "authLevel": "anonymous",
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "req",
+      "route": "{*route}",
+      "methods": ["get", "post", "put", "patch", "delete", "head", "options"]
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "res"
+    }
+  ]
+}
+"#
+    .to_owned()
+}
+
+/// Renders a Google Cloud Run Knative `service.yaml`.
+#[must_use]
+pub fn render_gcp_service_yaml(manifest: &Manifest) -> String {
+    let app = component_id(&manifest.app.name);
+    let port = manifest
+        .deploy
+        .oci
+        .as_ref()
+        .and_then(|o| o.port)
+        .unwrap_or(8080);
+    let timeout_secs = (manifest.limits.request_timeout_ms / 1000).clamp(1, 3600);
+    let mem_mi = manifest.limits.max_memory_mb.saturating_mul(2).max(256);
+    let (plain, secrets) = split_variables(manifest);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "apiVersion: serving.knative.dev/v1");
+    let _ = writeln!(out, "kind: Service");
+    let _ = writeln!(out, "metadata:");
+    let _ = writeln!(out, "  name: {app}");
+    let _ = writeln!(out, "spec:");
+    let _ = writeln!(out, "  template:");
+    let _ = writeln!(out, "    spec:");
+    let _ = writeln!(out, "      timeoutSeconds: {timeout_secs}");
+    let _ = writeln!(out, "      containers:");
+    let _ = writeln!(
+        out,
+        "        - image: REGION-docker.pkg.dev/PROJECT_ID/{app}/{app}:latest"
+    );
+    let _ = writeln!(out, "          ports:");
+    let _ = writeln!(out, "            - containerPort: {port}");
+    let _ = writeln!(out, "          resources:");
+    let _ = writeln!(out, "            limits:");
+    let _ = writeln!(out, "              memory: {mem_mi}Mi");
+    if !plain.is_empty() || !secrets.is_empty() {
+        let _ = writeln!(out, "          env:");
+        for (k, v) in &plain {
+            let _ = writeln!(out, "            - name: {k}");
+            let _ = writeln!(out, "              value: {}", json_string(v));
+        }
+        for key in &secrets {
+            let _ = writeln!(
+                out,
+                "            # Secret `{key}`: bind via Secret Manager (`valueFrom.secretKeyRef`)"
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_MANIFEST: &str = r#"
+[app]
+name = "demo-app"
+component = "target/wasm32-wasip2/release/demo-app.wasm"
+assets_dir = "public/build"
+
+[database.default]
+driver = "d1"
+
+[kv.default]
+driver = "sqlite"
+
+[storage]
+default_disk = "uploads"
+
+[storage.disks.uploads]
+driver = "r2"
+bucket = "demo-uploads"
+
+[queue]
+driver = "cloudflare-queues"
+max_jobs = 15
+
+[schedule]
+enabled = true
+crons = ["*/5 * * * *"]
+
+[variables]
+APP_NAME = "Demo App"
+APP_ENV = { env = "APP_ENV", default = "production" }
+APP_KEY = { env = "APP_KEY", secret = true }
+
+[outbound]
+allowed_hosts = ["https://api.resend.com", "postgres://db.internal:5432"]
+
+[limits]
+max_memory_mb = 256
+request_timeout_ms = 45000
+
+[deploy.spin]
+route = "/app/..."
+
+[deploy.cloudflare]
+compatibility_date = "2026-06-01"
+d1_database_id = "11111111-2222-3333-4444-555555555555"
+kv_namespace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[deploy.oci]
+port = 9000
+
+[deploy.azure]
+route_prefix = "api"
+"#;
+
+    #[test]
+    fn spin_packager_renders_manifest_and_hides_secrets() {
+        let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
+        let spin = render_spin_toml(&manifest, "target/wasm32-wasip2/release/demo-app.wasm");
+        assert!(spin.contains("spin_manifest_version = 2"));
+        assert!(spin.contains("route = \"/app/...\""));
+        assert!(spin.contains("key_value_stores = [\"default\"]"));
+        assert!(spin.contains(
+            "allowed_outbound_hosts = [\"https://api.resend.com\", \"tcp://db.internal:5432\"]"
+        ));
+        assert!(spin.contains("APP_NAME = \"Demo App\""));
+        assert!(spin.contains("APP_ENV = \"production\""));
+        assert!(spin.contains("# APP_KEY ="));
+    }
+
+    #[test]
+    fn workers_packager_renders_d1_kv_r2_queues_and_crons() {
+        let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
+        let wrangler = render_wrangler_toml(&manifest, Some("../../workers"), Some("workers"));
+        assert!(wrangler.contains("main = \"../../workers/build/worker/shim.mjs\""));
+        assert!(wrangler.contains("cwd = \"workers\""));
+        assert!(wrangler.contains("compatibility_date = \"2026-06-01\""));
+        assert!(wrangler.contains("[[d1_databases]]"));
+        assert!(wrangler.contains("database_id = \"11111111-2222-3333-4444-555555555555\""));
+        assert!(wrangler.contains("migrations_dir = \"migrations\""));
+        assert!(wrangler.contains("[[kv_namespaces]]"));
+        assert!(wrangler.contains("[[r2_buckets]]"));
+        assert!(wrangler.contains("bucket_name = \"demo-uploads\""));
+        assert!(wrangler.contains("[[queues.producers]]"));
+        assert!(wrangler.contains("max_batch_size = 15"));
+        assert!(wrangler.contains("crons = [\"*/5 * * * *\"]"));
+        assert!(wrangler.contains("# Secret: run `wrangler secret put APP_KEY`"));
+    }
+
+    #[test]
+    fn oci_ec2_azure_and_gcp_packagers_render_valid_outputs() {
+        let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
+
+        let oci = render_oci_dockerfile(&manifest, "build/custom.wasm", false);
+        assert!(oci.contains("EXPOSE 9000"));
+        assert!(oci.contains("COPY build/custom.wasm /app/app.wasm"));
+        assert!(oci.contains("COPY public/build /app/public/build"));
+        assert!(oci.contains(
+            "ENTRYPOINT [\"laravel-wasi-host\", \"--manifest\", \"/app/laravel.toml\", \"--listen\", \"0.0.0.0:9000\", \"/app/app.wasm\"]"
+        ));
+
+        let cloud_run = render_oci_dockerfile(&manifest, "build/custom.wasm", true);
+        assert!(cloud_run.contains(
+            "CMD [\"sh\", \"-c\", \"exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${PORT:-9000} /app/app.wasm\"]"
+        ));
+
+        let unit = render_systemd_unit(&manifest, "build/custom.wasm");
+        assert!(unit.contains(
+            "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000 /srv/demo-app/build/custom.wasm"
+        ));
+        assert!(unit.contains("MemoryMax=512M"));
+
+        let azure = render_azure_host_json(&manifest);
+        assert!(azure.contains("\"routePrefix\": \"api\""));
+        assert!(azure.contains("\"defaultExecutablePath\": \"sh\""));
+        assert!(azure.contains("--listen"));
+        assert!(azure.contains("FUNCTIONS_CUSTOMHANDLER_PORT"));
+
+        let gcp = render_gcp_service_yaml(&manifest);
+        assert!(gcp.contains("kind: Service"));
+        assert!(gcp.contains("timeoutSeconds: 45"));
+        assert!(gcp.contains("memory: 512Mi"));
+        assert!(gcp.contains("containerPort: 9000"));
+        assert!(gcp.contains("# Secret `APP_KEY`"));
+    }
+}

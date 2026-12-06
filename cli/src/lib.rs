@@ -10,6 +10,7 @@ pub mod console;
 pub mod doctor;
 pub mod make;
 pub mod new;
+pub mod package;
 mod project_env;
 pub mod serve;
 
@@ -21,6 +22,7 @@ Commands:
   build                 Build for wasi, workers, or native
   serve                 Build and serve locally with the embedded host (watches for changes)
   doctor                Check Rust, wasm targets, wasi-sdk, Wasmtime, Spin, and Workers tooling
+  package <target>      Generate deployment artifacts (spin, workers, oci, ec2, azure, gcp)
   console -- <cmd...>   Run an application command over the signed console bridge
 
 Console shortcuts (forwarded over the console bridge):
@@ -57,6 +59,7 @@ pub async fn run(args: &[String]) -> ExitCode {
         "build" => run_result(build::run(rest)),
         "serve" => run_result(serve::run(rest).await),
         "doctor" => doctor::run(rest),
+        "package" => run_result(package::run(rest)),
         "console" => console::run(rest).await,
         "migrate" | "migrate:fresh" | "migrate:status" | "db:seed" | "route:list" | "inspire" => {
             console::run_shortcut(command, rest).await
