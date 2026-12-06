@@ -347,7 +347,10 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
           WRANGLER_SEND_METRICS: "false"
-        run: cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict
+        run: cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict --format json --output target/conformance-matrix.json
+
+      - name: F4 docs site build and generated support matrix check
+        run: python3 scripts/build-docs.py --matrix-json target/conformance-matrix.json
 
       - name: G1 binary size and latency budgets
         env:

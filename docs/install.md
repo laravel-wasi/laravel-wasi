@@ -1,0 +1,81 @@
+# Installation & Quick Start
+
+## Prerequisites
+
+- **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip2` and `wasm32-unknown-unknown` targets.
+- **`wasi-sdk` 25** (used to compile C dependencies such as `ring` when targeting `wasm32-wasip2`).
+- **`just`** (optional task runner for repository workflows).
+- **Runtime tools** (installed on demand by the scripts in `scripts/`):
+  - `wasmtime` (for WASI 0.2 tests and `wasmtime serve`)
+  - `spin` (for local Spin execution)
+  - `node` + `wrangler` + `worker-build` (for Cloudflare Workers / `workerd`)
+
+## 1. Set up the toolchain
+
+From the repository root:
+
+```sh
+just setup
+```
+
+This adds `wasm32-wasip2` and `wasm32-unknown-unknown` to `rustup` and installs `wasi-sdk` into `.wasi-sdk/`.
+
+Verify your environment with the CLI doctor:
+
+```sh
+cargo run -p laravel-wasi-cli -- doctor
+```
+
+## 2. Create and serve an application
+
+Scaffold a new project:
+
+```sh
+cargo run -p laravel-wasi-cli -- new my-app
+cd my-app
+```
+
+Start the development server with automatic watch/rebuild:
+
+```sh
+laravel-wasi serve
+```
+
+Or build for a specific target explicitly:
+
+```sh
+laravel-wasi build --target wasi --release
+laravel-wasi build --target workers --release
+laravel-wasi build --target native --release
+```
+
+## 3. Run console commands and migrations
+
+Against a local manifest or a remote component URL (Spin / `wasmtime serve`):
+
+```sh
+laravel-wasi-host console --manifest laravel.toml -- migrate --force
+laravel-wasi-host console --manifest laravel.toml -- route:list
+```
+
+For Cloudflare Workers (D1), apply SQL migrations with Wrangler:
+
+```sh
+cd workers
+npx wrangler d1 migrations apply DB --local
+```
+
+## 4. Package for deployment
+
+Generate ready-to-deploy artifacts from `laravel.toml`:
+
+```sh
+laravel-wasi package spin      # dist/spin/spin.toml
+laravel-wasi package workers   # dist/workers/wrangler.toml + migrations/
+laravel-wasi package oci       # dist/oci/Dockerfile + .dockerignore
+laravel-wasi package ec2       # dist/ec2/<app>.service + <app>.env.example
+laravel-wasi package azure     # dist/azure/host.json + http/function.json
+laravel-wasi package gcp       # dist/gcp/Dockerfile + service.yaml
+```
+
+See [Targets & Per-Target Limits](targets.md) for runtime constraints on each target.
