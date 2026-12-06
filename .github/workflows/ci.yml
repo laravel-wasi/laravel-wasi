@@ -150,6 +150,7 @@ jobs:
           RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test schedule_wasi --no-default-features --features "database-wasi,runtime-wasi"
           RUSTFLAGS="--cfg tokio_unstable" CARGO_TARGET_WASM32_WASIP2_RUNNER="${{ github.workspace }}/.wasmtime/wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y" cargo test --target wasm32-wasip2 --test notifications_wasi --no-default-features --features "database-wasi,runtime-wasi"
           RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test d7_wasi --no-default-features --features "database-wasi,runtime-wasi"
+          RUSTFLAGS="--cfg tokio_unstable" cargo test --target wasm32-wasip2 --test storage_wasi --no-default-features --features "runtime-wasi"
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p sqlx-wasi --target wasm32-unknown-unknown -- -D warnings
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-database --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy -p laravel-rust-cache --target wasm32-unknown-unknown --no-default-features --features database-wasi -- -D warnings
@@ -280,7 +281,7 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: "false"
         run: |
-          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked --force
           ./scripts/test-rt-workerd.sh
 
       - name: Platform adapter contract suite in workerd (D1, KV, R2)
@@ -332,7 +333,7 @@ jobs:
           ./scripts/install-wasmtime.sh
           ./scripts/install-wasi-sdk.sh
           ./scripts/install-spin.sh
-          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked --force
 
       - name: Starter app tests (native) and cross-target checks (WASI, Workers)
         env:
