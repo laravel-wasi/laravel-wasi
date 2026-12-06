@@ -100,6 +100,10 @@ pub fn cases() -> Vec<ConformanceCase> {
             id: "schedule_wasi",
             run: case_schedule_wasi,
         },
+        ConformanceCase {
+            id: "http_client_wasi",
+            run: case_http_client_wasi,
+        },
     ]
 }
 
@@ -442,6 +446,25 @@ fn case_schedule_wasi(
                 ])
         {
             return Err(format!("unexpected /schedule/wasi JSON: {json}"));
+        }
+        Ok(())
+    })
+}
+
+fn case_http_client_wasi(
+    client: HttpClient,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        let resp = client.get("/http/client").await?;
+        expect_status(resp.status, StatusCode::OK, &resp.text())?;
+        let json = resp.json()?;
+        if json["ok"] != true
+            || json["retry_ok"] != true
+            || json["uploaded"] != true
+            || json["streamed"] != "chunk-a-chunk-b"
+            || json["sent_count"] != 4
+        {
+            return Err(format!("unexpected /http/client JSON: {json}"));
         }
         Ok(())
     })

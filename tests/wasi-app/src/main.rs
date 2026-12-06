@@ -196,6 +196,77 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                     Err(_) => "no connection".to_owned(),
                 }
             });
+            // Exercises the HTTP client end-to-end (GET + headers, POST JSON, multipart, streaming,
+            // and redirect::Policy::none) against the local mock server started by `test-workers-app.sh`.
+            route.get("/client-roundtrip", || async move {
+                use laravel::http::client::reqwest::redirect::Policy;
+                use laravel::http::client::{self, Attachment};
+                use laravel::stream::StreamExt as _;
+
+                let base = "http://127.0.0.1:18796";
+
+                let get_resp = client::get(format!("{base}/echo"))
+                    .header("x-d6-check", "workers")
+                    .configure_transport(|t| {
+                        let mut headers = laravel::http::HeaderMap::new();
+                        headers.insert(
+                            laravel::http::header::HeaderName::from_static("x-d6-unicode"),
+                            laravel::http::header::HeaderValue::from_bytes("José".as_bytes())
+                                .expect("valid header bytes"),
+                        );
+                        t.default_headers(headers)
+                    })
+                    .await?;
+                let get_status = get_resp.status().as_u16();
+                let echoed_header = get_resp.header("x-d6-echo").unwrap_or_default().to_owned();
+                let echoed_unicode = get_resp
+                    .headers()
+                    .get("x-d6-unicode-echo")
+                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let get_body = get_resp.text().into_owned();
+
+                let post_resp = client::post(format!("{base}/json"))
+                    .body(r#"{"hello":"d6"}"#, "application/json")
+                    .await?;
+                let post_body = post_resp.text().into_owned();
+
+                let mp_resp = client::post(format!("{base}/multipart"))
+                    .form([("field", "val")])
+                    .attach(
+                        "note",
+                        Attachment::from_data(b"payload".as_slice(), r#"Quarter "4".pdf"#),
+                    )
+                    .await?;
+                let mp_body = mp_resp.text().into_owned();
+
+                let streamed = client::get(format!("{base}/stream")).stream().await?;
+                let mut chunks = streamed.chunks();
+                let mut streamed_text = String::new();
+                while let Some(chunk) = chunks.next().await {
+                    let bytes = chunk?;
+                    streamed_text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+
+                let redir_resp = client::get(format!("{base}/redirect"))
+                    .configure_transport(|t| t.redirect(Policy::none()))
+                    .await?;
+                let redir_status = redir_resp.status().as_u16();
+
+                let auth_resp = client::get("http://reporter:s%40cret@127.0.0.1:18796/auth").await?;
+                let auth_body = auth_resp.text().into_owned();
+
+                let see_other_resp = client::post(format!("{base}/see-other"))
+                    .header("content-encoding", "gzip")
+                    .body("compressed", "application/octet-stream")
+                    .await?;
+                let see_other_body = see_other_resp.text().into_owned();
+
+                Ok::<_, laravel::Error>(format!(
+                    "get={get_status}:{echoed_header}:{echoed_unicode}:{get_body}|post={post_body}|mp={mp_body}|stream={streamed_text}|redir={redir_status}|auth={auth_body}|see={see_other_body}"
+                ))
+            });
             // The fixture manifest allows `127.0.0.1:55436` over HTTP, `localhost:55436` over TCP and
             // PostgreSQL on `localhost`, and no other port; `scripts/test-wasi-app.sh` serves 55436 and
             // 55437. The framework's client speaks HTTP over `wasi:sockets`, not `wasi:http`, so the

@@ -689,6 +689,78 @@ fn web_routes(route: &mut Router) {
             .with_status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     });
+
+    route.get("/http/client", || async {
+        use std::time::Duration;
+
+        use laravel::http::client::{self, Attachment};
+        use laravel::stream::StreamExt as _;
+
+        let run = async || -> laravel::Result<serde_json::Value> {
+            let fake = client::fake()
+                .with(
+                    "https://api.example.test/retry",
+                    client::sequence()
+                        .push(client::response().status(503))
+                        .push(client::response().json(serde_json::json!({ "ok": true }))),
+                )
+                .with(
+                    "https://api.example.test/upload",
+                    |req: &client::Request| {
+                        let has_note = req.files().iter().any(|f| {
+                            f.name() == "file"
+                                && f.file_name() == "hello.txt"
+                                && f.contents() == b"payload"
+                        });
+                        client::response().json(serde_json::json!({ "uploaded": has_note }))
+                    },
+                )
+                .with(
+                    "https://api.example.test/stream",
+                    client::response().body("chunk-a-chunk-b"),
+                );
+
+            let retry_resp = client::get("https://api.example.test/retry")
+                .retry(2, Duration::from_millis(1))
+                .await?;
+            let retry_body: serde_json::Value = retry_resp.json()?;
+
+            let upload_resp = client::post("https://api.example.test/upload")
+                .form([("k", "v")])
+                .attach(
+                    "file",
+                    Attachment::from_data(b"payload".as_slice(), "hello.txt"),
+                )
+                .await?;
+            let upload_body: serde_json::Value = upload_resp.json()?;
+
+            let stream_resp = client::get("https://api.example.test/stream")
+                .stream()
+                .await?;
+            let mut chunks = stream_resp.chunks();
+            let mut streamed = String::new();
+            while let Some(chunk) = chunks.next().await {
+                streamed.push_str(&String::from_utf8_lossy(&chunk?));
+            }
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "retry_ok": retry_body["ok"],
+                "uploaded": upload_body["uploaded"],
+                "streamed": streamed,
+                "sent_count": fake.recorded().len(),
+            }))
+        };
+
+        match run().await {
+            Ok(body) => Response::new(Json(body)),
+            Err(err) => Response::new(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })))
+            .with_status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    });
 }
 
 fn api_routes(route: &mut Router) {
