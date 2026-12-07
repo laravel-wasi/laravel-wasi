@@ -1,106 +1,197 @@
 # laravel-wasi
 
-**Laravel for Rust, compiled to WebAssembly.** Write one Laravel-style Rust app and ship it to Wasmtime, Spin, Cloudflare Workers, or a plain native server.
+**Keep your `laravel-rust` app as-is. Run faster than native `laravel-rust`, and deploy anywhere.**
 
-> **Status: active development toward v1.** The starter app, CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`), host runtime, and conformance matrix run across native, `laravel-wasi-host` (Wasmtime), Spin, and Cloudflare Workers (`workerd`). Follow [PLAN.md](PLAN.md) for remaining hardening gates and [docs/index.md](docs/index.md) for documentation.
+`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.2.0`) paired with a high-throughput Wasmtime host (`laravel-wasi-ultra`), a full-featured WASI host (`laravel-wasi-host`), and a single CLI. Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, Cloudflare Workers, Fermyon Spin, Wasmtime, or native Linux** without rewriting your application.
 
-## Why
+---
 
-[Laravel for Rust](https://github.com/laravel/rust-framework) gives Rust a batteries-included framework: routing, ORM, migrations, validation, auth, sessions, queues, cache, mail, storage. It compiles to a native server.
+## Why `laravel-wasi`?
 
-[Spin](https://github.com/fermyon/spin) and Cloudflare Workers give you WebAssembly deployment: small artifacts, fast cold starts, sandboxing, scale to zero. But you bring your own framework.
+- **Drop-in `laravel-rust` compatibility** — Same `laravel::` API, directory layout, `StartSession`, `EncryptCookies`, Inertia SSR, ORM, and migrations. Zero framework rewrite.
+- **Faster than native `laravel-rust`** — On `laravel-wasi-ultra`, the same Laravel app beats native `laravel-rust` v0.2.0 on **all 7/7 benchmarked endpoints** (up to **1.27×** on API routes, **1.14×** on full session + encrypted-cookie HTML routes, and **10.08×** on static assets) with lower p99 latency across the board.
+- **Deploy anywhere from one codebase** — Target **Cloudflare Workers** (D1 / KV / R2), **Fermyon Spin**, **Wasmtime**, **EC2 / bare-metal Linux**, **Kubernetes**, **Cloud Run**, **Azure Functions**, or a plain native binary from a single repo.
+- **Sandboxed by default** — WebAssembly linear-memory isolation, manifest-enforced memory/timeout limits, and explicit outbound-host allow-lists.
 
-laravel-wasi is the two together: Spin's deployment model with Laravel's batteries.
+---
 
-## How it works
+## Benchmarks: Faster Than Native `laravel-rust`
 
-laravel-wasi is a fork of `laravel/rust-framework` with new runtime modes next to the native one. Your app code keeps the `laravel/rust` layout; the target is chosen at build time.
+Head-to-head benchmark comparing identical Laravel applications (full `StartSession`, AES-256-CBC `EncryptCookies`, Inertia SSR, JSON APIs, and static assets) running on native `laravel-rust` v0.2.0 vs `laravel-wasi-ultra` (4 pinned CPUs, 3 rotated rounds, median throughput and p99 latency, `--no-epoch --max-instance-reuse-count 0`):
 
+| Endpoint | Native `laravel-rust` | `laravel-wasi-ultra` | Ratio | Native p99 | Ultra p99 |
+|---|---:|---:|---:|---:|---:|
+| `counter` (`GET /`) | 19,241 req/s | **21,466 req/s** | **1.12×** | 6.16 ms | **5.05 ms** |
+| `about` (`GET /about`) | 19,332 req/s | **21,990 req/s** | **1.14×** | 6.21 ms | **5.39 ms** |
+| `inertia_nav` (`GET /about` Inertia) | 29,070 req/s | **30,484 req/s** | **1.05×** | 4.05 ms | **3.71 ms** |
+| `get_count` (`POST /api/get_count`) | 108,915 req/s | **138,282 req/s** | **1.27×** | 1.21 ms | **0.86 ms** |
+| `increment_count` (`POST /api/increment_count`) | 82,745 req/s | **88,803 req/s** | **1.07×** | 1.59 ms | **1.18 ms** |
+| `hello` (`GET /api/hello`) | 122,302 req/s | **154,933 req/s** | **1.27×** | 1.11 ms | **0.83 ms** |
+| `static_js` (`GET /pkg/counter.js`) | 34,490 req/s | **347,603 req/s** | **10.08×** | 3.41 ms | **3.11 ms** |
+
+**How it beats native:**
+- **Share-nothing per-core Wasmtime pool (`host/ultra`)** — Thread-pinned `SO_REUSEPORT` workers with a direct linear-memory mailbox ABI (`!Send` local pools, zero cross-thread lock contention).
+- **Hardware-accelerated host crypto (`host-crypto`)** — Per-guest OS-seeded ChaCha20 CSPRNG and native AES-NI / SHA-NI host imports for Laravel's `EncryptCookies` and `StartSession` hot path (with automatic pure-Rust fallback on Spin and Cloudflare Workers).
+- **In-RAM static asset serving** — Pre-loaded static assets served directly from the host HTTP loop without touching a Wasm guest (**10×** native).
+
+See [docs/benchmarks.md](docs/benchmarks.md) and [`benchmarks/compare/`](benchmarks/compare/) for methodology and reproduction scripts.
+
+---
+
+## Deploy Anywhere
+
+Write one `laravel-rust` codebase and pick the deployment target at build/package time:
+
+| Target | Artifact / Runtime | Command | Status |
+|---|---|---|---|
+| **EC2 / Bare-Metal Linux** | `laravel-wasi-ultra` or `laravel-wasi-host` (`systemd` unit) or native binary | `laravel-wasi package ec2` | Supported |
+| **Kubernetes** | OCI container running `laravel-wasi-host` / `laravel-wasi-ultra` (AOT `.cwasm` & `containerd` shim planned) | `laravel-wasi package oci` | Supported |
+| **Wasmtime** | Standard `wasm32-wasip2` component (`wasmtime serve`, `laravel-wasi-host`, `laravel-wasi-ultra`) | `laravel-wasi build --target wasi --release` | Supported |
+| **Fermyon Spin** | Same `wasm32-wasip2` component + `spin.toml` | `laravel-wasi package spin` | Supported |
+| **Cloudflare Workers** | `wasm32-unknown-unknown` bundle (`workerd`, D1, KV, R2, Cron/Queues) | `laravel-wasi package workers` | Supported |
+| **Cloud Run & Azure Functions** | Container / custom handler wrapping `laravel-wasi-host` | `laravel-wasi package gcp` / `azure` | Supported |
+| **Wasmer / WASIX** | WASIX backend (planned in optimization roadmap) | — | Planned |
+
+See [docs/targets.md](docs/targets.md) for per-target capabilities (SQLite/D1, Postgres over WASI sockets, KV, R2/S3, queues, and scheduler).
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip2` and `wasm32-unknown-unknown`
+- **`wasi-sdk` 25** (installed automatically by `just setup`)
+- **Node.js** (for Inertia/Vite frontend assets and `wrangler` on Workers)
+- Optional: [`just`](https://github.com/casey/just) task runner
+
+### 1. Install the toolchain
+
+```sh
+git clone --recurse-submodules https://github.com/laravel-wasi/laravel-wasi.git
+cd laravel-wasi
+
+just setup        # portable: wasm targets, WASI SDK 25, starter frontend deps
+# or on Linux x86-64 for the full runtime suite (Wasmtime, Spin, worker-build, sqlite3):
+just setup-devin  # or ./scripts/setup-devin.sh
 ```
-Routes · Models · Controllers · Migrations · Frontend      your app, the same on every target
-------------------------------------------------------------
-laravel-wasi framework (fork of laravel/rust-framework)    same `laravel::` API
-ORM · Router · Validation · Queues · Auth · Sessions
-------------------------------------------------------------
-native    Tokio · SQLx · Hyper                             upstream path, untouched
-wasi      Tokio current-thread runtime per request · SQLx Postgres over WASI sockets
-workers   JavaScript promises and timers · D1 / KV / R2
-------------------------------------------------------------
-Hosts     laravel-wasi host (Wasmtime) · wasmtime serve · Spin · Cloudflare Workers · native binary
+
+Verify your environment:
+
+```sh
+cargo run -p laravel-wasi-cli -- doctor
 ```
 
-Each target gets its own build artifact. It is one codebase, not one universal `.wasm`.
+### 2. Create and run a Laravel app
 
-## Targets
+```sh
+cargo run -p laravel-wasi-cli -- new my-app
+cd my-app
+laravel-wasi serve
+```
 
-| Target | How | v1 |
-|---|---|---|
-| Wasmtime / laravel-wasi host | WASI 0.2 component | Yes |
-| Spin / Fermyon | The same component in a `spin.toml` | Yes |
-| Cloudflare Workers | Separate build on `workers-rs` | Yes |
-| Native server (EC2, any Linux box) | Upstream native build, or the host binary | Yes |
-| AWS Lambda, Google Cloud Run, Azure Functions | Packaging around the host | Yes |
-| Wasmer / WASIX | Separate port | Not in v1 |
+### 3. Build for any target
 
-## What has been proven so far
+```sh
+laravel-wasi build --target wasi --release     # Wasmtime, Spin, EC2, Kubernetes
+laravel-wasi build --target workers --release  # Cloudflare Workers (D1 / KV / R2)
+laravel-wasi build --target native --release   # Upstream native Linux/macOS binary
+```
 
-These ran as throwaway spikes before any framework code was written. Details and commands are in [PLAN.md](PLAN.md), section 2.
+### 4. Deploy to your platform
 
-- An Axum router with middleware, task-locals and bcrypt answers HTTP on Wasmtime 51 and, with the same `.wasm` file, on Spin 4.3.
-- Unmodified SQLx Postgres works from inside a WASI guest, including pooling, transactions and TLS.
-- A Workers build runs on Cloudflare's local runtime with D1, KV and R2, and was deployed once to real Cloudflare.
-- The same component served requests under the local emulators for AWS Lambda, Cloud Run and Azure Functions.
+Generate ready-to-deploy configs and artifacts directly from `laravel.toml`:
 
-## What is in the repository today
+```sh
+# Fermyon Spin
+laravel-wasi package spin      # -> dist/spin/spin.toml (deploy with `spin up` / `spin deploy`)
 
-- `framework/`: the imported Laravel for Rust framework (0.1.5), which still builds and passes its tests natively.
-- `framework/crates/rt`: `laravel_rt`, one API for tasks, timers and clocks. The same test suite passes natively, under Wasmtime and inside workerd on every CI run.
-- `crates/platform`: `laravel_platform`, the traits for SQL, key-value, blob storage, variables and outbound HTTP that each host implements.
-- `wit/`: the frozen WIT world (Spin 2.0 interfaces plus `wasi:http`).
-- `crates/manifest`: the `laravel.toml` schema and source-located validation.
-- `host/core`: the Wasmtime HTTP host, with limits and manifest-driven guest settings.
-- `host/providers`: the host's SQLite, key-value and variables providers behind Spin's interfaces.
-- `docs/contracts.md`: reserved routes and request signing.
+# Cloudflare Workers
+laravel-wasi package workers   # -> dist/workers/wrangler.toml + migrations/ (deploy with `npx wrangler deploy`)
 
-## Roadmap
+# Kubernetes / Docker / OCI
+laravel-wasi package oci       # -> dist/oci/Dockerfile + .dockerignore
 
-1. **Now:** build out the host providers and CLI, and port the remaining framework features to WASI and Workers.
-2. **Preview 1:** the starter app with auth and Postgres on the laravel-wasi host, Wasmtime and Spin.
-3. **Preview 2:** the same app on Cloudflare Workers with D1.
-4. **v1:** queues, scheduler, cache, storage, mail, the `laravel-wasi` CLI and the cloud packagers.
+# AWS EC2 / Linux server (systemd)
+laravel-wasi package ec2       # -> dist/ec2/<app>.service + <app>.env.example
+
+# Google Cloud Run & Azure Functions
+laravel-wasi package gcp       # -> dist/gcp/Dockerfile + service.yaml
+laravel-wasi package azure     # -> dist/azure/host.json + http/function.json
+```
+
+For maximum throughput on **EC2, bare metal, or Kubernetes**, serve your compiled guest module with `laravel-wasi-ultra`:
+
+```sh
+cargo build --release -p laravel-wasi-ultra
+./target/release/laravel-wasi-ultra \
+  --wasm path/to/app.wasm \
+  --listen 0.0.0.0:8080 \
+  --assets /pkg=public/pkg
+```
+
+### 5. Run Artisan console commands & migrations
+
+```sh
+# WASI host / Spin / Wasmtime
+laravel-wasi-host console --manifest laravel.toml -- migrate --force
+laravel-wasi-host console --manifest laravel.toml -- route:list
+
+# Cloudflare Workers (D1)
+cd workers && npx wrangler d1 migrations apply DB --local
+```
+
+---
+
+## How It Works
+
+`laravel-wasi` extends `laravel/rust-framework` with WASI and Cloudflare Workers runtime modes alongside the untouched native path. Your application code stays identical across targets:
+
+```text
+Routes · Models · Controllers · Migrations · Inertia     Your app — identical on every target
+-----------------------------------------------------------------------------------------------
+laravel-wasi framework (fork of laravel/rust-framework)  Standard `laravel::` API
+ORM · Router · Validation · Auth · Sessions · Queues
+-----------------------------------------------------------------------------------------------
+native   Tokio · SQLx · Hyper                            Upstream native path, untouched
+wasi     Current-thread Tokio · SQLx Postgres / WASI     Optional native `host-crypto` accel
+workers  JS event loop · D1 / KV / R2                    `wasm32-unknown-unknown` (`workerd`)
+-----------------------------------------------------------------------------------------------
+Hosts    laravel-wasi-ultra · laravel-wasi-host · Wasmtime · Spin · Cloudflare Workers · Native
+```
+
+---
+
+## Repository Layout
+
+- `framework/` — Fork of `laravel/rust-framework` (`v0.2.0`, `wasi` branch) with WASI/Workers runtime modes and opt-in `host-crypto` acceleration.
+- `host/ultra/` — `laravel-wasi-ultra`, the high-throughput thread-pinned Wasmtime host (mailbox ABI, in-RAM static assets, ChaCha20 CSPRNG, AES-NI/SHA-NI host crypto).
+- `host/core/` & `host/providers/` — `laravel-wasi-host`, the manifest-driven WASI 0.2 HTTP host with SQLite, KV, blob, variables, queue, and scheduler providers.
+- `cli/` — `laravel-wasi` CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`).
+- `crates/platform/` & `crates/manifest/` — Platform traits (`laravel_platform`) and `laravel.toml` manifest validation.
+- `wit/` — Frozen WIT world (Spin 2.0 interfaces + `wasi:http`).
+- `benchmarks/` — Reproducible native vs WASI vs `laravel-wasi-ultra` benchmark harness.
+
+---
 
 ## Documentation
 
 - [Documentation Home](docs/index.md)
 - [Installation & Quick Start](docs/install.md)
-- [Project Structure](docs/structure.md)
+- [Benchmarks & Budgets](docs/benchmarks.md)
 - [Targets & Per-Target Limits](docs/targets.md)
-- [Support Matrix (generated from F1 conformance)](docs/support-matrix.md)
+- [Support Matrix (F1 Conformance)](docs/support-matrix.md)
 - [Host Runtime (`laravel-wasi-host`)](docs/host.md)
+- [Project Structure](docs/structure.md)
 - [Contracts & Request Signing](docs/contracts.md)
 - [Database on WASI & Workers](docs/database-wasi.md)
 - [Authentication & Sessions](docs/auth.md)
 - [Security Review (G2)](docs/security.md)
-- [Benchmarks & Budgets](docs/benchmarks.md)
 
-## Development
+---
 
-Requires Rust 1.100.1 (pinned in `rust-toolchain.toml`), Node.js with `npx`, and [`just`](https://github.com/casey/just).
-
-```sh
-just setup       # portable wasm targets, WASI SDK, and starter frontend dependencies
-just setup-devin # full Linux x86-64 toolchain: Wasmtime, Spin, Workers tools, sqlite3
-just test-rt     # runtime suite on native, Wasmtime and workerd
-```
-
-On Linux x86-64 machines without `just` (including Devin), `./scripts/setup-devin.sh` is the idempotent full-toolchain entrypoint.
-
-## Contributing
-
-It is early, so the most useful things are feedback on [PLAN.md](PLAN.md) and issues describing what you would deploy with this. Star or watch the repository to follow progress.
-
-## License and credits
+## License and Credits
 
 MIT. See [LICENSE.md](LICENSE.md).
 
-laravel-wasi is an independent community project built on the MIT-licensed [laravel/rust-framework](https://github.com/laravel/rust-framework); see [UPSTREAM.md](UPSTREAM.md). It is not affiliated with or endorsed by Laravel. "Laravel" is a trademark of Laravel Holdings Inc.
+`laravel-wasi` is an independent community project built on the MIT-licensed [laravel/rust-framework](https://github.com/laravel/rust-framework); see [UPSTREAM.md](UPSTREAM.md). It is not affiliated with or endorsed by Laravel. "Laravel" is a trademark of Laravel Holdings Inc.
