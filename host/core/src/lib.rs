@@ -747,7 +747,6 @@ fn read_asset(
     let gz_candidate = (!is_already_compressed)
         .then(|| canonical_confined_file(&canonical_root, canonical_root.join(format!("{rel}.gz"))))
         .flatten();
-    let has_compressed = br_candidate.is_some() || gz_candidate.is_some();
 
     let Some(encoding) = negotiate_asset_encoding(
         accept_encoding,
@@ -829,7 +828,9 @@ fn read_asset(
         etag,
         not_modified,
         not_acceptable: false,
-        vary_accept_encoding: has_compressed,
+        // Always emit `Vary: accept-encoding` on negotiated static assets so shared caches
+        // never reuse an uncompressed 200/304 for an `identity;q=0` request (406).
+        vary_accept_encoding: true,
         content_encoding,
         content_type,
     })
@@ -1325,7 +1326,37 @@ mod tests {
             Some("gzip")
         );
 
-        // Uncompressed asset still enforces identity;q=0 -> 406.
+        // Uncompressed asset emits Vary: Accept-Encoding on both 200 and 304,
+        // and still enforces identity;q=0 -> 406.
+        let plain_200 = try_serve_asset(
+            dir.as_path(),
+            &http::Method::GET,
+            "/build/assets/app-DiwrgTda.js",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_200.status(), StatusCode::OK);
+        assert_eq!(
+            header(&plain_200, http::header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
+        let plain_etag = header(&plain_200, http::header::ETAG).unwrap();
+        let plain_304 = try_serve_asset(
+            dir.as_path(),
+            &http::Method::GET,
+            "/build/assets/app-DiwrgTda.js",
+            Some(plain_etag.as_str()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header(&plain_304, http::header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
         let plain_406 = try_serve_asset(
             dir.as_path(),
             &http::Method::GET,

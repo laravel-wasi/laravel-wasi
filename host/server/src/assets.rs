@@ -211,13 +211,15 @@ fn pair_compressed_into(
         let ct = content_type_for(&base.rel_path);
         let br_raw = br_siblings.remove(&url);
         let gz_raw = gz_siblings.remove(&url);
-        let has_compressed = br_raw.is_some() || gz_raw.is_some();
 
+        // Always emit `vary: accept-encoding` on negotiated static assets (even without
+        // compressed siblings) so shared caches never reuse a stored 200 for an
+        // `accept-encoding: identity;q=0` request that the origin rejects with 406.
         let identity = build_variant(
             &base.body,
             ct,
             Encoding::Identity,
-            has_compressed,
+            true,
             cache_control_for(cache_control_override, base.via_symlink),
         );
         let br = br_raw.map(|f| {
@@ -225,7 +227,7 @@ fn pair_compressed_into(
                 &f.body,
                 ct,
                 Encoding::Brotli,
-                has_compressed,
+                true,
                 cache_control_for(cache_control_override, base.via_symlink || f.via_symlink),
             )
         });
@@ -234,7 +236,7 @@ fn pair_compressed_into(
                 &f.body,
                 ct,
                 Encoding::Gzip,
-                has_compressed,
+                true,
                 cache_control_for(cache_control_override, base.via_symlink || f.via_symlink),
             )
         });
@@ -691,12 +693,19 @@ mod tests {
         .unwrap();
         assert!(trailing_one.contains("content-encoding: gzip\r\n"));
 
-        // Asset without compressed siblings omits Vary: Accept-Encoding,
-        // yet still enforces Accept-Encoding exclusions (identity;q=0 -> 406).
+        // Asset without compressed siblings still emits Vary: Accept-Encoding on both 200 and 304
+        // and enforces Accept-Encoding exclusions (identity;q=0 -> 406).
         let plain = store.get("/pkg/plain.css").unwrap();
         assert!(!plain.has_compressed());
         let plain_resp = std::str::from_utf8(plain.select_response(false, [])).unwrap();
-        assert!(!plain_resp.contains("vary:"));
+        assert!(plain_resp.contains("vary: accept-encoding\r\n"));
+        let plain_304 = std::str::from_utf8(plain.select_response(
+            false,
+            [(b"if-none-match".as_slice(), plain.identity.etag.as_bytes())],
+        ))
+        .unwrap();
+        assert!(plain_304.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        assert!(plain_304.contains("vary: accept-encoding\r\n"));
         let plain_406 = std::str::from_utf8(plain.select_response(
             false,
             [(b"accept-encoding".as_slice(), b"identity;q=0".as_slice())],
