@@ -123,3 +123,28 @@ async fn the_default_seeder_creates_the_demo_user_in_testing(app: Application) {
         .await;
     app.assert_database_count("posts", 1).await;
 }
+
+#[test]
+fn the_committed_frontend_build_includes_styles() {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../public/build/manifest.json")).unwrap();
+    let entry = manifest
+        .get("resources/js/app.tsx")
+        .expect("starter Vite entry");
+    let script = entry.get("file").and_then(|v| v.as_str()).unwrap();
+    assert!(script.ends_with(".js"));
+    assert!(entry.get("isEntry").and_then(|v| v.as_bool()).unwrap());
+    let styles = entry
+        .get("css")
+        .and_then(|v| v.as_array())
+        .expect("starter Vite entry CSS");
+    assert!(!styles.is_empty(), "the starter entry must link its CSS");
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("public/build");
+    for asset in styles.iter().filter_map(|v| v.as_str()).chain([script]) {
+        assert!(
+            root.join(asset).is_file(),
+            "committed Vite asset `{asset}` is missing"
+        );
+    }
+}
