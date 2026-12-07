@@ -1,0 +1,745 @@
+//! Wasmtime engine builder, pooling allocator, epoch interruption, and per-worker instance pool.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use wasmtime::error::Context as _;
+use wasmtime::{
+    Config, Engine, Instance, InstanceAllocationStrategy, Linker, Memory, Module, OptLevel,
+    PoolingAllocationConfig, Result, Store, Trap, TypedFunc,
+};
+
+use crate::config::{EpochMode, UltraConfig};
+use crate::imports::{GuestState, register_wasi_shims};
+
+const OFF_METHOD: usize = 4;
+const OFF_TARGET_LEN: usize = 8;
+const OFF_TARGET_CAP: usize = 12;
+const OFF_REQ_HEADERS_LEN: usize = 16;
+const OFF_REQ_HEADERS_CAP: usize = 20;
+const OFF_REQ_BODY_LEN: usize = 24;
+const OFF_REQ_BODY_CAP: usize = 28;
+const OFF_RESP_STATUS: usize = 32;
+const OFF_RESP_HEADERS_PTR: usize = 36;
+const OFF_RESP_HEADERS_LEN: usize = 40;
+const OFF_RESP_BODY_PTR: usize = 44;
+const OFF_RESP_BODY_LEN: usize = 48;
+const OFF_DATA: usize = 64;
+
+/// Precision of epoch interruption ticks (10 ms).
+pub(crate) const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// Compiled Wasm engine + module + pre-populated linker (one for normal, optional second for epoch).
+pub(crate) struct CompiledEngine {
+    pub(crate) engine: Engine,
+    pub(crate) module: Module,
+    pub(crate) linker: Linker<GuestState>,
+    pub(crate) epoch_enabled: bool,
+}
+
+impl CompiledEngine {
+    fn build(
+        core_bytes: Option<&[u8]>,
+        cwasm_path: Option<&Path>,
+        cfg: &UltraConfig,
+        epoch_enabled: bool,
+    ) -> Result<Self> {
+        let mut wcfg = Config::new();
+        wcfg.cranelift_opt_level(OptLevel::Speed);
+        wcfg.wasm_simd(true);
+        wcfg.wasm_relaxed_simd(true);
+        wcfg.epoch_interruption(epoch_enabled);
+
+        if cfg.pooling {
+            let total_instances =
+                u32::try_from(cfg.threads.saturating_mul(cfg.instances_per_thread).max(1))
+                    .unwrap_or(u32::MAX);
+            let max_memory_bytes = cfg.max_memory_mib.saturating_mul(1024 * 1024);
+            let mut pooling = PoolingAllocationConfig::default();
+            pooling.total_core_instances(total_instances);
+            pooling.total_memories(total_instances);
+            pooling.total_tables(total_instances);
+            pooling.max_memory_size(max_memory_bytes);
+            wcfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
+        }
+
+        if let Ok(cache) = wasmtime::Cache::from_file(None) {
+            wcfg.cache(Some(cache));
+        }
+
+        let engine = Engine::new(&wcfg)?;
+        let module = if let Some(path) = cwasm_path {
+            // SAFETY: user-supplied precompiled AOT artifact for this exact Wasmtime version.
+            unsafe { Module::deserialize_file(&engine, path)? }
+        } else {
+            let bytes = core_bytes.context("missing Wasm module bytes")?;
+            Module::new(&engine, bytes)?
+        };
+
+        let mut linker: Linker<GuestState> = Linker::new(&engine);
+        register_wasi_shims(&mut linker)?;
+        linker.define_unknown_imports_as_traps(&module)?;
+
+        Ok(Self {
+            engine,
+            module,
+            linker,
+            epoch_enabled,
+        })
+    }
+}
+
+/// Shared compiled engine set across all worker threads.
+pub(crate) struct EngineSet {
+    /// Primary engine (epoch-enabled if `EpochMode::Always`, fast non-epoch otherwise).
+    pub(crate) primary: Arc<CompiledEngine>,
+    /// Secondary epoch-enabled engine used only for `--epoch-path` matches.
+    pub(crate) epoch_only: Option<Arc<CompiledEngine>>,
+    /// Prefixes routed to `epoch_only`.
+    pub(crate) epoch_paths: Vec<String>,
+    /// Epoch deadline ticks per request (always >= 2 to pad partial first tick).
+    pub(crate) epoch_ticks: u64,
+    /// Stop signal for the background epoch ticker thread.
+    stop_ticker: Arc<AtomicBool>,
+    ticker_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EngineSet {
+    pub(crate) fn load(cfg: &UltraConfig) -> Result<Self> {
+        let is_cwasm = cfg
+            .module_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext == "cwasm");
+
+        let owned_core: Option<Vec<u8>> = if is_cwasm {
+            None
+        } else {
+            let raw = std::fs::read(&cfg.module_path)?;
+            if raw.starts_with(b"\0asm\x0d\0\x01\0") {
+                let mut core_range = None;
+                for payload in wasmparser::Parser::new(0).parse_all(&raw) {
+                    if let Ok(wasmparser::Payload::ModuleSection {
+                        unchecked_range, ..
+                    }) = payload
+                    {
+                        core_range = Some(unchecked_range);
+                        break;
+                    }
+                }
+                let range = core_range.context("component contained no core module")?;
+                let start = usize::try_from(range.start).context("core module start overflow")?;
+                let end = usize::try_from(range.end).context("core module end overflow")?;
+                Some(raw[start..end].to_vec())
+            } else {
+                Some(raw)
+            }
+        };
+
+        let cwasm_path = is_cwasm.then_some(cfg.module_path.as_path());
+        let core_slice = owned_core.as_deref();
+
+        let (primary, epoch_only, epoch_paths) = match &cfg.epoch_mode {
+            EpochMode::Always => {
+                let eng = CompiledEngine::build(core_slice, cwasm_path, cfg, true).map_err(|e| {
+                    if is_cwasm {
+                        e.context(
+                            "failed to deserialize .cwasm with epoch interruption enabled; \
+                             recompile the .cwasm with epoch interruption enabled or pass --no-epoch",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+                (Arc::new(eng), None, Vec::new())
+            }
+            EpochMode::Disabled => {
+                let eng =
+                    CompiledEngine::build(core_slice, cwasm_path, cfg, false).map_err(|e| {
+                        if is_cwasm {
+                            e.context(
+                                "failed to deserialize .cwasm with --no-epoch; \
+                                 recompile the .cwasm without epoch interruption or omit --no-epoch",
+                            )
+                        } else {
+                            e
+                        }
+                    })?;
+                (Arc::new(eng), None, Vec::new())
+            }
+            EpochMode::Paths(paths) => {
+                if is_cwasm {
+                    // A single .cwasm artifact bakes in its epoch-interruption setting and cannot
+                    // be deserialized into two oppositely configured engines. Load one epoch-enabled
+                    // engine and enforce per-route deadlines (short deadline on --epoch-path,
+                    // effectively unbounded deadline on other routes).
+                    let guarded = CompiledEngine::build(core_slice, cwasm_path, cfg, true)
+                        .map_err(|e| {
+                            e.context(
+                                "failed to deserialize .cwasm with --epoch-path; \
+                                 .cwasm artifacts used with --epoch-path must be compiled with \
+                                 epoch interruption enabled",
+                            )
+                        })?;
+                    (Arc::new(guarded), None, paths.clone())
+                } else {
+                    let fast = Arc::new(CompiledEngine::build(core_slice, None, cfg, false)?);
+                    let guarded = Arc::new(CompiledEngine::build(core_slice, None, cfg, true)?);
+                    (fast, Some(guarded), paths.clone())
+                }
+            }
+        };
+
+        let epoch_ticks = ticks_for(cfg.request_timeout);
+        let stop_ticker = Arc::new(AtomicBool::new(false));
+        let epoch_engine = if primary.epoch_enabled {
+            Some(primary.engine.clone())
+        } else {
+            epoch_only.as_ref().map(|e| e.engine.clone())
+        };
+
+        let ticker_thread = if let Some(eng) = epoch_engine {
+            let stop = Arc::clone(&stop_ticker);
+            Some(
+                std::thread::Builder::new()
+                    .name("ultra-epoch".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(EPOCH_TICK);
+                            eng.increment_epoch();
+                        }
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            primary,
+            epoch_only,
+            epoch_paths,
+            epoch_ticks,
+            stop_ticker,
+            ticker_thread,
+        })
+    }
+}
+
+impl Drop for EngineSet {
+    fn drop(&mut self) {
+        self.stop_ticker.store(true, Ordering::Relaxed);
+        if let Some(h) = self.ticker_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Compute epoch ticks covering `duration` (rounded up + 1 tick pad for partial first interval).
+pub(crate) fn ticks_for(duration: Duration) -> u64 {
+    let tick_ms = EPOCH_TICK.as_millis().max(1);
+    let dur_ms = duration.as_millis();
+    let ticks = dur_ms.div_ceil(tick_ms).saturating_add(1);
+    u64::try_from(ticks).unwrap_or(u64::MAX).max(2)
+}
+
+/// Outcome of dispatching one HTTP request to a pooled Wasm guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchError {
+    /// Request target exceeds the guest mailbox target capacity (HTTP 414).
+    UriTooLong,
+    /// Encoded request headers exceed the guest mailbox header capacity (HTTP 431).
+    HeadersTooLarge,
+    /// Request body exceeds the guest mailbox body capacity (HTTP 413).
+    PayloadTooLarge,
+    /// Guest hit its epoch deadline (HTTP 504).
+    Timeout,
+    /// Guest trapped, ran out of memory, or violated mailbox bounds (HTTP 500).
+    Trap,
+}
+
+impl DispatchError {
+    /// True if the guest was never invoked and remains clean/reusable.
+    #[inline]
+    fn guest_is_clean(self) -> bool {
+        matches!(
+            self,
+            Self::UriTooLong | Self::HeadersTooLarge | Self::PayloadTooLarge
+        )
+    }
+}
+
+/// One instantiated Mailbox v2 guest bound to a single worker thread.
+pub(crate) struct WorkerGuest {
+    store: Store<GuestState>,
+    memory: Memory,
+    handle: TypedFunc<(), u32>,
+    base: usize,
+    target_cap: usize,
+    req_headers_cap: usize,
+    req_body_cap: usize,
+    requests_served: u64,
+    epoch_enabled: bool,
+}
+
+impl WorkerGuest {
+    fn new(
+        compiled: &CompiledEngine,
+        envs: &[(String, String)],
+        max_memory_mib: usize,
+        epoch_ticks: u64,
+    ) -> Result<Self> {
+        let state = GuestState::new(envs, max_memory_mib);
+        let mut store = Store::new(&compiled.engine, state);
+        store.limiter(|s| &mut s.limits);
+        if compiled.epoch_enabled {
+            store.epoch_deadline_trap();
+            store.set_epoch_deadline(epoch_ticks);
+        }
+
+        let instance: Instance = compiled.linker.instantiate(&mut store, &compiled.module)?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .context("guest missing exported memory")?;
+        let ptr_fn = instance.get_typed_func::<(), u32>(&mut store, "laravel_mailbox_ptr")?;
+        let handle = instance.get_typed_func::<(), u32>(&mut store, "laravel_mailbox_handle")?;
+        let base = ptr_fn.call(&mut store, ())? as usize;
+
+        let data = memory.data(&store);
+        if base + OFF_DATA > data.len() {
+            wasmtime::bail!("mailbox header out of guest memory bounds");
+        }
+        let read_u32 = |off: usize| -> usize {
+            u32::from_le_bytes(data[base + off..base + off + 4].try_into().unwrap()) as usize
+        };
+        let target_cap = read_u32(OFF_TARGET_CAP);
+        let req_headers_cap = read_u32(OFF_REQ_HEADERS_CAP);
+        let req_body_cap = read_u32(OFF_REQ_BODY_CAP);
+
+        let required_end = base
+            .saturating_add(OFF_DATA)
+            .saturating_add(target_cap)
+            .saturating_add(req_headers_cap)
+            .saturating_add(req_body_cap);
+        if required_end > data.len() {
+            wasmtime::bail!("mailbox buffers exceed guest linear memory");
+        }
+
+        Ok(Self {
+            store,
+            memory,
+            handle,
+            base,
+            target_cap,
+            req_headers_cap,
+            req_body_cap,
+            requests_served: 0,
+            epoch_enabled: compiled.epoch_enabled,
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        method: u32,
+        target: &[u8],
+        headers: &[(&str, &[u8])],
+        body: &[u8],
+        epoch_ticks: u64,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), DispatchError> {
+        let base = self.base;
+        let t_off = base + OFF_DATA;
+        let h_off = t_off + self.target_cap;
+        let b_off = h_off + self.req_headers_cap;
+
+        if target.len() > self.target_cap {
+            return Err(DispatchError::UriTooLong);
+        }
+        if body.len() > self.req_body_cap {
+            return Err(DispatchError::PayloadTooLarge);
+        }
+        let mut total_hdr_bytes = 0usize;
+        for &(k, v) in headers {
+            total_hdr_bytes = total_hdr_bytes.saturating_add(k.len() + 1 + v.len() + 1);
+            if total_hdr_bytes > self.req_headers_cap {
+                return Err(DispatchError::HeadersTooLarge);
+            }
+        }
+
+        if self.epoch_enabled {
+            self.store.set_epoch_deadline(epoch_ticks);
+        }
+
+        let data = self.memory.data_mut(&mut self.store);
+        let t_len = target.len();
+        data[t_off..t_off + t_len].copy_from_slice(target);
+
+        let mut h_pos = 0usize;
+        for &(k, v) in headers {
+            for &b in k.as_bytes() {
+                data[h_off + h_pos] = b.to_ascii_lowercase();
+                h_pos += 1;
+            }
+            data[h_off + h_pos] = 0;
+            h_pos += 1;
+            data[h_off + h_pos..h_off + h_pos + v.len()].copy_from_slice(v);
+            h_pos += v.len();
+            data[h_off + h_pos] = 0;
+            h_pos += 1;
+        }
+
+        let b_len = body.len();
+        if b_len > 0 {
+            data[b_off..b_off + b_len].copy_from_slice(body);
+        }
+
+        data[base + OFF_METHOD..base + OFF_METHOD + 4].copy_from_slice(&method.to_le_bytes());
+        data[base + OFF_TARGET_LEN..base + OFF_TARGET_LEN + 4]
+            .copy_from_slice(&(t_len as u32).to_le_bytes());
+        data[base + OFF_REQ_HEADERS_LEN..base + OFF_REQ_HEADERS_LEN + 4]
+            .copy_from_slice(&(h_pos as u32).to_le_bytes());
+        data[base + OFF_REQ_BODY_LEN..base + OFF_REQ_BODY_LEN + 4]
+            .copy_from_slice(&(b_len as u32).to_le_bytes());
+
+        if let Err(err) = self.handle.call(&mut self.store, ()) {
+            if err.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                return Err(DispatchError::Timeout);
+            }
+            return Err(DispatchError::Trap);
+        }
+
+        self.requests_served += 1;
+
+        let data = self.memory.data(&self.store);
+        let read_u32 = |off: usize| -> usize {
+            u32::from_le_bytes(data[base + off..base + off + 4].try_into().unwrap()) as usize
+        };
+        let status = read_u32(OFF_RESP_STATUS);
+        let rh_ptr = read_u32(OFF_RESP_HEADERS_PTR);
+        let rh_len = read_u32(OFF_RESP_HEADERS_LEN);
+        let rb_ptr = read_u32(OFF_RESP_BODY_PTR);
+        let rb_len = read_u32(OFF_RESP_BODY_LEN);
+
+        let rh_end = rh_ptr.checked_add(rh_len).ok_or(DispatchError::Trap)?;
+        let rb_end = rb_ptr.checked_add(rb_len).ok_or(DispatchError::Trap)?;
+        if rh_end > data.len() || rb_end > data.len() {
+            return Err(DispatchError::Trap);
+        }
+
+        let resp_headers = if rh_len > 0 {
+            &data[rh_ptr..rh_end]
+        } else {
+            &[]
+        };
+        let resp_body = if rb_len > 0 {
+            &data[rb_ptr..rb_end]
+        } else {
+            &[]
+        };
+
+        // Zero-copy wire formatting straight from Wasm linear memory into the connection buffer.
+        format_http_response(method, status, resp_headers, resp_body, out);
+        Ok(())
+    }
+}
+
+/// Per-worker thread-local instance pool (zero cross-thread synchronization).
+pub(crate) struct WorkerPool {
+    primary_engine: Arc<CompiledEngine>,
+    primary_idle: Vec<WorkerGuest>,
+    epoch_engine: Option<Arc<CompiledEngine>>,
+    epoch_idle: Vec<WorkerGuest>,
+    epoch_paths: Vec<String>,
+    envs: Vec<(String, String)>,
+    max_instances: usize,
+    max_reuse: u64,
+    max_memory_mib: usize,
+    epoch_ticks: u64,
+}
+
+impl WorkerPool {
+    pub(crate) fn new(
+        primary_engine: Arc<CompiledEngine>,
+        epoch_engine: Option<Arc<CompiledEngine>>,
+        epoch_paths: Vec<String>,
+        cfg: &UltraConfig,
+        epoch_ticks: u64,
+    ) -> Result<Self> {
+        let mut primary_idle = Vec::with_capacity(cfg.instances_per_thread);
+        // Pre-warm one instance per worker so the first HTTP request pays zero instantiation cost.
+        primary_idle.push(WorkerGuest::new(
+            &primary_engine,
+            &cfg.envs,
+            cfg.max_memory_mib,
+            epoch_ticks,
+        )?);
+
+        let mut epoch_idle = Vec::new();
+        if let Some(ref ee) = epoch_engine {
+            epoch_idle.reserve(cfg.instances_per_thread);
+            epoch_idle.push(WorkerGuest::new(
+                ee,
+                &cfg.envs,
+                cfg.max_memory_mib,
+                epoch_ticks,
+            )?);
+        }
+
+        Ok(Self {
+            primary_engine,
+            primary_idle,
+            epoch_engine,
+            epoch_idle,
+            epoch_paths,
+            envs: cfg.envs.clone(),
+            max_instances: cfg.instances_per_thread,
+            max_reuse: cfg.max_instance_reuse_count,
+            max_memory_mib: cfg.max_memory_mib,
+            epoch_ticks,
+        })
+    }
+
+    #[inline]
+    fn matches_epoch_path(&self, target: &[u8]) -> bool {
+        matches_epoch_path_list(&self.epoch_paths, target)
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        method: u32,
+        target: &[u8],
+        headers: &[(&str, &[u8])],
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), DispatchError> {
+        let path_matched = self.matches_epoch_path(target);
+        let use_epoch_engine = self.epoch_engine.is_some() && path_matched;
+        let (engine, idle) = if use_epoch_engine {
+            (
+                self.epoch_engine
+                    .as_ref()
+                    .expect("epoch engine checked above"),
+                &mut self.epoch_idle,
+            )
+        } else {
+            (&self.primary_engine, &mut self.primary_idle)
+        };
+
+        // In single-engine .cwasm + --epoch-path mode, `primary_engine` has epoch_enabled == true
+        // and `epoch_paths` is non-empty: apply the configured deadline to matched paths and an
+        // effectively unbounded deadline to non-matched paths.
+        let req_epoch_ticks =
+            if !self.epoch_paths.is_empty() && self.epoch_engine.is_none() && !path_matched {
+                u64::MAX / 2
+            } else {
+                self.epoch_ticks
+            };
+
+        if idle.is_empty() {
+            let fresh = WorkerGuest::new(engine, &self.envs, self.max_memory_mib, self.epoch_ticks)
+                .map_err(|_| DispatchError::Trap)?;
+            idle.push(fresh);
+        }
+
+        let guest = idle.last_mut().expect("non-empty idle pool");
+        let res = guest.dispatch(method, target, headers, body, req_epoch_ticks, out);
+        match res {
+            Ok(()) => {
+                if (self.max_reuse != 0 && guest.requests_served >= self.max_reuse)
+                    || idle.len() > self.max_instances
+                {
+                    let _ = idle.pop();
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // Only drop the guest if it actually executed and trapped/timed out.
+                if !err.guest_is_clean() {
+                    let _ = idle.pop();
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Format an HTTP/1.1 response directly from Wasm linear memory slices into `out`.
+pub(crate) fn format_http_response(
+    method: u32,
+    status: usize,
+    resp_headers: &[u8],
+    body: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "OK",
+    };
+
+    // Fast status-line write without std::fmt overhead for common 200 OK.
+    if status == 200 {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    } else {
+        use std::io::Write as _;
+        let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
+    }
+
+    if !resp_headers.is_empty() {
+        out.extend_from_slice(resp_headers);
+    }
+
+    let no_body_status = (100..200).contains(&status) || status == 204 || status == 304;
+    if method == 1 || no_body_status {
+        out.extend_from_slice(b"\r\n");
+    } else {
+        use std::io::Write as _;
+        let _ = write!(out, "content-length: {}\r\n\r\n", body.len());
+        if !body.is_empty() {
+            out.extend_from_slice(body);
+        }
+    }
+}
+
+fn target_path(target: &str) -> &str {
+    let no_query = target.split('?').next().unwrap_or(target);
+    if no_query.starts_with('/') {
+        return no_query;
+    }
+    if let Some((_, rest)) = no_query.split_once("://") {
+        match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        }
+    } else {
+        no_query
+    }
+}
+
+fn matches_epoch_path_list(epoch_paths: &[String], target: &[u8]) -> bool {
+    if epoch_paths.is_empty() {
+        return false;
+    }
+    let Ok(raw) = std::str::from_utf8(target) else {
+        return true;
+    };
+    let path_only = target_path(raw);
+    epoch_paths.iter().any(|prefix| {
+        prefix == "/"
+            || path_only == prefix
+            || path_only
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_epoch_path_handles_origin_and_absolute_form_targets() {
+        let paths = vec!["/api".to_string()];
+        assert!(matches_epoch_path_list(&paths, b"/api"));
+        assert!(matches_epoch_path_list(&paths, b"/api/slow?x=1"));
+        assert!(matches_epoch_path_list(
+            &paths,
+            b"http://example.com/api/slow?x=1"
+        ));
+        assert!(matches_epoch_path_list(&paths, b"https://example.com/api"));
+        assert!(!matches_epoch_path_list(
+            &paths,
+            b"http://example.com/apiv2"
+        ));
+        assert!(!matches_epoch_path_list(
+            &paths,
+            b"http://example.com/about"
+        ));
+        assert!(!matches_epoch_path_list(&paths, b"http://example.com"));
+    }
+
+    #[test]
+    fn ticks_for_rounds_up_and_pads() {
+        assert_eq!(ticks_for(Duration::from_millis(1)), 2);
+        assert_eq!(ticks_for(Duration::from_millis(10)), 2);
+        assert_eq!(ticks_for(Duration::from_millis(11)), 3);
+        assert_eq!(ticks_for(Duration::from_millis(30_000)), 3001);
+    }
+
+    #[test]
+    fn format_http_response_handles_head_and_no_body_statuses() {
+        let mut out = Vec::new();
+        format_http_response(
+            1,
+            200,
+            b"content-type: application/json\r\ncontent-length: 27\r\n",
+            b"",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 27\r\n\r\n"
+        );
+
+        format_http_response(0, 204, b"", b"", &mut out);
+        assert_eq!(out, b"HTTP/1.1 204 No Content\r\n\r\n");
+    }
+
+    #[test]
+    fn cwasm_loads_with_epoch_path_using_single_engine() {
+        // Minimal valid core Wasm module header (version 1, empty sections).
+        let minimal_wasm = b"\0asm\x01\0\0\0";
+        let mut wcfg = Config::new();
+        wcfg.cranelift_opt_level(OptLevel::Speed);
+        wcfg.wasm_simd(true);
+        wcfg.wasm_relaxed_simd(true);
+        wcfg.epoch_interruption(true);
+        let engine = Engine::new(&wcfg).unwrap();
+        let cwasm_bytes = engine.precompile_module(minimal_wasm).unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "laravel-ultra-cwasm-test-{}.cwasm",
+            std::process::id()
+        ));
+        std::fs::write(&path, &cwasm_bytes).unwrap();
+
+        let cfg = UltraConfig::from_args([
+            "--epoch-path".into(),
+            "/api".into(),
+            "--no-pooling".into(),
+            path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        let engines = EngineSet::load(&cfg).expect("cwasm + --epoch-path should load");
+        assert!(engines.primary.epoch_enabled);
+        assert!(engines.epoch_only.is_none());
+        assert_eq!(engines.epoch_paths, vec!["/api"]);
+
+        drop(engines);
+        let _ = std::fs::remove_file(&path);
+    }
+}

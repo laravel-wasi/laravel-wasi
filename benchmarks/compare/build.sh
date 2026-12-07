@@ -39,7 +39,7 @@ echo "==> Building Mailbox v2 guest module (wasm32-wasip2)"
 )
 
 echo "==> Building laravel-wasi-ultra-host release binary"
-(cd "$HERE/ultra-host" && cargo build --release)
+(cd "$ROOT" && cargo build --release -p laravel-wasi-ultra-host --bin laravel-wasi-ultra-host)
 
 echo "==> Building Spin WASIp3 component (wasm32-wasip2)"
 (
