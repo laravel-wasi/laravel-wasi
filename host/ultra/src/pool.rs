@@ -142,20 +142,53 @@ impl EngineSet {
         let core_slice = owned_core.as_deref();
 
         let (primary, epoch_only, epoch_paths) = match &cfg.epoch_mode {
-            EpochMode::Always => (
-                Arc::new(CompiledEngine::build(core_slice, cwasm_path, cfg, true)?),
-                None,
-                Vec::new(),
-            ),
-            EpochMode::Disabled => (
-                Arc::new(CompiledEngine::build(core_slice, cwasm_path, cfg, false)?),
-                None,
-                Vec::new(),
-            ),
+            EpochMode::Always => {
+                let eng = CompiledEngine::build(core_slice, cwasm_path, cfg, true).map_err(|e| {
+                    if is_cwasm {
+                        e.context(
+                            "failed to deserialize .cwasm with epoch interruption enabled; \
+                             recompile the .cwasm with epoch interruption enabled or pass --no-epoch",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+                (Arc::new(eng), None, Vec::new())
+            }
+            EpochMode::Disabled => {
+                let eng =
+                    CompiledEngine::build(core_slice, cwasm_path, cfg, false).map_err(|e| {
+                        if is_cwasm {
+                            e.context(
+                                "failed to deserialize .cwasm with --no-epoch; \
+                                 recompile the .cwasm without epoch interruption or omit --no-epoch",
+                            )
+                        } else {
+                            e
+                        }
+                    })?;
+                (Arc::new(eng), None, Vec::new())
+            }
             EpochMode::Paths(paths) => {
-                let fast = Arc::new(CompiledEngine::build(core_slice, cwasm_path, cfg, false)?);
-                let guarded = Arc::new(CompiledEngine::build(core_slice, cwasm_path, cfg, true)?);
-                (fast, Some(guarded), paths.clone())
+                if is_cwasm {
+                    // A single .cwasm artifact bakes in its epoch-interruption setting and cannot
+                    // be deserialized into two oppositely configured engines. Load one epoch-enabled
+                    // engine and enforce per-route deadlines (short deadline on --epoch-path,
+                    // effectively unbounded deadline on other routes).
+                    let guarded = CompiledEngine::build(core_slice, cwasm_path, cfg, true)
+                        .map_err(|e| {
+                            e.context(
+                                "failed to deserialize .cwasm with --epoch-path; \
+                                 .cwasm artifacts used with --epoch-path must be compiled with \
+                                 epoch interruption enabled",
+                            )
+                        })?;
+                    (Arc::new(guarded), None, paths.clone())
+                } else {
+                    let fast = Arc::new(CompiledEngine::build(core_slice, None, cfg, false)?);
+                    let guarded = Arc::new(CompiledEngine::build(core_slice, None, cfg, true)?);
+                    (fast, Some(guarded), paths.clone())
+                }
             }
         };
 
@@ -214,10 +247,27 @@ pub(crate) fn ticks_for(duration: Duration) -> u64 {
 /// Outcome of dispatching one HTTP request to a pooled Wasm guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchError {
+    /// Request target exceeds the guest mailbox target capacity (HTTP 414).
+    UriTooLong,
+    /// Encoded request headers exceed the guest mailbox header capacity (HTTP 431).
+    HeadersTooLarge,
+    /// Request body exceeds the guest mailbox body capacity (HTTP 413).
+    PayloadTooLarge,
     /// Guest hit its epoch deadline (HTTP 504).
     Timeout,
     /// Guest trapped, ran out of memory, or violated mailbox bounds (HTTP 500).
     Trap,
+}
+
+impl DispatchError {
+    /// True if the guest was never invoked and remains clean/reusable.
+    #[inline]
+    fn guest_is_clean(self) -> bool {
+        matches!(
+            self,
+            Self::UriTooLong | Self::HeadersTooLarge | Self::PayloadTooLarge
+        )
+    }
 }
 
 /// One instantiated Mailbox v2 guest bound to a single worker thread.
@@ -303,20 +353,30 @@ impl WorkerGuest {
         let h_off = t_off + self.target_cap;
         let b_off = h_off + self.req_headers_cap;
 
+        if target.len() > self.target_cap {
+            return Err(DispatchError::UriTooLong);
+        }
+        if body.len() > self.req_body_cap {
+            return Err(DispatchError::PayloadTooLarge);
+        }
+        let mut total_hdr_bytes = 0usize;
+        for &(k, v) in headers {
+            total_hdr_bytes = total_hdr_bytes.saturating_add(k.len() + 1 + v.len() + 1);
+            if total_hdr_bytes > self.req_headers_cap {
+                return Err(DispatchError::HeadersTooLarge);
+            }
+        }
+
         if self.epoch_enabled {
             self.store.set_epoch_deadline(epoch_ticks);
         }
 
         let data = self.memory.data_mut(&mut self.store);
-        let t_len = target.len().min(self.target_cap);
-        data[t_off..t_off + t_len].copy_from_slice(&target[..t_len]);
+        let t_len = target.len();
+        data[t_off..t_off + t_len].copy_from_slice(target);
 
         let mut h_pos = 0usize;
         for &(k, v) in headers {
-            let need = k.len() + 1 + v.len() + 1;
-            if h_pos + need > self.req_headers_cap {
-                break;
-            }
             for &b in k.as_bytes() {
                 data[h_off + h_pos] = b.to_ascii_lowercase();
                 h_pos += 1;
@@ -329,9 +389,9 @@ impl WorkerGuest {
             h_pos += 1;
         }
 
-        let b_len = body.len().min(self.req_body_cap);
+        let b_len = body.len();
         if b_len > 0 {
-            data[b_off..b_off + b_len].copy_from_slice(&body[..b_len]);
+            data[b_off..b_off + b_len].copy_from_slice(body);
         }
 
         data[base + OFF_METHOD..base + OFF_METHOD + 4].copy_from_slice(&method.to_le_bytes());
@@ -441,8 +501,8 @@ impl WorkerPool {
     }
 
     #[inline]
-    fn needs_epoch_engine(&self, target: &[u8]) -> bool {
-        if self.epoch_engine.is_none() {
+    fn matches_epoch_path(&self, target: &[u8]) -> bool {
+        if self.epoch_paths.is_empty() {
             return false;
         }
         let Ok(path) = std::str::from_utf8(target) else {
@@ -466,8 +526,9 @@ impl WorkerPool {
         body: &[u8],
         out: &mut Vec<u8>,
     ) -> std::result::Result<(), DispatchError> {
-        let use_epoch = self.needs_epoch_engine(target);
-        let (engine, idle) = if use_epoch {
+        let path_matched = self.matches_epoch_path(target);
+        let use_epoch_engine = self.epoch_engine.is_some() && path_matched;
+        let (engine, idle) = if use_epoch_engine {
             (
                 self.epoch_engine
                     .as_ref()
@@ -478,6 +539,16 @@ impl WorkerPool {
             (&self.primary_engine, &mut self.primary_idle)
         };
 
+        // In single-engine .cwasm + --epoch-path mode, `primary_engine` has epoch_enabled == true
+        // and `epoch_paths` is non-empty: apply the configured deadline to matched paths and an
+        // effectively unbounded deadline to non-matched paths.
+        let req_epoch_ticks =
+            if !self.epoch_paths.is_empty() && self.epoch_engine.is_none() && !path_matched {
+                u64::MAX / 2
+            } else {
+                self.epoch_ticks
+            };
+
         if idle.is_empty() {
             let fresh = WorkerGuest::new(engine, &self.envs, self.max_memory_mib, self.epoch_ticks)
                 .map_err(|_| DispatchError::Trap)?;
@@ -485,7 +556,7 @@ impl WorkerPool {
         }
 
         let guest = idle.last_mut().expect("non-empty idle pool");
-        let res = guest.dispatch(method, target, headers, body, self.epoch_ticks, out);
+        let res = guest.dispatch(method, target, headers, body, req_epoch_ticks, out);
         match res {
             Ok(()) => {
                 if (self.max_reuse != 0 && guest.requests_served >= self.max_reuse)
@@ -496,8 +567,10 @@ impl WorkerPool {
                 Ok(())
             }
             Err(err) => {
-                // Trapped or timed-out instance is dropped immediately; next request gets a fresh one.
-                let _ = idle.pop();
+                // Only drop the guest if it actually executed and trapped/timed out.
+                if !err.guest_is_clean() {
+                    let _ = idle.pop();
+                }
                 Err(err)
             }
         }
@@ -593,5 +666,40 @@ mod tests {
 
         format_http_response(0, 204, b"", b"", &mut out);
         assert_eq!(out, b"HTTP/1.1 204 No Content\r\n\r\n");
+    }
+
+    #[test]
+    fn cwasm_loads_with_epoch_path_using_single_engine() {
+        // Minimal valid core Wasm module header (version 1, empty sections).
+        let minimal_wasm = b"\0asm\x01\0\0\0";
+        let mut wcfg = Config::new();
+        wcfg.cranelift_opt_level(OptLevel::Speed);
+        wcfg.wasm_simd(true);
+        wcfg.wasm_relaxed_simd(true);
+        wcfg.epoch_interruption(true);
+        let engine = Engine::new(&wcfg).unwrap();
+        let cwasm_bytes = engine.precompile_module(minimal_wasm).unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "laravel-ultra-cwasm-test-{}.cwasm",
+            std::process::id()
+        ));
+        std::fs::write(&path, &cwasm_bytes).unwrap();
+
+        let cfg = UltraConfig::from_args([
+            "--epoch-path".into(),
+            "/api".into(),
+            "--no-pooling".into(),
+            path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        let engines = EngineSet::load(&cfg).expect("cwasm + --epoch-path should load");
+        assert!(engines.primary.epoch_enabled);
+        assert!(engines.epoch_only.is_none());
+        assert_eq!(engines.epoch_paths, vec!["/api"]);
+
+        drop(engines);
+        let _ = std::fs::remove_file(&path);
     }
 }

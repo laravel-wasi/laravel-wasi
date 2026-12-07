@@ -20,6 +20,122 @@ pub(crate) struct HttpTimeouts {
     pub(crate) max_body_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedState {
+    SizeLine,
+    Data(usize),
+    DataCrlf,
+    Trailers,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkedStep {
+    Complete { consumed: usize },
+    Incomplete,
+    TooLarge,
+    Invalid,
+}
+
+/// Incremental O(N) HTTP/1.1 `Transfer-Encoding: chunked` decoder.
+///
+/// Advances `cursor` strictly forward across reads so large chunked uploads are never re-decoded
+/// from the beginning on each socket read.
+pub(crate) struct ChunkedDecoder {
+    state: ChunkedState,
+    cursor: usize,
+    max_body: usize,
+    pub(crate) body: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    pub(crate) fn new(max_body: usize) -> Self {
+        Self {
+            state: ChunkedState::SizeLine,
+            cursor: 0,
+            max_body,
+            body: Vec::new(),
+        }
+    }
+
+    pub(crate) fn advance(&mut self, buf: &[u8]) -> ChunkedStep {
+        loop {
+            match self.state {
+                ChunkedState::SizeLine => {
+                    let Some(rel) = buf[self.cursor..].windows(2).position(|w| w == b"\r\n") else {
+                        return ChunkedStep::Incomplete;
+                    };
+                    let line = &buf[self.cursor..self.cursor + rel];
+                    let size_bytes = match line.iter().position(|&b| b == b';') {
+                        Some(semi) => &line[..semi],
+                        None => line,
+                    };
+                    let Ok(size_str) = std::str::from_utf8(size_bytes) else {
+                        return ChunkedStep::Invalid;
+                    };
+                    let Ok(chunk_len) = usize::from_str_radix(size_str.trim(), 16) else {
+                        return ChunkedStep::Invalid;
+                    };
+                    self.cursor += rel + 2;
+                    if chunk_len == 0 {
+                        self.state = ChunkedState::Trailers;
+                    } else if self.body.len().saturating_add(chunk_len) > self.max_body {
+                        return ChunkedStep::TooLarge;
+                    } else {
+                        self.state = ChunkedState::Data(chunk_len);
+                    }
+                }
+                ChunkedState::Data(remaining) => {
+                    let avail = buf.len().saturating_sub(self.cursor);
+                    if avail == 0 {
+                        return ChunkedStep::Incomplete;
+                    }
+                    let take = avail.min(remaining);
+                    self.body
+                        .extend_from_slice(&buf[self.cursor..self.cursor + take]);
+                    self.cursor += take;
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.state = ChunkedState::DataCrlf;
+                    } else {
+                        self.state = ChunkedState::Data(left);
+                        return ChunkedStep::Incomplete;
+                    }
+                }
+                ChunkedState::DataCrlf => {
+                    if buf.len().saturating_sub(self.cursor) < 2 {
+                        return ChunkedStep::Incomplete;
+                    }
+                    if &buf[self.cursor..self.cursor + 2] != b"\r\n" {
+                        return ChunkedStep::Invalid;
+                    }
+                    self.cursor += 2;
+                    self.state = ChunkedState::SizeLine;
+                }
+                ChunkedState::Trailers => {
+                    let Some(t_rel) = buf[self.cursor..].windows(2).position(|w| w == b"\r\n")
+                    else {
+                        return ChunkedStep::Incomplete;
+                    };
+                    self.cursor += t_rel + 2;
+                    if t_rel == 0 {
+                        self.state = ChunkedState::Done;
+                        return ChunkedStep::Complete {
+                            consumed: self.cursor,
+                        };
+                    }
+                }
+                ChunkedState::Done => {
+                    return ChunkedStep::Complete {
+                        consumed: self.cursor,
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum ChunkedParse {
     Complete { consumed: usize, body: Vec<u8> },
@@ -28,50 +144,17 @@ pub(crate) enum ChunkedParse {
     Invalid,
 }
 
+#[cfg(test)]
 pub(crate) fn parse_chunked(buf: &[u8], max_body: usize) -> ChunkedParse {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    loop {
-        let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return ChunkedParse::Incomplete;
-        };
-        let line = &buf[pos..pos + rel];
-        let size_bytes = match line.iter().position(|&b| b == b';') {
-            Some(semi) => &line[..semi],
-            None => line,
-        };
-        let Ok(size_str) = std::str::from_utf8(size_bytes) else {
-            return ChunkedParse::Invalid;
-        };
-        let Ok(chunk_len) = usize::from_str_radix(size_str.trim(), 16) else {
-            return ChunkedParse::Invalid;
-        };
-        pos += rel + 2;
-        if chunk_len == 0 {
-            loop {
-                let Some(t_rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
-                    return ChunkedParse::Incomplete;
-                };
-                pos += t_rel + 2;
-                if t_rel == 0 {
-                    return ChunkedParse::Complete {
-                        consumed: pos,
-                        body: out,
-                    };
-                }
-            }
-        }
-        if out.len().saturating_add(chunk_len) > max_body {
-            return ChunkedParse::TooLarge;
-        }
-        if buf.len() < pos + chunk_len + 2 {
-            return ChunkedParse::Incomplete;
-        }
-        if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
-            return ChunkedParse::Invalid;
-        }
-        out.extend_from_slice(&buf[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+    let mut dec = ChunkedDecoder::new(max_body);
+    match dec.advance(buf) {
+        ChunkedStep::Complete { consumed } => ChunkedParse::Complete {
+            consumed,
+            body: dec.body,
+        },
+        ChunkedStep::Incomplete => ChunkedParse::Incomplete,
+        ChunkedStep::TooLarge => ChunkedParse::TooLarge,
+        ChunkedStep::Invalid => ChunkedParse::Invalid,
     }
 }
 
@@ -123,16 +206,30 @@ enum ReadOutcome {
     Error,
 }
 
+/// Read bytes from `stream` enforcing either a relative idle timeout or an absolute per-request
+/// deadline (`absolute_deadline`).
+///
+/// When `absolute_deadline` is `Some(deadline)`, reading is bounded by that fixed deadline across
+/// all fragments of a request (slow-trickle protection). When `None`, `timeout` is measured from
+/// `last_active_ms` (keep-alive idle timeout).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 async fn read_with_lazy_timeout(
     stream: &mut TcpStream,
     tmp: &mut [u8],
     timeout: Duration,
+    absolute_deadline: Option<u64>,
     clock: &WorkerClock,
     last_active_ms: &mut u64,
     sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
     sleep_deadline_ms: &mut u64,
 ) -> Result<usize, ReadOutcome> {
+    if let Some(deadline) = absolute_deadline {
+        let now = clock.now_ms();
+        if now.wrapping_sub(deadline) < (1u64 << 63) {
+            return Err(ReadOutcome::TimedOut);
+        }
+    }
     if let Ok(n) = stream.try_read(tmp) {
         *last_active_ms = clock.now_ms();
         return Ok(n);
@@ -144,20 +241,20 @@ async fn read_with_lazy_timeout(
     }
 
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-    let desired_deadline = last_active_ms.wrapping_add(timeout_ms);
+    let desired_deadline =
+        absolute_deadline.unwrap_or_else(|| last_active_ms.wrapping_add(timeout_ms));
     if sleep_deadline_ms.wrapping_sub(desired_deadline) < (1u64 << 63)
         && *sleep_deadline_ms != desired_deadline
     {
         let now = clock.now_ms();
-        let elapsed = now.wrapping_sub(*last_active_ms);
-        if elapsed >= timeout_ms {
+        if now.wrapping_sub(desired_deadline) < (1u64 << 63) {
             return Err(ReadOutcome::TimedOut);
         }
-        let remaining = Duration::from_millis((timeout_ms - elapsed).max(50));
+        let rem_ms = desired_deadline.wrapping_sub(now).max(50);
         sleep
             .as_mut()
-            .reset(tokio::time::Instant::now() + remaining);
-        *sleep_deadline_ms = now.wrapping_add(u64::try_from(remaining.as_millis()).unwrap_or(50));
+            .reset(tokio::time::Instant::now() + Duration::from_millis(rem_ms));
+        *sleep_deadline_ms = now.wrapping_add(rem_ms);
     }
 
     loop {
@@ -170,13 +267,16 @@ async fn read_with_lazy_timeout(
             }
             () = &mut *sleep => {
                 let now = clock.now_ms();
-                let elapsed = now.wrapping_sub(*last_active_ms);
-                if elapsed >= timeout_ms {
+                let target_deadline = absolute_deadline
+                    .unwrap_or_else(|| last_active_ms.wrapping_add(timeout_ms));
+                if now.wrapping_sub(target_deadline) < (1u64 << 63) {
                     return Err(ReadOutcome::TimedOut);
                 }
-                let remaining = Duration::from_millis((timeout_ms - elapsed).max(50));
-                sleep.as_mut().reset(tokio::time::Instant::now() + remaining);
-                *sleep_deadline_ms = now.wrapping_add(u64::try_from(remaining.as_millis()).unwrap_or(50));
+                let rem_ms = target_deadline.wrapping_sub(now).max(50);
+                sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_millis(rem_ms));
+                *sleep_deadline_ms = now.wrapping_add(rem_ms);
             }
         }
     }
@@ -208,14 +308,21 @@ pub(crate) async fn handle_conn(
     let timer = tokio::time::sleep(initial_wait);
     tokio::pin!(timer);
 
+    let read_timeout_ms = u64::try_from(timeouts.read.as_millis()).unwrap_or(u64::MAX);
+
     loop {
+        let mut req_deadline_ms: Option<u64> = if !read_buf.is_empty() && !timeouts.read.is_zero() {
+            Some(clock.now_ms().wrapping_add(read_timeout_ms))
+        } else {
+            None
+        };
         let (header_len, method_code, path_range, content_len, is_chunked, keep_alive) = loop {
             if !read_buf.is_empty() {
                 let mut headers = [httparse::EMPTY_HEADER; 64];
                 let mut req = httparse::Request::new(&mut headers);
                 match req.parse(&read_buf) {
                     Ok(httparse::Status::Complete(hlen)) => {
-                        let method_code = match req.method.unwrap_or("GET") {
+                        let method_code = match req.method.unwrap_or("") {
                             "GET" => 0u32,
                             "HEAD" => 1,
                             "POST" => 2,
@@ -223,7 +330,10 @@ pub(crate) async fn handle_conn(
                             "DELETE" => 4,
                             "PATCH" => 5,
                             "OPTIONS" => 6,
-                            _ => 0,
+                            _ => {
+                                send_simple_error(&mut stream, "501 Not Implemented").await;
+                                return;
+                            }
                         };
                         let base_ptr = read_buf.as_ptr() as usize;
                         let path_str = req.path.unwrap_or("/");
@@ -307,6 +417,10 @@ pub(crate) async fn handle_conn(
                             return;
                         }
                     }
+                    Err(httparse::Error::TooManyHeaders) => {
+                        send_simple_error(&mut stream, "431 Request Header Fields Too Large").await;
+                        return;
+                    }
                     Err(_) => {
                         send_simple_error(&mut stream, "400 Bad Request").await;
                         return;
@@ -323,6 +437,7 @@ pub(crate) async fn handle_conn(
                 &mut stream,
                 &mut tmp,
                 wait_timeout,
+                req_deadline_ms,
                 &clock,
                 &mut last_active_ms,
                 &mut timer,
@@ -331,7 +446,12 @@ pub(crate) async fn handle_conn(
             .await
             {
                 Ok(0) => return,
-                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if read_buf.is_empty() && !timeouts.read.is_zero() {
+                        req_deadline_ms = Some(clock.now_ms().wrapping_add(read_timeout_ms));
+                    }
+                    read_buf.extend_from_slice(&tmp[..n]);
+                }
                 Err(ReadOutcome::TimedOut) => {
                     if !read_buf.is_empty() {
                         send_simple_error(&mut stream, "408 Request Timeout").await;
@@ -343,24 +463,26 @@ pub(crate) async fn handle_conn(
         };
 
         let (total_len, decoded_chunked) = if is_chunked {
+            let mut decoder = ChunkedDecoder::new(timeouts.max_body_bytes);
             loop {
-                match parse_chunked(&read_buf[header_len..], timeouts.max_body_bytes) {
-                    ChunkedParse::Complete { consumed, body } => {
-                        break (header_len + consumed, Some(body));
+                match decoder.advance(&read_buf[header_len..]) {
+                    ChunkedStep::Complete { consumed } => {
+                        break (header_len + consumed, Some(decoder.body));
                     }
-                    ChunkedParse::TooLarge => {
+                    ChunkedStep::TooLarge => {
                         send_simple_error(&mut stream, "413 Payload Too Large").await;
                         return;
                     }
-                    ChunkedParse::Invalid => {
+                    ChunkedStep::Invalid => {
                         send_simple_error(&mut stream, "400 Bad Request").await;
                         return;
                     }
-                    ChunkedParse::Incomplete => {
+                    ChunkedStep::Incomplete => {
                         match read_with_lazy_timeout(
                             &mut stream,
                             &mut tmp,
                             timeouts.read,
+                            req_deadline_ms,
                             &clock,
                             &mut last_active_ms,
                             &mut timer,
@@ -398,6 +520,7 @@ pub(crate) async fn handle_conn(
                     &mut stream,
                     &mut tmp,
                     timeouts.read,
+                    req_deadline_ms,
                     &clock,
                     &mut last_active_ms,
                     &mut timer,
@@ -470,6 +593,18 @@ pub(crate) async fn handle_conn(
                         return;
                     }
                 }
+                Err(DispatchError::UriTooLong) => {
+                    send_simple_error(&mut stream, "414 URI Too Long").await;
+                    return;
+                }
+                Err(DispatchError::HeadersTooLarge) => {
+                    send_simple_error(&mut stream, "431 Request Header Fields Too Large").await;
+                    return;
+                }
+                Err(DispatchError::PayloadTooLarge) => {
+                    send_simple_error(&mut stream, "413 Payload Too Large").await;
+                    return;
+                }
                 Err(DispatchError::Timeout) => {
                     send_simple_error(&mut stream, "504 Gateway Timeout").await;
                     return;
@@ -505,6 +640,28 @@ mod tests {
         let (consumed, body) = complete(wire, 1024);
         assert_eq!(body, b"Wikipedia");
         assert_eq!(&wire[consumed..], b"GET / HTTP/1.1\r\n");
+    }
+
+    #[test]
+    fn chunked_decoder_advances_incrementally_one_byte_at_a_time() {
+        let wire = b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-Tr: 1\r\n\r\nNEXT";
+        let mut dec = ChunkedDecoder::new(1024);
+        let mut buf = Vec::new();
+        let mut finished_at = None;
+        for (i, &b) in wire.iter().enumerate() {
+            buf.push(b);
+            match dec.advance(&buf) {
+                ChunkedStep::Complete { consumed } => {
+                    finished_at = Some((i, consumed));
+                    break;
+                }
+                ChunkedStep::Incomplete => {}
+                other => panic!("unexpected step at byte {i}: {other:?}"),
+            }
+        }
+        let (_, consumed) = finished_at.expect("decoder should finish");
+        assert_eq!(dec.body, b"Wikipedia");
+        assert_eq!(&wire[consumed..], b"NEXT");
     }
 
     #[test]

@@ -40,15 +40,36 @@ ENDPOINTS=(
 )
 
 TMPCSV="$(mktemp)"
-trap 'rm -f "$TMPCSV"' EXIT
+ACTIVE_PID=""
+ACTIVE_LOG=""
+cleanup() {
+    if [[ -n "$ACTIVE_PID" ]]; then
+        kill "$ACTIVE_PID" 2>/dev/null || true
+        wait "$ACTIVE_PID" 2>/dev/null || true
+        ACTIVE_PID=""
+    fi
+    if [[ -n "$ACTIVE_LOG" ]]; then
+        rm -f "$ACTIVE_LOG"
+        ACTIVE_LOG=""
+    fi
+    rm -f "$TMPCSV"
+}
+trap cleanup EXIT INT TERM
 echo "round,variant,endpoint,rps,p99_ms" > "$TMPCSV"
 
 run_one() {
     local round="$1" variant="$2" bin="$3"
     shift 3
     local extra=("$@")
+    if python3 -c "import socket, sys; s = socket.socket(); res = s.connect_ex(('127.0.0.1', $PORT)); s.close(); sys.exit(0 if res != 0 else 1)"; then
+        :
+    else
+        echo "Port $PORT is already occupied before launching $variant" >&2
+        exit 1
+    fi
     local log
     log="$(mktemp)"
+    ACTIVE_LOG="$log"
     taskset -c "$SRV_CPUS" "$bin" \
         --listen "127.0.0.1:${PORT}" \
         --threads "$CPUS" \
@@ -58,9 +79,15 @@ run_one() {
         "${extra[@]}" \
         "$WASM" >"$log" 2>&1 &
     local pid=$!
+    ACTIVE_PID="$pid"
 
     local ready=0
     for _ in $(seq 1 240); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "Server exited prematurely ($variant):" >&2
+            cat "$log" >&2
+            exit 1
+        fi
         if curl -sf "http://127.0.0.1:${PORT}/api/hello" >/dev/null 2>&1; then
             ready=1
             break
@@ -70,15 +97,13 @@ run_one() {
     if [[ "$ready" -ne 1 ]]; then
         echo "Server failed to start ($variant):" >&2
         cat "$log" >&2
-        kill "$pid" 2>/dev/null || true
-        rm -f "$log"
         exit 1
     fi
 
     for spec in "${ENDPOINTS[@]}"; do
         IFS='|' read -r name method path hdrs body <<< "$spec"
-        local oha_args=(-c "$CONNS" -z 4s --no-tui --output-format json -m "$method")
-        local warm_args=(-c "$CONNS" -z 1s --no-tui -m "$method")
+        local oha_args=(-c "$CONNS" -z 4s -w --no-tui --output-format json -m "$method")
+        local warm_args=(-c "$CONNS" -z 1s -w --no-tui -m "$method")
         if [[ -n "$hdrs" ]]; then
             IFS=';' read -ra hlist <<< "$hdrs"
             for h in "${hlist[@]}"; do
@@ -98,6 +123,9 @@ run_one() {
         parsed="$(python3 -c '
 import json, sys
 d = json.loads(sys.stdin.read())
+errors = d.get("errorDistribution", {})
+if errors:
+    raise SystemExit(f"transport errors: {errors}")
 status = d.get("statusCodeDistribution", {})
 non200 = sum(v for k, v in status.items() if k != "200")
 if non200 > 0 or int(status.get("200", 0)) == 0:
@@ -111,7 +139,9 @@ print(f"{rps:.1f},{p99:.2f}")
 
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    ACTIVE_PID=""
     rm -f "$log"
+    ACTIVE_LOG=""
 }
 
 for r in $(seq 1 "$ROUNDS"); do

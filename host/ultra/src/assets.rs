@@ -34,8 +34,16 @@ impl AssetStore {
                 continue;
             }
             let root = std::fs::canonicalize(&mount.dir)?;
-            let mut visited = HashSet::new();
-            walk(&root, &root, &mount.prefix, cc, &mut visited, &mut files)?;
+            let mut ancestors = HashSet::new();
+            walk(
+                &root,
+                &root,
+                Path::new(""),
+                &mount.prefix,
+                cc,
+                &mut ancestors,
+                &mut files,
+            )?;
         }
         Ok(Self { files })
     }
@@ -90,45 +98,52 @@ fn is_safe_asset_path(path: &str) -> bool {
 fn walk(
     root: &Path,
     dir: &Path,
+    rel_dir: &Path,
     prefix: &str,
     cache_control: &str,
-    visited: &mut HashSet<PathBuf>,
+    ancestors: &mut HashSet<PathBuf>,
     out: &mut HashMap<String, StaticAsset>,
 ) -> Result<()> {
     let canon_dir = match std::fs::canonicalize(dir) {
         Ok(p) if p.starts_with(root) => p,
         _ => return Ok(()),
     };
-    if !visited.insert(canon_dir) {
+    if !ancestors.insert(canon_dir.clone()) {
         return Ok(());
     }
 
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        let name = entry.file_name();
+        let rel_path = rel_dir.join(&name);
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
         };
         if meta.is_dir() {
-            walk(root, &path, prefix, cache_control, visited, out)?;
+            walk(
+                root,
+                &path,
+                &rel_path,
+                prefix,
+                cache_control,
+                ancestors,
+                out,
+            )?;
         } else if meta.is_file() {
             let canon_file = match std::fs::canonicalize(&path) {
                 Ok(p) if p.starts_with(root) => p,
                 _ => continue,
             };
-            let rel = match canon_file.strip_prefix(root) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
             let url = if prefix == "/" {
                 format!("/{rel_str}")
             } else {
                 format!("{prefix}/{rel_str}")
             };
             let body = std::fs::read(&canon_file)?;
-            let ct = content_type_for(&canon_file);
+            let ct = content_type_for(&rel_path);
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\nx-content-type-options: nosniff\r\ncache-control: {cache_control}\r\ncontent-length: {}\r\n\r\n",
                 body.len()
@@ -146,6 +161,7 @@ fn walk(
             );
         }
     }
+    ancestors.remove(&canon_dir);
     Ok(())
 }
 
@@ -178,5 +194,44 @@ mod tests {
         assert!(!is_safe_asset_path("/pkg/%2e%2e/secret"));
         assert!(!is_safe_asset_path("/pkg\\counter.js"));
         assert!(!is_safe_asset_path("/pkg/a\0b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_in_mount_symlink_aliases_and_skips_loops_and_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("laravel-ultra-assets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("public");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(root.join("v1")).unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        std::fs::write(root.join("v1/app.123.js"), b"console.log(1);").unwrap();
+        // In-mount file alias
+        symlink(root.join("v1/app.123.js"), root.join("current.js")).unwrap();
+        // In-mount directory alias
+        symlink(root.join("v1"), root.join("latest")).unwrap();
+        // Symlink loop back to root
+        symlink(&root, root.join("v1/loop")).unwrap();
+        // Escape outside root
+        symlink(&outside, root.join("escape.txt")).unwrap();
+
+        let store = AssetStore::load(
+            &[AssetMount {
+                prefix: "/pkg".into(),
+                dir: root.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+
+        assert!(store.get("/pkg/v1/app.123.js").is_some());
+        assert!(store.get("/pkg/current.js").is_some());
+        assert!(store.get("/pkg/latest/app.123.js").is_some());
+        assert!(store.get("/pkg/escape.txt").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
