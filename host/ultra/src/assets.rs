@@ -26,6 +26,20 @@ pub struct AssetStore {
 const DEFAULT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const SYMLINK_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 
+fn path_contains_symlink(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if std::fs::symlink_metadata(&cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl AssetStore {
     /// Load all configured mounts into memory. Symlinks escaping the mount root and symlink
     /// loops are safely skipped.
@@ -35,6 +49,7 @@ impl AssetStore {
             if !mount.dir.is_dir() {
                 continue;
             }
+            let mount_via_symlink = path_contains_symlink(&mount.dir);
             let root = std::fs::canonicalize(&mount.dir)?;
             let mut ancestors = HashSet::new();
             walk(
@@ -43,7 +58,7 @@ impl AssetStore {
                 Path::new(""),
                 &mount.prefix,
                 cache_control,
-                false,
+                mount_via_symlink,
                 &mut ancestors,
                 &mut files,
             )?;
@@ -267,6 +282,22 @@ mod tests {
         let override_hdr =
             std::str::from_utf8(&override_alias.response[..override_alias.head_len]).unwrap();
         assert!(override_hdr.contains("cache-control: public, max-age=60"));
+
+        // Mounting a symlinked release directory directly must also default to must-revalidate.
+        let release_link = base.join("current-release");
+        symlink(&root, &release_link).unwrap();
+        let symlink_mount = AssetStore::load(
+            &[AssetMount {
+                prefix: "/pkg".into(),
+                dir: release_link.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+        let mounted_file = symlink_mount.get("/pkg/v1/app.123.js").unwrap();
+        let mounted_hdr =
+            std::str::from_utf8(&mounted_file.response[..mounted_file.head_len]).unwrap();
+        assert!(mounted_hdr.contains(SYMLINK_CACHE_CONTROL));
 
         let _ = std::fs::remove_dir_all(&base);
     }
