@@ -16,11 +16,13 @@
 
 mod assets;
 mod config;
+mod h2;
 mod http;
 mod imports;
 mod k8s;
 mod pool;
 mod tenant;
+mod tls;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,6 +32,7 @@ use std::sync::{Arc, mpsc};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use wasmtime::Result;
 
 pub use crate::config::{AssetMount, EpochMode, UltraConfig};
@@ -38,7 +41,9 @@ pub use crate::pool::precompile_module;
 pub use crate::tenant::TenantConfig;
 
 use crate::assets::AssetStore;
-use crate::http::{HttpTimeouts, TenantSlot, WorkerClock, WorkerRouter, handle_conn};
+use crate::http::{
+    HttpTimeouts, TenantSlot, WorkerClock, WorkerRouter, handle_conn, handle_conn_tls,
+};
 use crate::k8s::{AccessLogger, serve_admin_listener, wait_for_shutdown_signal};
 use crate::pool::{CompiledEngine, EngineSet, WorkerPool};
 
@@ -153,6 +158,9 @@ pub fn run(config: UltraConfig) -> Result<()> {
         max_body_bytes: config.max_body_bytes,
     };
 
+    // Load optional TLS acceptor before spawning workers so invalid cert/key pairs fail fast.
+    let tls_acceptor = tls::from_paths(config.tls_cert.as_deref(), config.tls_key.as_deref())?;
+
     // Bind the optional admin listener synchronously before spawning workers so port conflicts
     // fail fast instead of leaving HTTP workers running without probes.
     let std_admin_listener = if let Some(addr) = config.admin_addr {
@@ -195,6 +203,7 @@ pub fn run(config: UltraConfig) -> Result<()> {
         let tenant_bundles = tenant_bundles.clone();
         let state = Arc::clone(&state);
         let access_log = access_log.clone();
+        let tls_acceptor = tls_acceptor.clone();
         let tx = ready_tx.clone();
 
         let handle = std::thread::Builder::new()
@@ -266,6 +275,10 @@ pub fn run(config: UltraConfig) -> Result<()> {
                         };
 
                         let clock = WorkerClock::spawn();
+                        let h2_tracker = Rc::new(h2::ConnTracker::new());
+                        let tls_handshakes = tls_acceptor
+                            .as_ref()
+                            .map(|_| Arc::new(Semaphore::new(tls::MAX_CONCURRENT_HANDSHAKES)));
                         let listener = bind_reuseport(cfg.listen)?;
                         let _ = tx.send(Ok(()));
 
@@ -279,15 +292,72 @@ pub fn run(config: UltraConfig) -> Result<()> {
                                     let clock = clock.clone_handle();
                                     let conn_state = Arc::clone(&state);
                                     let conn_log = access_log.clone();
-                                    tokio::task::spawn_local(handle_conn(
-                                        stream, router, timeouts, clock, conn_state, conn_log,
-                                    ));
+                                    if let Some(ref acceptor) = tls_acceptor {
+                                        let acceptor = acceptor.clone();
+                                        let hs_slots = Arc::clone(
+                                            tls_handshakes.as_ref().expect("semaphore initialized"),
+                                        );
+                                        let tracker = Rc::clone(&h2_tracker);
+                                        let shutdown_timeout = cfg.shutdown_timeout;
+                                        let _ = stream.set_nodelay(true);
+                                        tokio::task::spawn_local(async move {
+                                            let Ok(_permit) = hs_slots.try_acquire_owned() else {
+                                                drop(stream);
+                                                return;
+                                            };
+                                            let hs_timeout = tls::handshake_timeout(timeouts.read);
+                                            let hs_res = tokio::select! {
+                                                biased;
+                                                () = conn_state.notified_shutdown() => return,
+                                                res = tokio::time::timeout(
+                                                    hs_timeout,
+                                                    acceptor.accept(stream),
+                                                ) => res,
+                                            };
+                                            let Ok(Ok(tls_stream)) = hs_res else {
+                                                return;
+                                            };
+                                            drop(_permit);
+                                            let is_h2 = tls_stream.get_ref().1.alpn_protocol()
+                                                == Some(b"h2".as_slice());
+                                            if is_h2 {
+                                                Box::pin(h2::serve_connection(
+                                                    tls_stream,
+                                                    router,
+                                                    timeouts,
+                                                    conn_state,
+                                                    conn_log,
+                                                    shutdown_timeout,
+                                                    tracker,
+                                                ))
+                                                .await;
+                                            } else {
+                                                Box::pin(handle_conn_tls(
+                                                    tls_stream,
+                                                    router,
+                                                    timeouts,
+                                                    clock,
+                                                    conn_state,
+                                                    conn_log,
+                                                ))
+                                                .await;
+                                            }
+                                        });
+                                    } else {
+                                        tokio::task::spawn_local(handle_conn(
+                                            stream, router, timeouts, clock, conn_state, conn_log,
+                                        ));
+                                    }
                                 }
                             }
                         }
 
-                        // Drain in-flight requests on this worker up to the shared shutdown deadline.
+                        // Drain in-flight requests and active HTTP/2 connections up to the shared
+                        // shutdown deadline.
                         let _ = state.wait_drained(cfg.shutdown_timeout).await;
+                        let h2_deadline = tokio::time::Instant::now()
+                            + state.remaining_drain(cfg.shutdown_timeout);
+                        h2_tracker.wait_closed(h2_deadline).await;
                         Ok(())
                     }))
                 };
