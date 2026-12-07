@@ -231,7 +231,7 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
             return 0;
         }
     };
-    let uri = if is_tls {
+    let uri = if is_tls && target_bytes != b"*" {
         let mut parts = parsed_uri.clone().into_parts();
         if parts.authority.is_none()
             && let Some(host) = headers
