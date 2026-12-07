@@ -1,15 +1,36 @@
 //! Zero-copy HTTP/1.1 keep-alive connection loop with fast-path sync read/write bypass.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::assets::AssetStore;
+use crate::k8s::{AccessLogger, RuntimeState, extract_traceparent, format_json_access_log};
 use crate::pool::{DispatchError, WorkerPool};
+use crate::tenant::extract_host;
+
+/// Per-tenant thread-local pool + shared asset store.
+pub(crate) struct TenantSlot {
+    pub(crate) pool: Rc<RefCell<WorkerPool>>,
+    pub(crate) assets: Arc<AssetStore>,
+}
+
+/// Request router: single-tenant fast path (zero `Host` parsing) or multi-tenant `Host` map.
+pub(crate) enum WorkerRouter {
+    Single {
+        pool: Rc<RefCell<WorkerPool>>,
+        assets: Arc<AssetStore>,
+    },
+    Multi {
+        tenants: HashMap<String, TenantSlot>,
+        default: Option<TenantSlot>,
+    },
+}
 
 const MAX_REQ_HEADER_BYTES: usize = 64 * 1024;
 
@@ -334,10 +355,11 @@ async fn read_with_lazy_timeout(
 
 pub(crate) async fn handle_conn(
     mut stream: TcpStream,
-    pool: Rc<RefCell<WorkerPool>>,
-    assets: Arc<AssetStore>,
+    router: Rc<WorkerRouter>,
     timeouts: HttpTimeouts,
     clock: WorkerClock,
+    state: Arc<RuntimeState>,
+    access_log: Option<AccessLogger>,
 ) {
     let _ = stream.set_nodelay(true);
     let mut read_buf = Vec::<u8>::with_capacity(8192);
@@ -357,8 +379,12 @@ pub(crate) async fn handle_conn(
         last_active_ms.wrapping_add(u64::try_from(initial_wait.as_millis()).unwrap_or(u64::MAX));
     let timer = tokio::time::sleep(initial_wait);
     tokio::pin!(timer);
+    let observe = state.tracks_metrics() || access_log.is_some();
 
     loop {
+        if state.is_draining() && read_buf.is_empty() {
+            return;
+        }
         let mut req_deadline: Option<tokio::time::Instant> = None;
         let (header_len, method_code, path_range, content_len, is_chunked, keep_alive) = loop {
             if !read_buf.is_empty() {
@@ -509,6 +535,10 @@ pub(crate) async fn handle_conn(
             }
         };
 
+        // Count the request as in-flight as soon as headers are parsed so SIGTERM drain waits
+        // for in-progress request body uploads instead of dropping them mid-transfer.
+        let _in_flight = state.track_in_flight();
+
         let (total_len, decoded_chunked) = if is_chunked {
             let mut decoder = ChunkedDecoder::new(timeouts.max_body_bytes);
             loop {
@@ -593,15 +623,78 @@ pub(crate) async fn handle_conn(
             (total_len, None)
         };
 
+        let req_start = observe.then(Instant::now);
+        let method_bytes: &[u8] = match method_code {
+            0 => b"GET",
+            1 => b"HEAD",
+            2 => b"POST",
+            3 => b"PUT",
+            4 => b"DELETE",
+            5 => b"PATCH",
+            6 => b"OPTIONS",
+            _ => b"UNKNOWN",
+        };
         let target = &read_buf[path_range.clone()];
-        let served_static = if (method_code == 0 || method_code == 1) && !assets.is_empty() {
+        let record_and_log = |status: u16, tenant: Option<&str>| {
+            if observe {
+                let elapsed = req_start.map(|s| s.elapsed());
+                state.record_completed(status, elapsed);
+                if let Some(logger) = access_log.as_ref() {
+                    let tp = extract_traceparent(&read_buf[..header_len]);
+                    logger.try_log(format_json_access_log(
+                        method_bytes,
+                        target,
+                        status,
+                        elapsed.unwrap_or_default(),
+                        tp,
+                        tenant,
+                    ));
+                }
+            }
+        };
+
+        let (slot_pool, slot_assets, tenant_label): (
+            &Rc<RefCell<WorkerPool>>,
+            &Arc<AssetStore>,
+            Option<String>,
+        ) = match router.as_ref() {
+            WorkerRouter::Single { pool, assets } => (pool, assets, None),
+            WorkerRouter::Multi { tenants, default } => {
+                let host = match extract_host(&read_buf[..header_len]) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        send_simple_error(&mut stream, "400 Bad Request").await;
+                        record_and_log(400, None);
+                        return;
+                    }
+                };
+                if let Some(slot) = tenants.get(&host) {
+                    (&slot.pool, &slot.assets, Some(host))
+                } else if let Some(slot) = default.as_ref() {
+                    (&slot.pool, &slot.assets, Some(host))
+                } else {
+                    send_simple_error(&mut stream, "404 Not Found").await;
+                    record_and_log(404, Some(host.as_str()));
+                    return;
+                }
+            }
+        };
+
+        let mut response_status: u16 = 200;
+        let served_static = if (method_code == 0 || method_code == 1) && !slot_assets.is_empty() {
             if let Ok(path_str) = std::str::from_utf8(target)
-                && let Some(asset) = assets.get(path_str)
+                && let Some(asset) = slot_assets.get(path_str)
             {
                 let header_iter = hdr_ranges
                     .iter()
                     .map(|(kr, vr)| (&read_buf[kr.clone()], &read_buf[vr.clone()]));
                 let slice = asset.select_response(method_code == 1, header_iter);
+                if observe && slice.len() >= 12 {
+                    response_status = std::str::from_utf8(&slice[9..12])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(200);
+                }
                 if !write_all_with_timeout(
                     &mut stream,
                     slice,
@@ -638,7 +731,7 @@ pub(crate) async fn handle_conn(
                 None => &read_buf[header_len..total_len],
             };
             let dispatch_res = {
-                let mut p = pool.borrow_mut();
+                let mut p = slot_pool.borrow_mut();
                 p.dispatch(
                     method_code,
                     target,
@@ -648,7 +741,8 @@ pub(crate) async fn handle_conn(
                 )
             };
             match dispatch_res {
-                Ok(()) => {
+                Ok(status) => {
+                    response_status = status;
                     if !write_all_with_timeout(
                         &mut stream,
                         &write_buf,
@@ -663,29 +757,36 @@ pub(crate) async fn handle_conn(
                 }
                 Err(DispatchError::UriTooLong) => {
                     send_simple_error(&mut stream, "414 URI Too Long").await;
+                    record_and_log(414, tenant_label.as_deref());
                     return;
                 }
                 Err(DispatchError::HeadersTooLarge) => {
                     send_simple_error(&mut stream, "431 Request Header Fields Too Large").await;
+                    record_and_log(431, tenant_label.as_deref());
                     return;
                 }
                 Err(DispatchError::PayloadTooLarge) => {
                     send_simple_error(&mut stream, "413 Payload Too Large").await;
+                    record_and_log(413, tenant_label.as_deref());
                     return;
                 }
                 Err(DispatchError::Timeout) => {
                     send_simple_error(&mut stream, "504 Gateway Timeout").await;
+                    record_and_log(504, tenant_label.as_deref());
                     return;
                 }
                 Err(DispatchError::Trap) => {
                     send_simple_error(&mut stream, "500 Internal Server Error").await;
+                    record_and_log(500, tenant_label.as_deref());
                     return;
                 }
             }
         }
 
+        record_and_log(response_status, tenant_label.as_deref());
+
         read_buf.drain(..total_len);
-        if !keep_alive {
+        if !keep_alive || state.is_draining() {
             return;
         }
         // Release oversized per-connection read buffers after large uploads so
