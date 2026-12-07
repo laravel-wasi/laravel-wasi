@@ -7,6 +7,9 @@ use std::time::Duration;
 use wasmtime::error::Context as _;
 use wasmtime::{Result, bail};
 
+use crate::k8s::{LogFormat, detect_threads};
+use crate::tenant::{TenantConfig, parse_tenant_spec};
+
 /// Static asset mount: serves files from `dir` under URL `prefix` (e.g. `"/pkg"` or `"/"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetMount {
@@ -49,6 +52,12 @@ pub struct UltraConfig {
     pub read_timeout: Duration,
     /// Close keep-alive connections idle longer than this (`Duration::ZERO` disables).
     pub idle_timeout: Duration,
+    /// Graceful drain deadline after `SIGTERM`/`SIGINT`.
+    pub shutdown_timeout: Duration,
+    /// Optional Kubernetes admin listener (`--admin-addr`) for `/healthz`, `/livez`, `/readyz`, `/metrics`.
+    pub admin_addr: Option<SocketAddr>,
+    /// Optional structured access-log format (`--log-format off|json`).
+    pub log_format: LogFormat,
     /// Static asset directories mounted into RAM at startup.
     pub assets: Vec<AssetMount>,
     /// Optional `Cache-Control` header value for mounted static assets.
@@ -59,8 +68,15 @@ pub struct UltraConfig {
     pub pooling: bool,
     /// Guest environment variables (`K=V`).
     pub envs: Vec<(String, String)>,
-    /// Path to the guest `.wasm` (core or component) or AOT `.cwasm` file.
-    pub module_path: PathBuf,
+    /// Path to the default guest `.wasm` (core or component) or AOT `.cwasm` file.
+    /// Optional when at least one `--tenant` is configured.
+    pub module_path: Option<PathBuf>,
+    /// Multi-tenant `Host`-routed modules (`--tenant`).
+    pub tenants: Vec<TenantConfig>,
+    /// If set, precompile `module_path` to this `.cwasm` path and exit without starting the server.
+    pub precompile: Option<PathBuf>,
+    /// Optional target triple for `--precompile` cross-compilation (e.g. `x86_64-unknown-linux-gnu`).
+    pub target: Option<String>,
 }
 
 impl UltraConfig {
@@ -71,17 +87,15 @@ impl UltraConfig {
     {
         let mut listen: SocketAddr = env_parse("LARAVEL_ULTRA_ADDR")?
             .unwrap_or_else(|| "127.0.0.1:18180".parse().expect("valid default addr"));
-        let mut threads: usize = env_parse("LARAVEL_ULTRA_THREADS")?
-            .or_else(|| {
-                std::env::var("TOKIO_WORKER_THREADS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-            })
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            });
+        let mut threads: usize = match std::env::var("LARAVEL_ULTRA_THREADS") {
+            Ok(v) if !v.is_empty() && !v.eq_ignore_ascii_case("auto") => v
+                .parse()
+                .map_err(|e| wasmtime::format_err!("invalid LARAVEL_ULTRA_THREADS=`{v}`: {e}"))?,
+            _ => std::env::var("TOKIO_WORKER_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(detect_threads),
+        };
         let mut instances_per_thread: usize =
             env_parse("LARAVEL_ULTRA_INSTANCES_PER_THREAD")?.unwrap_or(16);
         let mut max_instance_reuse_count: u64 =
@@ -95,6 +109,15 @@ impl UltraConfig {
             env_parse("LARAVEL_ULTRA_READ_TIMEOUT_MS")?.unwrap_or(10_000);
         let mut idle_timeout_ms: u64 =
             env_parse("LARAVEL_ULTRA_IDLE_TIMEOUT_MS")?.unwrap_or(60_000);
+        let mut shutdown_timeout_ms: u64 =
+            env_parse("LARAVEL_ULTRA_SHUTDOWN_TIMEOUT_MS")?.unwrap_or(15_000);
+        let mut admin_addr: Option<SocketAddr> = env_parse("LARAVEL_ULTRA_ADMIN_ADDR")?;
+        let mut log_format = match std::env::var("LARAVEL_ULTRA_LOG_FORMAT") {
+            Ok(v) if v.eq_ignore_ascii_case("json") => LogFormat::Json,
+            Ok(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => LogFormat::Off,
+            Ok(v) => bail!("invalid LARAVEL_ULTRA_LOG_FORMAT=`{v}` (expected `off` or `json`)"),
+            Err(_) => LogFormat::Off,
+        };
         let mut assets: Vec<AssetMount> = Vec::new();
         let mut assets_cache_control: Option<String> =
             std::env::var("LARAVEL_ULTRA_ASSETS_CACHE_CONTROL").ok();
@@ -106,6 +129,9 @@ impl UltraConfig {
             .ok()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let mut tenants: Vec<TenantConfig> = Vec::new();
+        let mut precompile: Option<PathBuf> = None;
+        let mut target: Option<String> = None;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -114,7 +140,12 @@ impl UltraConfig {
                     listen = iter.next().context("--listen/--addr")?.parse()?;
                 }
                 "--threads" => {
-                    threads = iter.next().context("--threads")?.parse()?;
+                    let val = iter.next().context("--threads")?;
+                    threads = if val.eq_ignore_ascii_case("auto") {
+                        detect_threads()
+                    } else {
+                        val.parse()?
+                    };
                 }
                 "--instances-per-thread" => {
                     instances_per_thread =
@@ -139,6 +170,36 @@ impl UltraConfig {
                 }
                 "--idle-timeout-ms" => {
                     idle_timeout_ms = iter.next().context("--idle-timeout-ms")?.parse()?;
+                }
+                "--shutdown-timeout-ms" => {
+                    shutdown_timeout_ms = iter.next().context("--shutdown-timeout-ms")?.parse()?;
+                }
+                "--admin-addr" => {
+                    admin_addr = Some(iter.next().context("--admin-addr")?.parse()?);
+                }
+                "--log-format" => {
+                    let val = iter.next().context("--log-format")?;
+                    log_format = if val.eq_ignore_ascii_case("json") {
+                        LogFormat::Json
+                    } else if val.eq_ignore_ascii_case("off") {
+                        LogFormat::Off
+                    } else {
+                        bail!("--log-format expects `off` or `json`, got `{val}`");
+                    };
+                }
+                "--tenant" => {
+                    let spec = iter.next().context("--tenant")?;
+                    let tenant = parse_tenant_spec(&spec)?;
+                    if tenants.iter().any(|existing| existing.host == tenant.host) {
+                        bail!("duplicate --tenant host `{}`", tenant.host);
+                    }
+                    tenants.push(tenant);
+                }
+                "--precompile" => {
+                    precompile = Some(PathBuf::from(iter.next().context("--precompile")?));
+                }
+                "--target" => {
+                    target = Some(iter.next().context("--target")?);
                 }
                 "--assets-dir" => {
                     let dir = PathBuf::from(iter.next().context("--assets-dir")?);
@@ -194,8 +255,15 @@ impl UltraConfig {
             bail!("--no-epoch cannot be combined with --epoch-path");
         }
 
-        let module_path =
-            module_path.context("usage: laravel-wasi-server [options] <module.wasm|.cwasm>")?;
+        if target.is_some() && precompile.is_none() {
+            bail!("--target can only be used with --precompile");
+        }
+        if precompile.is_some() && module_path.is_none() {
+            bail!("--precompile requires an input <module.wasm>");
+        }
+        if module_path.is_none() && tenants.is_empty() {
+            bail!("usage: laravel-wasi-server [options] <module.wasm|.cwasm> (or --tenant ...)");
+        }
 
         let epoch_mode = if no_epoch {
             EpochMode::Disabled
@@ -215,12 +283,18 @@ impl UltraConfig {
             request_timeout: Duration::from_millis(timeout_ms),
             read_timeout: Duration::from_millis(read_timeout_ms),
             idle_timeout: Duration::from_millis(idle_timeout_ms),
+            shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
+            admin_addr,
+            log_format,
             assets,
             assets_cache_control,
             epoch_mode,
             pooling,
             envs,
             module_path,
+            tenants,
+            precompile,
+            target,
         })
     }
 }
@@ -301,5 +375,61 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("--no-epoch"));
+    }
+
+    #[test]
+    fn parses_k8s_aot_observability_and_tenant_flags() {
+        let cfg = UltraConfig::from_args([
+            "--threads".into(),
+            "auto".into(),
+            "--admin-addr".into(),
+            "127.0.0.1:9090".into(),
+            "--shutdown-timeout-ms".into(),
+            "5000".into(),
+            "--log-format".into(),
+            "json".into(),
+            "--tenant".into(),
+            "a.local=/srv/a.wasm,max-memory-mib=64,instances=4".into(),
+            "--tenant".into(),
+            "b.local=/srv/b.wasm".into(),
+        ])
+        .expect("k8s config parses");
+        assert!(cfg.threads >= 1);
+        assert_eq!(cfg.admin_addr, Some("127.0.0.1:9090".parse().unwrap()));
+        assert_eq!(cfg.shutdown_timeout, Duration::from_millis(5000));
+        assert_eq!(cfg.log_format, LogFormat::Json);
+        assert!(cfg.module_path.is_none());
+        assert_eq!(cfg.tenants.len(), 2);
+        assert_eq!(cfg.tenants[0].host, "a.local");
+        assert_eq!(cfg.tenants[0].max_memory_mib, Some(64));
+
+        let aot = UltraConfig::from_args([
+            "--precompile".into(),
+            "out.cwasm".into(),
+            "--target".into(),
+            "x86_64-unknown-linux-gnu".into(),
+            "app.wasm".into(),
+        ])
+        .expect("precompile config parses");
+        assert_eq!(aot.precompile, Some(PathBuf::from("out.cwasm")));
+        assert_eq!(aot.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+
+        assert!(
+            UltraConfig::from_args([
+                "--target".into(),
+                "x86_64-unknown-linux-gnu".into(),
+                "app.wasm".into()
+            ])
+            .is_err()
+        );
+        assert!(
+            UltraConfig::from_args([
+                "--tenant".into(),
+                "a.local=/a.wasm".into(),
+                "--tenant".into(),
+                "A.LOCAL=/b.wasm".into(),
+            ])
+            .is_err()
+        );
     }
 }

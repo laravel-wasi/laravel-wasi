@@ -41,12 +41,72 @@ pub(crate) struct CompiledEngine {
     pub(crate) epoch_enabled: bool,
 }
 
+fn extract_core_module(raw: Vec<u8>) -> Result<Vec<u8>> {
+    if raw.starts_with(b"\0asm\x0d\0\x01\0") {
+        let mut core_range = None;
+        for payload in wasmparser::Parser::new(0).parse_all(&raw) {
+            if let Ok(wasmparser::Payload::ModuleSection {
+                unchecked_range, ..
+            }) = payload
+            {
+                core_range = Some(unchecked_range);
+                break;
+            }
+        }
+        let range = core_range.context("component contained no core module")?;
+        let start = usize::try_from(range.start).context("core module start overflow")?;
+        let end = usize::try_from(range.end).context("core module end overflow")?;
+        Ok(raw[start..end].to_vec())
+    } else {
+        Ok(raw)
+    }
+}
+
+/// AOT-compiles `input_path` (core `.wasm` or component `.wasm`) to a native `.cwasm` artifact at
+/// `output_path` using the exact Cranelift/SIMD/epoch flags used at runtime.
+pub fn precompile_module(
+    input_path: &Path,
+    output_path: &Path,
+    target: Option<&str>,
+    epoch_enabled: bool,
+) -> Result<()> {
+    let raw = std::fs::read(input_path)
+        .with_context(|| format!("failed to read {}", input_path.display()))?;
+    let core_bytes = extract_core_module(raw)?;
+
+    let mut wcfg = Config::new();
+    wcfg.cranelift_opt_level(OptLevel::Speed);
+    wcfg.wasm_simd(true);
+    wcfg.wasm_relaxed_simd(true);
+    wcfg.epoch_interruption(epoch_enabled);
+    if let Some(triple) = target {
+        wcfg.target(triple)
+            .with_context(|| format!("invalid --target `{triple}`"))?;
+    }
+
+    let engine = Engine::new(&wcfg)?;
+    let artifact = engine.precompile_module(&core_bytes)?;
+    let tmp = output_path.with_extension("cwasm.tmp");
+    std::fs::write(&tmp, &artifact)
+        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, output_path).with_context(|| {
+        format!(
+            "failed to move {} -> {}",
+            tmp.display(),
+            output_path.display()
+        )
+    })?;
+    Ok(())
+}
+
 impl CompiledEngine {
     fn build(
         core_bytes: Option<&[u8]>,
         cwasm_path: Option<&Path>,
         cfg: &UltraConfig,
         epoch_enabled: bool,
+        max_memory_mib: usize,
+        instances_per_thread: usize,
     ) -> Result<Self> {
         let mut wcfg = Config::new();
         wcfg.cranelift_opt_level(OptLevel::Speed);
@@ -56,9 +116,9 @@ impl CompiledEngine {
 
         if cfg.pooling {
             let total_instances =
-                u32::try_from(cfg.threads.saturating_mul(cfg.instances_per_thread).max(1))
+                u32::try_from(cfg.threads.saturating_mul(instances_per_thread).max(1))
                     .unwrap_or(u32::MAX);
-            let max_memory_bytes = cfg.max_memory_mib.saturating_mul(1024 * 1024);
+            let max_memory_bytes = max_memory_mib.saturating_mul(1024 * 1024);
             let mut pooling = PoolingAllocationConfig::default();
             pooling.total_core_instances(total_instances);
             pooling.total_memories(total_instances);
@@ -109,9 +169,13 @@ pub(crate) struct EngineSet {
 }
 
 impl EngineSet {
-    pub(crate) fn load(cfg: &UltraConfig) -> Result<Self> {
-        let is_cwasm = cfg
-            .module_path
+    pub(crate) fn load_for(
+        module_path: &Path,
+        cfg: &UltraConfig,
+        max_memory_mib: usize,
+        instances_per_thread: usize,
+    ) -> Result<Self> {
+        let is_cwasm = module_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext == "cwasm");
@@ -119,33 +183,24 @@ impl EngineSet {
         let owned_core: Option<Vec<u8>> = if is_cwasm {
             None
         } else {
-            let raw = std::fs::read(&cfg.module_path)?;
-            if raw.starts_with(b"\0asm\x0d\0\x01\0") {
-                let mut core_range = None;
-                for payload in wasmparser::Parser::new(0).parse_all(&raw) {
-                    if let Ok(wasmparser::Payload::ModuleSection {
-                        unchecked_range, ..
-                    }) = payload
-                    {
-                        core_range = Some(unchecked_range);
-                        break;
-                    }
-                }
-                let range = core_range.context("component contained no core module")?;
-                let start = usize::try_from(range.start).context("core module start overflow")?;
-                let end = usize::try_from(range.end).context("core module end overflow")?;
-                Some(raw[start..end].to_vec())
-            } else {
-                Some(raw)
-            }
+            let raw = std::fs::read(module_path)?;
+            Some(extract_core_module(raw)?)
         };
 
-        let cwasm_path = is_cwasm.then_some(cfg.module_path.as_path());
+        let cwasm_path = is_cwasm.then_some(module_path);
         let core_slice = owned_core.as_deref();
 
         let (primary, epoch_only, epoch_paths) = match &cfg.epoch_mode {
             EpochMode::Always => {
-                let eng = CompiledEngine::build(core_slice, cwasm_path, cfg, true).map_err(|e| {
+                let eng = CompiledEngine::build(
+                    core_slice,
+                    cwasm_path,
+                    cfg,
+                    true,
+                    max_memory_mib,
+                    instances_per_thread,
+                )
+                .map_err(|e| {
                     if is_cwasm {
                         e.context(
                             "failed to deserialize .cwasm with epoch interruption enabled; \
@@ -158,37 +213,61 @@ impl EngineSet {
                 (Arc::new(eng), None, Vec::new())
             }
             EpochMode::Disabled => {
-                let eng =
-                    CompiledEngine::build(core_slice, cwasm_path, cfg, false).map_err(|e| {
-                        if is_cwasm {
-                            e.context(
-                                "failed to deserialize .cwasm with --no-epoch; \
-                                 recompile the .cwasm without epoch interruption or omit --no-epoch",
-                            )
-                        } else {
-                            e
-                        }
-                    })?;
+                let eng = CompiledEngine::build(
+                    core_slice,
+                    cwasm_path,
+                    cfg,
+                    false,
+                    max_memory_mib,
+                    instances_per_thread,
+                )
+                .map_err(|e| {
+                    if is_cwasm {
+                        e.context(
+                            "failed to deserialize .cwasm with --no-epoch; \
+                             recompile the .cwasm without epoch interruption or omit --no-epoch",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
                 (Arc::new(eng), None, Vec::new())
             }
             EpochMode::Paths(paths) => {
                 if is_cwasm {
-                    // A single .cwasm artifact bakes in its epoch-interruption setting and cannot
-                    // be deserialized into two oppositely configured engines. Load one epoch-enabled
-                    // engine and enforce per-route deadlines (short deadline on --epoch-path,
-                    // effectively unbounded deadline on other routes).
-                    let guarded = CompiledEngine::build(core_slice, cwasm_path, cfg, true)
-                        .map_err(|e| {
-                            e.context(
-                                "failed to deserialize .cwasm with --epoch-path; \
-                                 .cwasm artifacts used with --epoch-path must be compiled with \
-                                 epoch interruption enabled",
-                            )
-                        })?;
+                    let guarded = CompiledEngine::build(
+                        core_slice,
+                        cwasm_path,
+                        cfg,
+                        true,
+                        max_memory_mib,
+                        instances_per_thread,
+                    )
+                    .map_err(|e| {
+                        e.context(
+                            "failed to deserialize .cwasm with --epoch-path; \
+                             .cwasm artifacts used with --epoch-path must be compiled with \
+                             epoch interruption enabled",
+                        )
+                    })?;
                     (Arc::new(guarded), None, paths.clone())
                 } else {
-                    let fast = Arc::new(CompiledEngine::build(core_slice, None, cfg, false)?);
-                    let guarded = Arc::new(CompiledEngine::build(core_slice, None, cfg, true)?);
+                    let fast = Arc::new(CompiledEngine::build(
+                        core_slice,
+                        None,
+                        cfg,
+                        false,
+                        max_memory_mib,
+                        instances_per_thread,
+                    )?);
+                    let guarded = Arc::new(CompiledEngine::build(
+                        core_slice,
+                        None,
+                        cfg,
+                        true,
+                        max_memory_mib,
+                        instances_per_thread,
+                    )?);
                     (fast, Some(guarded), paths.clone())
                 }
             }
@@ -352,7 +431,7 @@ impl WorkerGuest {
         body: &[u8],
         epoch_ticks: u64,
         out: &mut Vec<u8>,
-    ) -> std::result::Result<(), DispatchError> {
+    ) -> std::result::Result<u16, DispatchError> {
         let base = self.base;
         let t_off = base + OFF_DATA;
         let h_off = t_off + self.target_cap;
@@ -460,7 +539,7 @@ impl WorkerGuest {
 
         // Zero-copy wire formatting straight from Wasm linear memory into the connection buffer.
         format_http_response(method, status, resp_headers, resp_body, out);
-        Ok(())
+        Ok(u16::try_from(status).unwrap_or(500))
     }
 }
 
@@ -479,29 +558,31 @@ pub(crate) struct WorkerPool {
 }
 
 impl WorkerPool {
-    pub(crate) fn new(
+    pub(crate) fn new_with_limits(
         primary_engine: Arc<CompiledEngine>,
         epoch_engine: Option<Arc<CompiledEngine>>,
         epoch_paths: Vec<String>,
         cfg: &UltraConfig,
         epoch_ticks: u64,
+        max_memory_mib: usize,
+        instances_per_thread: usize,
     ) -> Result<Self> {
-        let mut primary_idle = Vec::with_capacity(cfg.instances_per_thread);
+        let mut primary_idle = Vec::with_capacity(instances_per_thread);
         // Pre-warm one instance per worker so the first HTTP request pays zero instantiation cost.
         primary_idle.push(WorkerGuest::new(
             &primary_engine,
             &cfg.envs,
-            cfg.max_memory_mib,
+            max_memory_mib,
             epoch_ticks,
         )?);
 
         let mut epoch_idle = Vec::new();
         if let Some(ref ee) = epoch_engine {
-            epoch_idle.reserve(cfg.instances_per_thread);
+            epoch_idle.reserve(instances_per_thread);
             epoch_idle.push(WorkerGuest::new(
                 ee,
                 &cfg.envs,
-                cfg.max_memory_mib,
+                max_memory_mib,
                 epoch_ticks,
             )?);
         }
@@ -513,9 +594,9 @@ impl WorkerPool {
             epoch_idle,
             epoch_paths,
             envs: cfg.envs.clone(),
-            max_instances: cfg.instances_per_thread,
+            max_instances: instances_per_thread,
             max_reuse: cfg.max_instance_reuse_count,
-            max_memory_mib: cfg.max_memory_mib,
+            max_memory_mib,
             epoch_ticks,
         })
     }
@@ -532,7 +613,7 @@ impl WorkerPool {
         headers: &[(&str, &[u8])],
         body: &[u8],
         out: &mut Vec<u8>,
-    ) -> std::result::Result<(), DispatchError> {
+    ) -> std::result::Result<u16, DispatchError> {
         let path_matched = self.matches_epoch_path(target);
         let use_epoch_engine = self.epoch_engine.is_some() && path_matched;
         let (engine, idle) = if use_epoch_engine {
@@ -565,13 +646,13 @@ impl WorkerPool {
         let guest = idle.last_mut().expect("non-empty idle pool");
         let res = guest.dispatch(method, target, headers, body, req_epoch_ticks, out);
         match res {
-            Ok(()) => {
+            Ok(status) => {
                 if (self.max_reuse != 0 && guest.requests_served >= self.max_reuse)
                     || idle.len() > self.max_instances
                 {
                     let _ = idle.pop();
                 }
-                Ok(())
+                Ok(status)
             }
             Err(err) => {
                 // Only drop the guest if it actually executed and trapped/timed out.
@@ -732,19 +813,16 @@ mod tests {
     fn cwasm_loads_with_epoch_path_using_single_engine() {
         // Minimal valid core Wasm module header (version 1, empty sections).
         let minimal_wasm = b"\0asm\x01\0\0\0";
-        let mut wcfg = Config::new();
-        wcfg.cranelift_opt_level(OptLevel::Speed);
-        wcfg.wasm_simd(true);
-        wcfg.wasm_relaxed_simd(true);
-        wcfg.epoch_interruption(true);
-        let engine = Engine::new(&wcfg).unwrap();
-        let cwasm_bytes = engine.precompile_module(minimal_wasm).unwrap();
-
+        let wasm_path = std::env::temp_dir().join(format!(
+            "laravel-ultra-cwasm-test-{}.wasm",
+            std::process::id()
+        ));
         let path = std::env::temp_dir().join(format!(
             "laravel-ultra-cwasm-test-{}.cwasm",
             std::process::id()
         ));
-        std::fs::write(&path, &cwasm_bytes).unwrap();
+        std::fs::write(&wasm_path, minimal_wasm).unwrap();
+        precompile_module(&wasm_path, &path, None, true).expect("precompile_module should succeed");
 
         let cfg = UltraConfig::from_args([
             "--epoch-path".into(),
@@ -754,12 +832,19 @@ mod tests {
         ])
         .unwrap();
 
-        let engines = EngineSet::load(&cfg).expect("cwasm + --epoch-path should load");
+        let engines = EngineSet::load_for(
+            cfg.module_path.as_deref().unwrap(),
+            &cfg,
+            cfg.max_memory_mib,
+            cfg.instances_per_thread,
+        )
+        .expect("cwasm + --epoch-path should load");
         assert!(engines.primary.epoch_enabled);
         assert!(engines.epoch_only.is_none());
         assert_eq!(engines.epoch_paths, vec!["/api"]);
 
         drop(engines);
+        let _ = std::fs::remove_file(&wasm_path);
         let _ = std::fs::remove_file(&path);
     }
 }

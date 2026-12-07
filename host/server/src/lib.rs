@@ -1,34 +1,46 @@
 //! Production-ready ultra-low-overhead Wasmtime custom host for `laravel-wasi` Mailbox v2 guests.
 //!
 //! Architecture:
-//! - Per-CPU `SO_REUSEPORT` worker threads, each running a `current_thread` Tokio runtime with its
-//!   own thread-local instance pool (zero cross-thread locks on the request hot path).
-//! - Wasmtime 51.0.0 pooling allocator (on by default), per-instance linear memory limits,
-//!   configurable reuse/recycling, and optional path-scoped epoch interruption (`--epoch-path`).
+//! - Per-CPU `SO_REUSEPORT` worker threads (cgroup v2/v1 quota-aware via `--threads auto`), each
+//!   running a `current_thread` Tokio runtime with its own thread-local instance pool (zero
+//!   cross-thread locks on the request hot path).
+//! - Wasmtime 51.0.0 pooling allocator (on by default), AOT `.cwasm` precompilation (`--precompile`
+//!   and `--target`), per-instance linear memory limits, configurable reuse/recycling, and optional
+//!   path-scoped epoch interruption (`--epoch-path`).
 //! - Zero-host-call Mailbox v2 shared-memory ABI with direct wire formatting from Wasm linear
 //!   memory into the connection write buffer.
-//! - Pre-loaded in-memory static assets served with zero guest calls.
+//! - Pre-loaded in-memory static assets with `.br`/`.gz` negotiation served with zero guest calls.
+//! - Kubernetes lifecycle: `--admin-addr` (`/healthz`, `/livez`, `/readyz`, Prometheus `/metrics`),
+//!   graceful `SIGTERM`/`SIGINT` drain (`--shutdown-timeout-ms`), structured `--log-format json`
+//!   with W3C `traceparent`, and `--tenant` multi-tenant `Host` routing.
 
 mod assets;
 mod config;
 mod http;
 mod imports;
+mod k8s;
 mod pool;
+mod tenant;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use wasmtime::Result;
 
 pub use crate::config::{AssetMount, EpochMode, UltraConfig};
+pub use crate::k8s::{LogFormat, MetricsMode, RuntimeState, detect_threads};
+pub use crate::pool::precompile_module;
+pub use crate::tenant::TenantConfig;
 
 use crate::assets::AssetStore;
-use crate::http::{HttpTimeouts, WorkerClock, handle_conn};
-use crate::pool::{EngineSet, WorkerPool};
+use crate::http::{HttpTimeouts, TenantSlot, WorkerClock, WorkerRouter, handle_conn};
+use crate::k8s::{AccessLogger, run_admin, wait_for_shutdown_signal};
+use crate::pool::{CompiledEngine, EngineSet, WorkerPool};
 
 fn bind_reuseport(addr: SocketAddr) -> Result<TcpListener> {
     let domain = if addr.is_ipv4() {
@@ -46,62 +58,240 @@ fn bind_reuseport(addr: SocketAddr) -> Result<TcpListener> {
     Ok(TcpListener::from_std(std_listener)?)
 }
 
-/// Run the ultra host until all worker threads exit.
+#[derive(Clone)]
+struct SharedEngineBundle {
+    primary: Arc<CompiledEngine>,
+    epoch_only: Option<Arc<CompiledEngine>>,
+    epoch_paths: Vec<String>,
+    epoch_ticks: u64,
+    max_memory_mib: usize,
+    instances_per_thread: usize,
+    assets: Arc<AssetStore>,
+}
+
+/// Run `laravel-wasi-server` (or precompile a `.cwasm` artifact and exit if `--precompile` is set).
 pub fn run(config: UltraConfig) -> Result<()> {
-    let engines = EngineSet::load(&config)?;
-    let assets = Arc::new(AssetStore::load(
-        &config.assets,
-        config.assets_cache_control.as_deref(),
-    )?);
+    if let Some(ref output_path) = config.precompile {
+        let input_path = config
+            .module_path
+            .as_deref()
+            .ok_or_else(|| wasmtime::format_err!("--precompile requires an input <module.wasm>"))?;
+        let epoch_enabled = !matches!(config.epoch_mode, EpochMode::Disabled);
+        return precompile_module(
+            input_path,
+            output_path,
+            config.target.as_deref(),
+            epoch_enabled,
+        );
+    }
+
+    let mut _engine_sets: Vec<EngineSet> = Vec::new();
+    let default_bundle: Option<SharedEngineBundle> = if let Some(ref path) = config.module_path {
+        let set = EngineSet::load_for(
+            path,
+            &config,
+            config.max_memory_mib,
+            config.instances_per_thread,
+        )?;
+        let assets = Arc::new(AssetStore::load(
+            &config.assets,
+            config.assets_cache_control.as_deref(),
+        )?);
+        let bundle = SharedEngineBundle {
+            primary: Arc::clone(&set.primary),
+            epoch_only: set.epoch_only.as_ref().map(Arc::clone),
+            epoch_paths: set.epoch_paths.clone(),
+            epoch_ticks: set.epoch_ticks,
+            max_memory_mib: config.max_memory_mib,
+            instances_per_thread: config.instances_per_thread,
+            assets,
+        };
+        _engine_sets.push(set);
+        Some(bundle)
+    } else {
+        None
+    };
+
+    let mut tenant_bundles: Vec<(String, SharedEngineBundle)> =
+        Vec::with_capacity(config.tenants.len());
+    for tenant in &config.tenants {
+        let mem = tenant.max_memory_mib.unwrap_or(config.max_memory_mib);
+        let inst = tenant
+            .instances_per_thread
+            .unwrap_or(config.instances_per_thread);
+        let set = EngineSet::load_for(&tenant.module_path, &config, mem, inst)?;
+        let assets = Arc::new(AssetStore::load(
+            &tenant.assets,
+            config.assets_cache_control.as_deref(),
+        )?);
+        let bundle = SharedEngineBundle {
+            primary: Arc::clone(&set.primary),
+            epoch_only: set.epoch_only.as_ref().map(Arc::clone),
+            epoch_paths: set.epoch_paths.clone(),
+            epoch_ticks: set.epoch_ticks,
+            max_memory_mib: mem,
+            instances_per_thread: inst,
+            assets,
+        };
+        _engine_sets.push(set);
+        tenant_bundles.push((tenant.host.clone(), bundle));
+    }
+
+    let metrics_mode = if config.admin_addr.is_some() {
+        MetricsMode::Enabled
+    } else {
+        MetricsMode::Disabled
+    };
+    let state = RuntimeState::new(config.threads, metrics_mode);
+    let access_log = match config.log_format {
+        LogFormat::Json => Some(AccessLogger::spawn_stderr(Arc::clone(&state))),
+        LogFormat::Off => None,
+    };
     let timeouts = HttpTimeouts {
         read: config.read_timeout,
         idle: config.idle_timeout,
         max_body_bytes: config.max_body_bytes,
     };
 
+    // Spawn control thread for SIGTERM/SIGINT graceful drain + optional Kubernetes admin server.
+    let control_state = Arc::clone(&state);
+    let admin_addr = config.admin_addr;
+    let control_thread = std::thread::Builder::new()
+        .name("laravel-control".into())
+        .spawn(move || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let sig_state = Arc::clone(&control_state);
+                tokio::spawn(async move {
+                    wait_for_shutdown_signal().await;
+                    sig_state.begin_drain();
+                });
+                if let Some(addr) = admin_addr {
+                    run_admin(addr, Arc::clone(&control_state)).await?;
+                } else {
+                    control_state.notified_finished().await;
+                }
+                Ok(())
+            })
+        })?;
+
+    let ready_barrier = Arc::new(Barrier::new(config.threads + 1));
     let mut handles = Vec::with_capacity(config.threads);
     for idx in 0..config.threads {
-        let primary = Arc::clone(&engines.primary);
-        let epoch_only = engines.epoch_only.as_ref().map(Arc::clone);
-        let epoch_paths = engines.epoch_paths.clone();
-        let epoch_ticks = engines.epoch_ticks;
         let cfg = config.clone();
-        let assets = Arc::clone(&assets);
+        let default_bundle = default_bundle.clone();
+        let tenant_bundles = tenant_bundles.clone();
+        let state = Arc::clone(&state);
+        let access_log = access_log.clone();
+        let barrier = Arc::clone(&ready_barrier);
 
         let handle = std::thread::Builder::new()
-            .name(format!("ultra-{idx}"))
+            .name(format!("laravel-w-{idx}"))
             .spawn(move || -> Result<()> {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(async move {
-                    let pool = Rc::new(RefCell::new(WorkerPool::new(
-                        primary,
-                        epoch_only,
-                        epoch_paths,
-                        &cfg,
-                        epoch_ticks,
-                    )?));
+                    let router = if tenant_bundles.is_empty() {
+                        let b = default_bundle.expect("validated non-empty default bundle");
+                        let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
+                            b.primary,
+                            b.epoch_only,
+                            b.epoch_paths,
+                            &cfg,
+                            b.epoch_ticks,
+                            b.max_memory_mib,
+                            b.instances_per_thread,
+                        )?));
+                        Rc::new(WorkerRouter::Single {
+                            pool,
+                            assets: b.assets,
+                        })
+                    } else {
+                        let mut map = HashMap::with_capacity(tenant_bundles.len());
+                        for (host, b) in tenant_bundles {
+                            let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
+                                b.primary,
+                                b.epoch_only,
+                                b.epoch_paths,
+                                &cfg,
+                                b.epoch_ticks,
+                                b.max_memory_mib,
+                                b.instances_per_thread,
+                            )?));
+                            map.insert(
+                                host,
+                                TenantSlot {
+                                    pool,
+                                    assets: b.assets,
+                                },
+                            );
+                        }
+                        let default = if let Some(b) = default_bundle {
+                            let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
+                                b.primary,
+                                b.epoch_only,
+                                b.epoch_paths,
+                                &cfg,
+                                b.epoch_ticks,
+                                b.max_memory_mib,
+                                b.instances_per_thread,
+                            )?));
+                            Some(TenantSlot {
+                                pool,
+                                assets: b.assets,
+                            })
+                        } else {
+                            None
+                        };
+                        Rc::new(WorkerRouter::Multi {
+                            tenants: map,
+                            default,
+                        })
+                    };
+
                     let clock = WorkerClock::spawn();
                     let listener = bind_reuseport(cfg.listen)?;
+                    barrier.wait();
+
                     loop {
-                        let (stream, _) = listener.accept().await?;
-                        let pool = Rc::clone(&pool);
-                        let assets = Arc::clone(&assets);
-                        let clock = clock.clone_handle();
-                        tokio::task::spawn_local(handle_conn(
-                            stream, pool, assets, timeouts, clock,
-                        ));
+                        tokio::select! {
+                            biased;
+                            () = state.notified_shutdown() => break,
+                            accepted = listener.accept() => {
+                                let (stream, _) = accepted?;
+                                let router = Rc::clone(&router);
+                                let clock = clock.clone_handle();
+                                let conn_state = Arc::clone(&state);
+                                let conn_log = access_log.clone();
+                                tokio::task::spawn_local(handle_conn(
+                                    stream, router, timeouts, clock, conn_state, conn_log,
+                                ));
+                            }
+                        }
                     }
+
+                    // Drain in-flight requests on this worker up to `shutdown_timeout`.
+                    let _ = state.wait_drained(cfg.shutdown_timeout).await;
+                    Ok(())
                 }))
             })?;
         handles.push(handle);
     }
 
+    ready_barrier.wait();
+    state.set_ready();
+
     for h in handles {
         h.join()
             .map_err(|_| wasmtime::format_err!("worker panicked"))??;
     }
+    state.mark_finished();
+    control_thread
+        .join()
+        .map_err(|_| wasmtime::format_err!("control thread panicked"))??;
     Ok(())
 }
