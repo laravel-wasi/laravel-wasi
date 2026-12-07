@@ -2647,9 +2647,15 @@ dependencies = [
 name = "laravel-wasi-ultra-host"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "base64 0.22.1",
  "bytes",
+ "cbc",
  "getrandom 0.4.3",
+ "hmac",
  "httparse",
+ "rand_chacha",
+ "sha2 0.11.3",
  "socket2",
  "tokio",
  "wasmparser 0.263.0",

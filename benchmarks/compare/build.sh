@@ -31,10 +31,12 @@ echo "==> Building laravel-wasi-host release binary"
 echo "==> Building Mailbox v2 guest module (wasm32-wasip2)"
 (
   cd "$HERE/mailbox"
+  # Mailbox v2 runs directly as a core Wasm module on laravel-wasi-ultra-host (which provides
+  # the optional `laravel:crypto` native AES-NI/SHA-NI host imports), so skip component wrapping.
   CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" \
   AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar" \
   CFLAGS_wasm32_wasip2="--sysroot=${WASI_SDK_PATH}/share/wasi-sysroot" \
-  RUSTFLAGS="--cfg tokio_unstable -C target-feature=+simd128" \
+  RUSTFLAGS="--cfg tokio_unstable -C target-feature=+simd128 -C link-arg=--skip-wit-component" \
     cargo build --release --target wasm32-wasip2
 )
 
