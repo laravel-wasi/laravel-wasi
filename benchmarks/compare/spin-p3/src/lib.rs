@@ -71,12 +71,14 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
             headers.append(name, value);
         }
     }
-    let authority = request.get_authority();
-    if !headers.contains_key(header::HOST)
-        && let Some(ref authority) = authority
-        && let Ok(value) = HeaderValue::from_str(authority)
-    {
-        headers.insert(header::HOST, value);
+    let mut authority: Option<String> = None;
+    if !headers.contains_key(header::HOST) {
+        authority = request.get_authority();
+        if let Some(ref auth) = authority
+            && let Ok(value) = HeaderValue::from_str(auth)
+        {
+            headers.insert(header::HOST, value);
+        }
     }
 
     let scheme_str = match request.get_scheme() {
@@ -87,6 +89,9 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
     let uri: Uri = if path_and_query == "*" {
         Uri::try_from("*").map_err(|_| ErrorCode::HttpRequestUriInvalid)?
     } else if let Some(scheme) = scheme_str {
+        if authority.is_none() && !headers.contains_key(header::HOST) {
+            authority = request.get_authority();
+        }
         let host = authority
             .as_deref()
             .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
@@ -117,6 +122,11 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
         || declared_len.is_some_and(|n| n > 0)
         || headers.contains_key(header::TRANSFER_ENCODING);
 
+    const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+    if declared_len.is_some_and(|n| n > MAX_BODY_BYTES) {
+        return Err(ErrorCode::HttpRequestBodySize(Some(MAX_BODY_BYTES as u64)));
+    }
+
     let body = if !has_body {
         axum::body::Body::empty()
     } else {
@@ -126,6 +136,11 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
         loop {
             let (status, chunk) = reader.read(Vec::with_capacity(16 * 1024)).await;
             if !chunk.is_empty() {
+                if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                    drop(reader);
+                    drop(res_tx);
+                    return Err(ErrorCode::HttpRequestBodySize(Some(MAX_BODY_BYTES as u64)));
+                }
                 buf.extend_from_slice(&chunk);
             }
             if matches!(status, wasip3::wit_bindgen::StreamResult::Dropped) {
@@ -185,6 +200,58 @@ fn build_p3_response(
     }
 }
 
+fn build_p3_streaming_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    first: Option<Bytes>,
+    mut rest: axum::body::Body,
+) -> Result<P3Response, ErrorCode> {
+    let entries: Vec<(String, Vec<u8>)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
+        .collect();
+    let fields = Fields::from_list(&entries).map_err(|_| ErrorCode::InternalError(None))?;
+
+    let (mut stream_tx, stream_rx) = wasip3::wit_stream::new();
+    let (trailers_tx, trailers_rx) = wasip3::wit_future::new(|| Ok(None));
+    let (response, _result_rx) = P3Response::new(fields, Some(stream_rx), trailers_rx);
+    if status != StatusCode::OK {
+        let _ = response.set_status_code(status.as_u16());
+    }
+    wasip3::spawn_local(async move {
+        let mut stream_err = false;
+        if let Some(bytes) = first
+            && !bytes.is_empty()
+            && !stream_tx.write_all(bytes.to_vec()).await.is_empty()
+        {
+            stream_err = true;
+        }
+        if !stream_err {
+            loop {
+                match runtime().block_on(rest.frame()) {
+                    Some(Ok(frame)) => {
+                        if let Ok(chunk) = frame.into_data()
+                            && !chunk.is_empty()
+                            && !stream_tx.write_all(chunk.to_vec()).await.is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Err(_)) => {
+                        drop(stream_tx);
+                        let _ = trailers_tx.write(Err(ErrorCode::InternalError(None))).await;
+                        return;
+                    }
+                    None => break,
+                }
+            }
+        }
+        drop(stream_tx);
+        let _ = trailers_tx.write(Ok(None)).await;
+    });
+    Ok(response)
+}
+
 struct Server;
 
 impl Guest for Server {
@@ -222,25 +289,18 @@ impl Guest for Server {
                     return build_p3_response(parts.status, &parts.headers, frame.into_data().ok());
                 }
                 Some(Ok(frame)) => {
-                    let mut out = frame.into_data().map(|b| b.to_vec()).unwrap_or_default();
-                    runtime().block_on(async {
-                        while let Some(Ok(next)) = body.frame().await {
-                            if let Ok(chunk) = next.into_data() {
-                                out.extend_from_slice(&chunk);
-                            }
-                        }
-                    });
-                    return build_p3_response(parts.status, &parts.headers, Some(Bytes::from(out)));
+                    return build_p3_streaming_response(
+                        parts.status,
+                        &parts.headers,
+                        frame.into_data().ok(),
+                        body,
+                    );
                 }
                 Some(Err(_)) => return Err(ErrorCode::InternalError(None)),
             }
         }
 
-        let collected = runtime()
-            .block_on(body.collect())
-            .map_err(|_| ErrorCode::InternalError(None))?
-            .to_bytes();
-        build_p3_response(parts.status, &parts.headers, Some(collected))
+        build_p3_streaming_response(parts.status, &parts.headers, None, body)
     }
 }
 

@@ -1,0 +1,9 @@
+apiVersion: core.spinkube.dev/v1alpha1
+kind: SpinApp
+metadata:
+  name: laravel-wasi-compare
+spec:
+  image: ghcr.io/laravel-wasi/compare-spin-p3:latest
+  executor: containerd-shim-spin
+  replicas: 2
+  enableAutoscaling: false
