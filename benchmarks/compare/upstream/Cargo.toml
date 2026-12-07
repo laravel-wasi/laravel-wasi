@@ -1,0 +1,22 @@
+[package]
+name = "laravel-rust-bench-upstream"
+description = "Unmodified upstream laravel/rust-framework v0.2.0 native baseline running the exact same Inertia compare app."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[[bin]]
+name = "laravel-rust-bench-upstream"
+path = "src/main.rs"
+
+[dependencies]
+laravel = { package = "laravel-rust", git = "https://github.com/laravel/rust-framework.git", tag = "v0.2.0", features = ["inertia", "minijinja"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

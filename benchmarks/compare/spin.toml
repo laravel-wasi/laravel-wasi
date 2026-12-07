@@ -1,0 +1,14 @@
+spin_manifest_version = 2
+
+[application]
+name = "laravel-wasi-bench-compare"
+version = "0.1.0"
+description = "Laravel-WASI + Inertia compare benchmark on Fermyon Spin"
+
+[[trigger.http]]
+route = "/..."
+component = "app"
+
+[component.app]
+source = "../../target/wasm32-wasip2/release/laravel-wasi-bench-compare.wasm"
+environment = { APP_NAME = "Welcome to Laravel X WASI!", APP_ENV = "production", APP_DEBUG = "false", APP_URL = "http://127.0.0.1:18180", APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", SESSION_DRIVER = "cookie" }

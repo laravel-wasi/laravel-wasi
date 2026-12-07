@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="description" content="Laravel Rust + Inertia counter benchmark page">
+        <link rel="icon" href="data:,">
+        <title>{{ page.props.name }}</title>
+        <style>
+            :root { color-scheme: dark; }
+            * { box-sizing: border-box; }
+            body {
+                margin: 0;
+                min-height: 100vh;
+                font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                background: #1a2332;
+                color: #e2e8f0;
+            }
+            nav {
+                display: flex;
+                gap: 1rem;
+                justify-content: center;
+                padding: 1rem;
+                background: #1a2332;
+                color: #00d4aa;
+            }
+            nav a {
+                color: #00d4aa;
+                text-decoration: none;
+                font-size: 0.95rem;
+            }
+            nav a:hover { text-decoration: underline; }
+            .page-home {
+                min-height: calc(100vh - 3.5rem);
+                background: #1a2332;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                padding: 1rem;
+                gap: 1.5rem;
+            }
+            @media (min-width: 1024px) {
+                .page-home { flex-direction: row; }
+            }
+            .counter-card {
+                background: #263343;
+                border-radius: 0.75rem;
+                box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+                padding: 2rem;
+                max-width: 28rem;
+                width: 100%;
+                border: 1px solid #3a4a5c;
+            }
+            @media (min-width: 768px) {
+                .counter-card { padding: 3rem; }
+            }
+            .card-header {
+                text-align: center;
+                margin-bottom: 2rem;
+            }
+            .brand-row {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 0.75rem;
+                margin-bottom: 1rem;
+            }
+            .brand-badge {
+                width: 2.5rem;
+                height: 2.5rem;
+                background: #00d4aa;
+                border-radius: 0.5rem;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                color: #1a2332;
+                font-weight: 700;
+                font-size: 1.25rem;
+            }
+            .card-header h1 {
+                margin: 0;
+                font-size: 2.25rem;
+                font-weight: 500;
+                color: #ffffff;
+                line-height: 1.2;
+            }
+            .card-subtitle {
+                margin: 0.5rem 0 0;
+                color: #8b9cb8;
+                font-size: 0.875rem;
+            }
+            .counter-body {
+                text-align: center;
+                display: flex;
+                flex-direction: column;
+                gap: 2rem;
+            }
+            .count-box {
+                background: #1a2332;
+                border-radius: 0.5rem;
+                padding: 2rem;
+                border: 1px solid #3a4a5c;
+            }
+            [data-counter-value] {
+                font-size: 3.75rem;
+                line-height: 1;
+                font-weight: 300;
+                color: #ffffff;
+                font-variant-numeric: tabular-nums;
+            }
+            .count-label {
+                color: #8b9cb8;
+                font-size: 0.875rem;
+                margin-top: 0.5rem;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+            }
+            [data-counter-increment] {
+                width: 100%;
+                border: 0;
+                border-radius: 0.5rem;
+                background: #00d4aa;
+                padding: 0.75rem 1.5rem;
+                color: #1a2332;
+                font-weight: 500;
+                font-size: 1rem;
+                cursor: pointer;
+                transition: background-color 0.2s, transform 0.1s, opacity 0.2s;
+            }
+            [data-counter-increment]:hover { background: #00b894; }
+            [data-counter-increment]:active { transform: scale(0.98); }
+            [data-counter-increment]:disabled { opacity: 0.5; cursor: not-allowed; }
+            .status-row {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 0.5rem;
+                font-size: 0.75rem;
+            }
+            .status-dot {
+                width: 0.5rem;
+                height: 0.5rem;
+                border-radius: 9999px;
+                background: #00d4aa;
+            }
+            [data-testid="counter-status"] {
+                color: #8b9cb8;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+            }
+            .card-footer {
+                padding-top: 1.5rem;
+                margin-top: 2rem;
+                border-top: 1px solid #3a4a5c;
+                text-align: center;
+            }
+            .card-footer p {
+                margin: 0;
+                color: #8b9cb8;
+                font-size: 0.75rem;
+            }
+            .aside-card {
+                background: #202c3b;
+                border-radius: 0.75rem;
+                padding: 1.5rem;
+                max-width: 24rem;
+                width: 100%;
+                border: 1px solid #3a4a5c;
+                color: #e2e8f0;
+            }
+            .aside-kicker {
+                margin: 0 0 1rem;
+                color: #00d4aa;
+                font-size: 0.75rem;
+                font-weight: 600;
+                text-transform: uppercase;
+                letter-spacing: 0.1em;
+            }
+            .aside-card h2 {
+                margin: 0 0 1rem;
+                font-size: 1.25rem;
+                font-weight: 500;
+                color: #ffffff;
+                line-height: 1.4;
+            }
+            .aside-list {
+                list-style: none;
+                margin: 0;
+                padding: 0;
+                display: flex;
+                flex-direction: column;
+                gap: 0.75rem;
+                font-size: 0.875rem;
+                color: #a9b7cc;
+                line-height: 1.5;
+            }
+            .page-about {
+                min-height: calc(100vh - 3.5rem);
+                background: #1a2332;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 1rem;
+            }
+            .about-card {
+                background: #263343;
+                border-radius: 0.75rem;
+                padding: 2rem;
+                max-width: 28rem;
+                width: 100%;
+                border: 1px solid #3a4a5c;
+                color: #e2e8f0;
+            }
+            .about-card h1 {
+                margin: 0 0 1rem;
+                font-size: 1.875rem;
+                font-weight: 500;
+                color: #ffffff;
+            }
+            .about-card p {
+                margin: 0;
+                color: #8b9cb8;
+                font-size: 0.875rem;
+                line-height: 1.6;
+            }
+        </style>
+        {{ vite("resources/js/app.tsx") }}
+        {{ inertia_head }}
+    </head>
+    <body>
+        <nav>
+            <a href="/">Home</a>
+            <a href="/about">About</a>
+        </nav>
+        <main>
+            {{ inertia }}
+        </main>
+    </body>
+</html>

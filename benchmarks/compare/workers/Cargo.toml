@@ -1,0 +1,22 @@
+[package]
+name = "laravel-wasi-bench-compare-workers"
+description = "Cloudflare Workers cdylib entry for benchmarks/compare."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+compare_app = { package = "laravel-wasi-bench-compare", path = ".." }
+laravel = { package = "laravel-rust", path = "../../../framework", default-features = false, features = ["runtime-workers", "inertia", "minijinja"] }
+laravel-workers-entry = { path = "../../../framework/crates/workers" }
+worker = "0.9"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
