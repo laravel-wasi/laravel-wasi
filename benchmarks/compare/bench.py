@@ -147,6 +147,16 @@ def servers(args):
         ],
     }
 
+    if args.server and "spin" in args.server:
+        stacks["spin"] = [
+            spin_bin,
+            "up",
+            "--from",
+            str(HERE / "spin.toml"),
+            "--listen",
+            "{addr}",
+        ]
+
     if args.include_workerd or (args.server and "workerd" in args.server):
         workerd_bin = shutil.which("workerd")
         if not workerd_bin:
@@ -160,28 +170,35 @@ def servers(args):
             )
             if candidates:
                 workerd_bin = candidates[0]
-        if workerd_bin and (HERE / "workers/workerd.capnp").is_file() and (HERE / "workers/build/index_bg.wasm").is_file():
-            stacks["workerd"] = [
-                workerd_bin,
-                "serve",
-                str(HERE / "workers/workerd.capnp"),
-                "--socket-addr",
-                "http={addr}",
-            ]
-        else:
-            wrangler = shutil.which("wrangler")
-            cmd = [wrangler] if wrangler else ["npx", "--yes", "wrangler"]
-            stacks["workerd"] = [
-                *cmd,
-                "dev",
-                "--config",
-                str(HERE / "workers/wrangler.toml"),
-                "--ip",
-                "127.0.0.1",
-                "--port",
-                "{port}",
-                "--no-live-reload",
-            ]
+        capnp = HERE / "workers/workerd.capnp"
+        wasm_bundle = HERE / "workers/build/index_bg.wasm"
+        if not (workerd_bin and capnp.is_file() and wasm_bundle.is_file()):
+            raise RuntimeError(
+                "direct workerd requires `workerd` in PATH (or cached @cloudflare/workerd), "
+                f"{capnp}, and {wasm_bundle}; use --server wrangler for wrangler dev"
+            )
+        stacks["workerd"] = [
+            workerd_bin,
+            "serve",
+            str(capnp),
+            "--socket-addr",
+            "http={addr}",
+        ]
+
+    if args.server and "wrangler" in args.server:
+        wrangler = shutil.which("wrangler")
+        cmd = [wrangler] if wrangler else ["npx", "--yes", "wrangler"]
+        stacks["wrangler"] = [
+            *cmd,
+            "dev",
+            "--config",
+            str(HERE / "workers/wrangler.toml"),
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            "{port}",
+            "--no-live-reload",
+        ]
 
     return stacks
 

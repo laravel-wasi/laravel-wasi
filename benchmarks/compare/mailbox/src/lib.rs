@@ -202,14 +202,26 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
     RESP.with(|cell| {
         let mut bufs = cell.borrow_mut();
         bufs.headers.clear();
+        let mut has_content_length = false;
         for (name, value) in &parts.headers {
             if name == http::header::CONTENT_LENGTH {
-                continue;
+                if !is_head {
+                    continue;
+                }
+                has_content_length = true;
             }
             bufs.headers.extend_from_slice(name.as_str().as_bytes());
             bufs.headers.extend_from_slice(b": ");
             bufs.headers.extend_from_slice(value.as_bytes());
             bufs.headers.extend_from_slice(b"\r\n");
+        }
+        if is_head && !has_content_length {
+            if let Some(exact) = body.size_hint().exact() {
+                use std::fmt::Write as _;
+                let mut line = String::new();
+                let _ = write!(line, "content-length: {exact}\r\n");
+                bufs.headers.extend_from_slice(line.as_bytes());
+            }
         }
         mb.resp_headers_ptr = bufs.headers.as_ptr() as u32;
         mb.resp_headers_len = bufs.headers.len() as u32;

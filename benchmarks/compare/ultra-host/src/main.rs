@@ -35,8 +35,12 @@ const OFF_RESP_BODY_PTR: usize = 44;
 const OFF_RESP_BODY_LEN: usize = 48;
 const OFF_DATA: usize = 64;
 
+const MAX_REQ_HEADER_BYTES: usize = 16 * 1024;
+const MAX_REQ_BODY_BYTES: usize = 64 * 1024;
+
 struct StaticAsset {
     response: Bytes,
+    head_len: usize,
 }
 
 fn load_assets(dir: &Path) -> Result<HashMap<String, StaticAsset>> {
@@ -64,13 +68,15 @@ fn load_assets(dir: &Path) -> Result<HashMap<String, StaticAsset>> {
                     "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncache-control: public, max-age=31536000, immutable\r\ncontent-length: {}\r\n\r\n",
                     body.len()
                 );
-                let mut raw = Vec::with_capacity(head.len() + body.len());
+                let head_len = head.len();
+                let mut raw = Vec::with_capacity(head_len + body.len());
                 raw.extend_from_slice(head.as_bytes());
                 raw.extend_from_slice(&body);
                 out.insert(
                     url,
                     StaticAsset {
                         response: Bytes::from(raw),
+                        head_len,
                     },
                 );
             }
@@ -474,12 +480,28 @@ impl WorkerGuest {
             500 => "Internal Server Error",
             _ => "OK",
         };
+        let resp_headers = if rh_len > 0 {
+            &data[rh_ptr..rh_ptr + rh_len]
+        } else {
+            &[]
+        };
+        let has_cl = method == 1
+            && std::str::from_utf8(resp_headers).is_ok_and(|s| {
+                s.lines().any(|line| {
+                    line.split_once(':')
+                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                })
+            });
         use std::io::Write as _;
         let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
-        if rh_len > 0 {
-            out.extend_from_slice(&data[rh_ptr..rh_ptr + rh_len]);
+        if !resp_headers.is_empty() {
+            out.extend_from_slice(resp_headers);
         }
-        let _ = write!(out, "content-length: {rb_len}\r\n\r\n");
+        if has_cl {
+            out.extend_from_slice(b"\r\n");
+        } else {
+            let _ = write!(out, "content-length: {rb_len}\r\n\r\n");
+        }
         if rb_len > 0 {
             out.extend_from_slice(&data[rb_ptr..rb_ptr + rb_len]);
         }
@@ -503,6 +525,67 @@ fn bind_reuseport(addr: SocketAddr) -> Result<TcpListener> {
     Ok(TcpListener::from_std(std_listener)?)
 }
 
+enum ChunkedParse {
+    Complete { consumed: usize, body: Vec<u8> },
+    Incomplete,
+    TooLarge,
+    Invalid,
+}
+
+fn parse_chunked(buf: &[u8], max_body: usize) -> ChunkedParse {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return ChunkedParse::Incomplete;
+        };
+        let size_line = &buf[pos..pos + rel];
+        let size_hex = size_line.split(|&b| b == b';').next().unwrap_or(size_line);
+        let Ok(size_str) = std::str::from_utf8(size_hex) else {
+            return ChunkedParse::Invalid;
+        };
+        let Ok(chunk_len) = usize::from_str_radix(size_str.trim(), 16) else {
+            return ChunkedParse::Invalid;
+        };
+        pos += rel + 2;
+        if chunk_len == 0 {
+            // Consume trailing headers up to the terminating empty line.
+            if buf.len() < pos + 2 {
+                return ChunkedParse::Incomplete;
+            }
+            if &buf[pos..pos + 2] == b"\r\n" {
+                return ChunkedParse::Complete {
+                    consumed: pos + 2,
+                    body: out,
+                };
+            }
+            let Some(end_rel) = buf[pos..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ChunkedParse::Incomplete;
+            };
+            return ChunkedParse::Complete {
+                consumed: pos + end_rel + 4,
+                body: out,
+            };
+        }
+        if out.len().saturating_add(chunk_len) > max_body {
+            return ChunkedParse::TooLarge;
+        }
+        if buf.len() < pos + chunk_len + 2 {
+            return ChunkedParse::Incomplete;
+        }
+        if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return ChunkedParse::Invalid;
+        }
+        out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+}
+
+async fn send_simple_error(stream: &mut TcpStream, status: &str) {
+    let resp = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
 async fn handle_conn(
     mut stream: TcpStream,
     guest: std::rc::Rc<std::cell::RefCell<WorkerGuest>>,
@@ -514,32 +597,48 @@ async fn handle_conn(
     let mut tmp = [0u8; 4096];
 
     loop {
-        let (header_len, method_code, path_range, headers_vec, content_len, keep_alive) = loop {
+        let (header_len, method_code, path_range, headers_vec, content_len, is_chunked, keep_alive) = loop {
             if !read_buf.is_empty() {
                 let mut hdrs = [httparse::EMPTY_HEADER; 32];
                 let mut req = httparse::Request::new(&mut hdrs);
                 match req.parse(&read_buf) {
                     Ok(httparse::Status::Complete(hlen)) => {
-                        let method_code = match req.method.unwrap_or("GET") {
-                            "GET" => 0,
-                            "HEAD" => 1,
-                            "POST" => 2,
-                            "PUT" => 3,
-                            "DELETE" => 4,
-                            "PATCH" => 5,
-                            "OPTIONS" => 6,
-                            _ => 0,
+                        let Some(method_code) = (match req.method {
+                            Some("GET") => Some(0u32),
+                            Some("HEAD") => Some(1),
+                            Some("POST") => Some(2),
+                            Some("PUT") => Some(3),
+                            Some("DELETE") => Some(4),
+                            Some("PATCH") => Some(5),
+                            Some("OPTIONS") => Some(6),
+                            _ => None,
+                        }) else {
+                            send_simple_error(&mut stream, "501 Not Implemented").await;
+                            return;
                         };
                         let path = req.path.unwrap_or("/");
                         let p_start = path.as_ptr() as usize - read_buf.as_ptr() as usize;
                         let p_end = p_start + path.len();
                         let mut clen = 0usize;
+                        let mut chunked = false;
                         let mut keep = req.version.unwrap_or(1) == 1;
                         let mut hlist = Vec::with_capacity(req.headers.len());
                         for h in req.headers.iter() {
                             if h.name.eq_ignore_ascii_case("content-length") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    clen = s.trim().parse().unwrap_or(0);
+                                let Ok(s) = std::str::from_utf8(h.value) else {
+                                    send_simple_error(&mut stream, "400 Bad Request").await;
+                                    return;
+                                };
+                                let Ok(parsed) = s.trim().parse::<usize>() else {
+                                    send_simple_error(&mut stream, "400 Bad Request").await;
+                                    return;
+                                };
+                                clen = parsed;
+                            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                                if let Ok(s) = std::str::from_utf8(h.value)
+                                    && s.to_ascii_lowercase().contains("chunked")
+                                {
+                                    chunked = true;
                                 }
                             } else if h.name.eq_ignore_ascii_case("connection") {
                                 if h.value.eq_ignore_ascii_case(b"close") {
@@ -555,32 +654,101 @@ async fn handle_conn(
                                 v_start..v_start + h.value.len(),
                             ));
                         }
-                        break (hlen, method_code, p_start..p_end, hlist, clen, keep);
+                        break (
+                            hlen,
+                            method_code,
+                            p_start..p_end,
+                            hlist,
+                            clen,
+                            chunked,
+                            keep,
+                        );
                     }
-                    Ok(httparse::Status::Partial) => {}
-                    Err(_) => return,
+                    Ok(httparse::Status::Partial) => {
+                        if read_buf.len() > MAX_REQ_HEADER_BYTES {
+                            send_simple_error(&mut stream, "431 Request Header Fields Too Large")
+                                .await;
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        send_simple_error(&mut stream, "400 Bad Request").await;
+                        return;
+                    }
                 }
             }
             match stream.read(&mut tmp).await {
                 Ok(0) | Err(_) => return,
-                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if read_buf.len() + n > MAX_REQ_HEADER_BYTES + MAX_REQ_BODY_BYTES {
+                        send_simple_error(&mut stream, "413 Payload Too Large").await;
+                        return;
+                    }
+                    read_buf.extend_from_slice(&tmp[..n]);
+                }
             }
         };
 
-        let total_len = header_len + content_len;
-        while read_buf.len() < total_len {
-            match stream.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+        let (total_len, decoded_chunked) = if is_chunked {
+            loop {
+                match parse_chunked(&read_buf[header_len..], MAX_REQ_BODY_BYTES) {
+                    ChunkedParse::Complete { consumed, body } => {
+                        break (header_len + consumed, Some(body));
+                    }
+                    ChunkedParse::TooLarge => {
+                        send_simple_error(&mut stream, "413 Payload Too Large").await;
+                        return;
+                    }
+                    ChunkedParse::Invalid => {
+                        send_simple_error(&mut stream, "400 Bad Request").await;
+                        return;
+                    }
+                    ChunkedParse::Incomplete => {
+                        if read_buf.len() - header_len > MAX_REQ_BODY_BYTES + 4096 {
+                            send_simple_error(&mut stream, "413 Payload Too Large").await;
+                            return;
+                        }
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                }
             }
-        }
+        } else {
+            if content_len > MAX_REQ_BODY_BYTES {
+                send_simple_error(&mut stream, "413 Payload Too Large").await;
+                return;
+            }
+            let total_len = header_len + content_len;
+            while read_buf.len() < total_len {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if read_buf.len() + n
+                            > total_len + MAX_REQ_HEADER_BYTES + MAX_REQ_BODY_BYTES
+                        {
+                            send_simple_error(&mut stream, "413 Payload Too Large").await;
+                            return;
+                        }
+                        read_buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
+            (total_len, None)
+        };
 
         let target = &read_buf[path_range.clone()];
-        let served_static = if method_code == 0 {
+        let served_static = if method_code == 0 || method_code == 1 {
             if let Ok(path_str) = std::str::from_utf8(target) {
                 let path_only = path_str.split('?').next().unwrap_or(path_str);
                 if let Some(asset) = assets.get(path_only) {
-                    if stream.write_all(&asset.response).await.is_err() {
+                    let slice = if method_code == 1 {
+                        &asset.response[..asset.head_len]
+                    } else {
+                        &asset.response[..]
+                    };
+                    if stream.write_all(slice).await.is_err() {
                         return;
                     }
                     true
@@ -603,7 +771,10 @@ async fn handle_conn(
                         .map(|k| (k, &read_buf[vr.clone()]))
                 })
                 .collect();
-            let body = &read_buf[header_len..total_len];
+            let body: &[u8] = match &decoded_chunked {
+                Some(buf) => buf.as_slice(),
+                None => &read_buf[header_len..total_len],
+            };
             {
                 let mut g = guest.borrow_mut();
                 if g.dispatch(method_code, target, &hdr_slices, body, &mut write_buf)

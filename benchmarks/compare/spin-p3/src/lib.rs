@@ -14,7 +14,7 @@ use tokio::runtime::Runtime;
 use tower::ServiceExt as _;
 use wasip3::exports::http::handler::Guest;
 use wasip3::http::types::{
-    ErrorCode, Fields, Method as P3Method, Request as P3Request, Response as P3Response,
+    ErrorCode, Fields, Method as P3Method, Request as P3Request, Response as P3Response, Scheme,
 };
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -60,9 +60,6 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
     let path_and_query = request
         .get_path_with_query()
         .unwrap_or_else(|| "/".to_owned());
-    let uri: Uri = path_and_query
-        .parse()
-        .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
 
     let raw_headers = request.get_headers().copy_all();
     let mut headers = HeaderMap::with_capacity(raw_headers.len() + 1);
@@ -74,12 +71,42 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
             headers.append(name, value);
         }
     }
+    let authority = request.get_authority();
     if !headers.contains_key(header::HOST)
-        && let Some(authority) = request.get_authority()
-        && let Ok(value) = HeaderValue::from_str(&authority)
+        && let Some(ref authority) = authority
+        && let Ok(value) = HeaderValue::from_str(authority)
     {
         headers.insert(header::HOST, value);
     }
+
+    let scheme_str = match request.get_scheme() {
+        Some(Scheme::Https) => Some("https".to_owned()),
+        Some(Scheme::Other(other)) if !other.eq_ignore_ascii_case("http") => Some(other),
+        _ => None,
+    };
+    let uri: Uri = if path_and_query == "*" {
+        Uri::try_from("*").map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+    } else if let Some(scheme) = scheme_str {
+        let host = authority
+            .as_deref()
+            .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
+        if let Some(host) = host {
+            let full = if path_and_query.starts_with('/') {
+                format!("{scheme}://{host}{path_and_query}")
+            } else {
+                format!("{scheme}://{host}/{path_and_query}")
+            };
+            Uri::try_from(full).map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+        } else {
+            path_and_query
+                .parse()
+                .map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+        }
+    } else {
+        path_and_query
+            .parse()
+            .map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+    };
 
     let declared_len = headers
         .get(header::CONTENT_LENGTH)
