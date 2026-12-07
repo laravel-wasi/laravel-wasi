@@ -603,6 +603,11 @@ async fn handle_conn(
                 let mut req = httparse::Request::new(&mut hdrs);
                 match req.parse(&read_buf) {
                     Ok(httparse::Status::Complete(hlen)) => {
+                        if hlen > MAX_REQ_HEADER_BYTES {
+                            send_simple_error(&mut stream, "431 Request Header Fields Too Large")
+                                .await;
+                            return;
+                        }
                         let Some(method_code) = (match req.method {
                             Some("GET") => Some(0u32),
                             Some("HEAD") => Some(1),

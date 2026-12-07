@@ -157,7 +157,10 @@ def servers(args):
             "{addr}",
         ]
 
-    if args.include_workerd or (args.server and "workerd" in args.server):
+    want_workerd = (
+        ("workerd" in args.server) if args.server else args.include_workerd
+    )
+    if want_workerd:
         workerd_bin = shutil.which("workerd")
         if not workerd_bin:
             import glob
