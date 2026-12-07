@@ -1,0 +1,9 @@
+/target
+/workers/target
+/workers/build
+/.wrangler
+/workers/.wrangler
+/__pycache__
+/results/*/*.json
+/results/*/*.log
+/results/latest

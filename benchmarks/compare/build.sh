@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+WASI_SDK_PATH="${WASI_SDK_PATH:-$ROOT/.wasi-sdk}"
+
+echo "==> Building native release binary"
+(cd "$HERE" && cargo build --release)
+
+echo "==> Building wasm32-wasip2 release component"
+(
+  cd "$HERE"
+  CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" \
+  AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar" \
+  CFLAGS_wasm32_wasip2="--sysroot=${WASI_SDK_PATH}/share/wasi-sysroot" \
+  RUSTFLAGS="--cfg tokio_unstable" \
+    cargo build --release --target wasm32-wasip2
+)
+
+echo "==> Building laravel-wasi-host release binary"
+(cd "$ROOT" && cargo build --release -p laravel-wasi-host-core --bin laravel-wasi-host)
+
+if command -v worker-build >/dev/null 2>&1; then
+  echo "==> Building Cloudflare Workers bundle"
+  (cd "$HERE/workers" && worker-build --release)
+else
+  echo "==> Skipping Cloudflare Workers bundle (worker-build not in PATH)"
+fi

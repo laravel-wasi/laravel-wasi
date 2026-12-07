@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="description" content="Laravel Rust + Inertia counter benchmark page">
+        <link rel="icon" href="data:,">
+        <title>{{ page.props.name }}</title>
+        {{ vite("resources/js/app.tsx") }}
+        {{ inertia_head }}
+    </head>
+    <body>
+        <nav class="flex gap-4 justify-center p-4 bg-[#1a2332] text-[#00d4aa]">
+            <a href="/">Home</a>
+            <a href="/about">About</a>
+        </nav>
+        <main>
+            {{ inertia }}
+        </main>
+    </body>
+</html>

@@ -1,0 +1,35 @@
+[package]
+name = "laravel-wasi-bench-compare"
+description = "Port of leptos_wasi benchmarks/compare counter app to laravel-wasi with Inertia for cross-runtime baseline benchmarking."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+name = "compare_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laravel-wasi-bench-compare"
+path = "src/main.rs"
+
+[dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["inertia", "minijinja"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", features = ["inertia", "minijinja"] }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "inertia", "minijinja"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "inertia", "minijinja"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
