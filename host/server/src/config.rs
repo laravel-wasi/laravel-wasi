@@ -33,7 +33,7 @@ pub enum EpochMode {
 
 /// Complete runtime configuration for [`crate::run`].
 #[derive(Debug, Clone)]
-pub struct UltraConfig {
+pub struct ServerConfig {
     /// HTTP/1.1 listen address.
     pub listen: SocketAddr,
     /// Number of `SO_REUSEPORT` worker threads.
@@ -83,64 +83,62 @@ pub struct UltraConfig {
     pub tls_key: Option<PathBuf>,
 }
 
-impl UltraConfig {
+impl ServerConfig {
     /// Parse configuration from command-line arguments (excluding `argv[0]`) and environment variables.
     pub fn from_args<I>(args: I) -> Result<Self>
     where
         I: IntoIterator<Item = String>,
     {
-        let mut listen: SocketAddr = env_parse("LARAVEL_ULTRA_ADDR")?
+        let mut listen: SocketAddr = env_parse("LARAVEL_WASI_ADDR")?
             .unwrap_or_else(|| "127.0.0.1:18180".parse().expect("valid default addr"));
-        let mut threads: usize = match std::env::var("LARAVEL_ULTRA_THREADS") {
+        let mut threads: usize = match std::env::var("LARAVEL_WASI_THREADS") {
             Ok(v) if !v.is_empty() && !v.eq_ignore_ascii_case("auto") => v
                 .parse()
-                .map_err(|e| wasmtime::format_err!("invalid LARAVEL_ULTRA_THREADS=`{v}`: {e}"))?,
+                .map_err(|e| wasmtime::format_err!("invalid LARAVEL_WASI_THREADS=`{v}`: {e}"))?,
             _ => std::env::var("TOKIO_WORKER_THREADS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(detect_threads),
         };
         let mut instances_per_thread: usize =
-            env_parse("LARAVEL_ULTRA_INSTANCES_PER_THREAD")?.unwrap_or(16);
+            env_parse("LARAVEL_WASI_INSTANCES_PER_THREAD")?.unwrap_or(16);
         let mut max_instance_reuse_count: u64 =
-            env_parse("LARAVEL_ULTRA_MAX_REUSE")?.unwrap_or(20_000);
-        let mut max_memory_mib: usize = env_parse("LARAVEL_ULTRA_MAX_MEMORY_MIB")?.unwrap_or(256);
-        let mut max_body_bytes: usize = env_parse::<usize>("LARAVEL_ULTRA_MAX_BODY_MIB")?
+            env_parse("LARAVEL_WASI_MAX_REUSE")?.unwrap_or(20_000);
+        let mut max_memory_mib: usize = env_parse("LARAVEL_WASI_MAX_MEMORY_MIB")?.unwrap_or(256);
+        let mut max_body_bytes: usize = env_parse::<usize>("LARAVEL_WASI_MAX_BODY_MIB")?
             .map(|mib| mib.saturating_mul(1024 * 1024))
             .unwrap_or(4 * 1024 * 1024);
-        let mut timeout_ms: u64 = env_parse("LARAVEL_ULTRA_TIMEOUT_MS")?.unwrap_or(30_000);
-        let mut read_timeout_ms: u64 =
-            env_parse("LARAVEL_ULTRA_READ_TIMEOUT_MS")?.unwrap_or(10_000);
-        let mut idle_timeout_ms: u64 =
-            env_parse("LARAVEL_ULTRA_IDLE_TIMEOUT_MS")?.unwrap_or(60_000);
+        let mut timeout_ms: u64 = env_parse("LARAVEL_WASI_TIMEOUT_MS")?.unwrap_or(30_000);
+        let mut read_timeout_ms: u64 = env_parse("LARAVEL_WASI_READ_TIMEOUT_MS")?.unwrap_or(10_000);
+        let mut idle_timeout_ms: u64 = env_parse("LARAVEL_WASI_IDLE_TIMEOUT_MS")?.unwrap_or(60_000);
         let mut shutdown_timeout_ms: u64 =
-            env_parse("LARAVEL_ULTRA_SHUTDOWN_TIMEOUT_MS")?.unwrap_or(15_000);
-        let mut admin_addr: Option<SocketAddr> = env_parse("LARAVEL_ULTRA_ADMIN_ADDR")?;
-        let mut log_format = match std::env::var("LARAVEL_ULTRA_LOG_FORMAT") {
+            env_parse("LARAVEL_WASI_SHUTDOWN_TIMEOUT_MS")?.unwrap_or(15_000);
+        let mut admin_addr: Option<SocketAddr> = env_parse("LARAVEL_WASI_ADMIN_ADDR")?;
+        let mut log_format = match std::env::var("LARAVEL_WASI_LOG_FORMAT") {
             Ok(v) if v.eq_ignore_ascii_case("json") => LogFormat::Json,
             Ok(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => LogFormat::Off,
-            Ok(v) => bail!("invalid LARAVEL_ULTRA_LOG_FORMAT=`{v}` (expected `off` or `json`)"),
+            Ok(v) => bail!("invalid LARAVEL_WASI_LOG_FORMAT=`{v}` (expected `off` or `json`)"),
             Err(_) => LogFormat::Off,
         };
         let mut assets: Vec<AssetMount> = Vec::new();
         let mut assets_cache_control: Option<String> =
-            std::env::var("LARAVEL_ULTRA_ASSETS_CACHE_CONTROL").ok();
+            std::env::var("LARAVEL_WASI_ASSETS_CACHE_CONTROL").ok();
         let mut epoch_paths: Vec<String> = Vec::new();
         let mut no_epoch = false;
         let mut pooling = true;
         let mut envs: Vec<(String, String)> = Vec::new();
-        let mut module_path: Option<PathBuf> = std::env::var("LARAVEL_ULTRA_MODULE")
+        let mut module_path: Option<PathBuf> = std::env::var("LARAVEL_WASI_MODULE")
             .ok()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let mut tenants: Vec<TenantConfig> = Vec::new();
         let mut precompile: Option<PathBuf> = None;
         let mut target: Option<String> = None;
-        let mut tls_cert: Option<PathBuf> = std::env::var("LARAVEL_ULTRA_TLS_CERT")
+        let mut tls_cert: Option<PathBuf> = std::env::var("LARAVEL_WASI_TLS_CERT")
             .ok()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let mut tls_key: Option<PathBuf> = std::env::var("LARAVEL_ULTRA_TLS_KEY")
+        let mut tls_key: Option<PathBuf> = std::env::var("LARAVEL_WASI_TLS_KEY")
             .ok()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -353,7 +351,7 @@ mod tests {
 
     #[test]
     fn parses_legacy_and_production_flags() {
-        let cfg = UltraConfig::from_args([
+        let cfg = ServerConfig::from_args([
             "--listen".into(),
             "127.0.0.1:9000".into(),
             "--threads".into(),
@@ -390,7 +388,7 @@ mod tests {
 
     #[test]
     fn rejects_conflicting_epoch_flags() {
-        let err = UltraConfig::from_args([
+        let err = ServerConfig::from_args([
             "--no-epoch".into(),
             "--epoch-path".into(),
             "/api".into(),
@@ -402,7 +400,7 @@ mod tests {
 
     #[test]
     fn parses_k8s_aot_observability_and_tenant_flags() {
-        let cfg = UltraConfig::from_args([
+        let cfg = ServerConfig::from_args([
             "--threads".into(),
             "auto".into(),
             "--admin-addr".into(),
@@ -426,7 +424,7 @@ mod tests {
         assert_eq!(cfg.tenants[0].host, "a.local");
         assert_eq!(cfg.tenants[0].max_memory_mib, Some(64));
 
-        let aot = UltraConfig::from_args([
+        let aot = ServerConfig::from_args([
             "--precompile".into(),
             "out.cwasm".into(),
             "--target".into(),
@@ -438,7 +436,7 @@ mod tests {
         assert_eq!(aot.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
 
         assert!(
-            UltraConfig::from_args([
+            ServerConfig::from_args([
                 "--target".into(),
                 "x86_64-unknown-linux-gnu".into(),
                 "app.wasm".into()
@@ -446,7 +444,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            UltraConfig::from_args([
+            ServerConfig::from_args([
                 "--tenant".into(),
                 "a.local=/a.wasm".into(),
                 "--tenant".into(),

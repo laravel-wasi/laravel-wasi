@@ -11,7 +11,7 @@ use wasmtime::{
     PoolingAllocationConfig, Result, Store, Trap, TypedFunc,
 };
 
-use crate::config::{EpochMode, UltraConfig};
+use crate::config::{EpochMode, ServerConfig};
 use crate::imports::{GuestState, register_wasi_shims};
 
 const OFF_METHOD: usize = 4;
@@ -105,7 +105,7 @@ impl CompiledEngine {
     fn build(
         core_bytes: Option<&[u8]>,
         cwasm_path: Option<&Path>,
-        cfg: &UltraConfig,
+        cfg: &ServerConfig,
         epoch_enabled: bool,
         max_memory_mib: usize,
         instances_per_thread: usize,
@@ -173,7 +173,7 @@ pub(crate) struct EngineSet {
 impl EngineSet {
     pub(crate) fn load_for(
         module_path: &Path,
-        cfg: &UltraConfig,
+        cfg: &ServerConfig,
         max_memory_mib: usize,
         instances_per_thread: usize,
     ) -> Result<Self> {
@@ -287,7 +287,7 @@ impl EngineSet {
             let stop = Arc::clone(&stop_ticker);
             Some(
                 std::thread::Builder::new()
-                    .name("ultra-epoch".into())
+                    .name("wasi-epoch".into())
                     .spawn(move || {
                         while !stop.load(Ordering::Relaxed) {
                             std::thread::sleep(EPOCH_TICK);
@@ -647,7 +647,7 @@ impl WorkerPool {
         primary_engine: Arc<CompiledEngine>,
         epoch_engine: Option<Arc<CompiledEngine>>,
         epoch_paths: Vec<String>,
-        cfg: &UltraConfig,
+        cfg: &ServerConfig,
         epoch_ticks: u64,
         max_memory_mib: usize,
         instances_per_thread: usize,
@@ -923,17 +923,17 @@ mod tests {
         // Minimal valid core Wasm module header (version 1, empty sections).
         let minimal_wasm = b"\0asm\x01\0\0\0";
         let wasm_path = std::env::temp_dir().join(format!(
-            "laravel-ultra-cwasm-test-{}.wasm",
+            "laravel-wasi-cwasm-test-{}.wasm",
             std::process::id()
         ));
         let path = std::env::temp_dir().join(format!(
-            "laravel-ultra-cwasm-test-{}.cwasm",
+            "laravel-wasi-cwasm-test-{}.cwasm",
             std::process::id()
         ));
         std::fs::write(&wasm_path, minimal_wasm).unwrap();
         precompile_module(&wasm_path, &path, None, true).expect("precompile_module should succeed");
 
-        let cfg = UltraConfig::from_args([
+        let cfg = ServerConfig::from_args([
             "--epoch-path".into(),
             "/api".into(),
             "--no-pooling".into(),
@@ -1052,7 +1052,7 @@ mod tests {
             linker,
             epoch_enabled: false,
         });
-        let cfg = UltraConfig::from_args(["app.wasm".into()]).unwrap();
+        let cfg = ServerConfig::from_args(["app.wasm".into()]).unwrap();
         let mut pool = WorkerPool::new_with_limits(compiled, None, Vec::new(), &cfg, 0, 64, 1)
             .expect("pool initializes");
 

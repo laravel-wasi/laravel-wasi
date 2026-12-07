@@ -722,7 +722,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let base =
-            std::env::temp_dir().join(format!("laravel-ultra-assets-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("laravel-wasi-assets-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("public");
         let outside = base.join("outside.txt");

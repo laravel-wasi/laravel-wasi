@@ -1,4 +1,4 @@
-//! Production-ready ultra-low-overhead Wasmtime custom host for `laravel-wasi` Mailbox v2 guests.
+//! Production-ready low-overhead Wasmtime custom host for `laravel-wasi` Mailbox v2 guests.
 //!
 //! Architecture:
 //! - Per-CPU `SO_REUSEPORT` worker threads (cgroup v2/v1 quota-aware via `--threads auto`), each
@@ -35,7 +35,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use wasmtime::Result;
 
-pub use crate::config::{AssetMount, EpochMode, UltraConfig};
+pub use crate::config::{AssetMount, EpochMode, ServerConfig};
 pub use crate::k8s::{LogFormat, MetricsMode, RuntimeState, detect_threads};
 pub use crate::pool::precompile_module;
 pub use crate::tenant::TenantConfig;
@@ -75,7 +75,7 @@ struct SharedEngineBundle {
 }
 
 /// Run `laravel-wasi-server` (or precompile a `.cwasm` artifact and exit if `--precompile` is set).
-pub fn run(config: UltraConfig) -> Result<()> {
+pub fn run(config: ServerConfig) -> Result<()> {
     if let Some(ref output_path) = config.precompile {
         let input_path = config
             .module_path

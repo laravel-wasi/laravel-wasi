@@ -136,8 +136,8 @@ pub(crate) async fn serve_connection(
     };
     let handshake = tokio::select! {
         biased;
-        result = tokio::time::timeout(handshake_wait, builder.handshake(tls_stream)) => result,
         () = state.notified_shutdown() => return,
+        result = tokio::time::timeout(handshake_wait, builder.handshake(tls_stream)) => result,
     };
     let Ok(Ok(mut h2_conn)) = handshake else {
         return;
@@ -216,7 +216,7 @@ pub(crate) async fn serve_connection(
     }
 
     let close_bound = if state.is_draining() {
-        shutdown_timeout
+        state.remaining_drain(shutdown_timeout)
     } else {
         shutdown_timeout.min(GRACEFUL_CLOSE_CAP)
     };
