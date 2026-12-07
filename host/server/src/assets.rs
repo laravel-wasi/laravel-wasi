@@ -35,6 +35,7 @@ pub struct StaticAsset {
 }
 
 impl StaticAsset {
+    #[cfg(test)]
     #[inline]
     pub fn has_compressed(&self) -> bool {
         self.br.is_some() || self.gz.is_some()
@@ -47,22 +48,17 @@ impl StaticAsset {
     where
         I: IntoIterator<Item = (&'h [u8], &'h [u8])> + Clone,
     {
-        let has_compressed = self.has_compressed();
-        let variant = if has_compressed {
-            let Some(encoding) = negotiate_encoding(headers.clone(), self) else {
-                return if is_head {
-                    NOT_ACCEPTABLE_HEAD
-                } else {
-                    NOT_ACCEPTABLE_GET
-                };
+        let Some(encoding) = negotiate_encoding(headers.clone(), self) else {
+            return if is_head {
+                NOT_ACCEPTABLE_HEAD
+            } else {
+                NOT_ACCEPTABLE_GET
             };
-            match encoding {
-                Encoding::Brotli => self.br.as_ref().unwrap_or(&self.identity),
-                Encoding::Gzip => self.gz.as_ref().unwrap_or(&self.identity),
-                Encoding::Identity => &self.identity,
-            }
-        } else {
-            &self.identity
+        };
+        let variant = match encoding {
+            Encoding::Brotli => self.br.as_ref().unwrap_or(&self.identity),
+            Encoding::Gzip => self.gz.as_ref().unwrap_or(&self.identity),
+            Encoding::Identity => &self.identity,
         };
 
         if matches_if_none_match(headers, &variant.etag) {
@@ -412,8 +408,9 @@ fn parse_q<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
             continue;
         }
         let v = v.trim();
+        // RFC 9110 §12.4.2: qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
         let parsed = if let Some(frac) = v.strip_prefix("1.") {
-            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b == b'0') {
+            if frac.len() > 3 || !frac.bytes().all(|b| b == b'0') {
                 return None;
             }
             1000
@@ -423,14 +420,18 @@ fn parse_q<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
             0
         } else {
             let frac = v.strip_prefix("0.")?;
-            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            let mut val = frac.parse::<u16>().ok()?;
-            for _ in frac.len()..3 {
-                val *= 10;
+            if frac.is_empty() {
+                0
+            } else {
+                let mut val = frac.parse::<u16>().ok()?;
+                for _ in frac.len()..3 {
+                    val *= 10;
+                }
+                val
             }
-            val
         };
         q = parsed;
     }
@@ -673,11 +674,35 @@ mod tests {
         assert!(not_acc.starts_with("HTTP/1.1 406 Not Acceptable\r\n"));
         assert!(not_acc.contains("vary: accept-encoding\r\n"));
 
-        // Asset without compressed siblings omits Vary: Accept-Encoding.
+        // Trailing decimal qvalues per RFC 9110 §12.4.2 (`q=0.`, `q=1.`).
+        let trailing_zero = std::str::from_utf8(app.select_response(
+            false,
+            [(b"accept-encoding".as_slice(), b"identity;q=0.".as_slice())],
+        ))
+        .unwrap();
+        assert!(trailing_zero.starts_with("HTTP/1.1 406 Not Acceptable\r\n"));
+        let trailing_one = std::str::from_utf8(app.select_response(
+            false,
+            [(
+                b"accept-encoding".as_slice(),
+                b"gzip;q=1., br;q=0.5".as_slice(),
+            )],
+        ))
+        .unwrap();
+        assert!(trailing_one.contains("content-encoding: gzip\r\n"));
+
+        // Asset without compressed siblings omits Vary: Accept-Encoding,
+        // yet still enforces Accept-Encoding exclusions (identity;q=0 -> 406).
         let plain = store.get("/pkg/plain.css").unwrap();
         assert!(!plain.has_compressed());
         let plain_resp = std::str::from_utf8(plain.select_response(false, [])).unwrap();
         assert!(!plain_resp.contains("vary:"));
+        let plain_406 = std::str::from_utf8(plain.select_response(
+            false,
+            [(b"accept-encoding".as_slice(), b"identity;q=0".as_slice())],
+        ))
+        .unwrap();
+        assert!(plain_406.starts_with("HTTP/1.1 406 Not Acceptable\r\n"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

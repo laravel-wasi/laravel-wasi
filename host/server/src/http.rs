@@ -688,6 +688,14 @@ pub(crate) async fn handle_conn(
         if !keep_alive {
             return;
         }
+        // Release oversized per-connection read buffers after large uploads so
+        // idle keep-alive connections don't retain multi-MiB heap allocations.
+        const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+        const READ_BUF_RETAIN_CAP: usize = 8 * 1024;
+        if read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD && read_buf.len() <= READ_BUF_RETAIN_CAP
+        {
+            read_buf.shrink_to(READ_BUF_RETAIN_CAP);
+        }
     }
 }
 

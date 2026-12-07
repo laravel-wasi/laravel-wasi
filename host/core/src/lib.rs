@@ -696,8 +696,9 @@ fn parse_qvalue<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
             continue;
         }
         let v = v.trim();
+        // RFC 9110 §12.4.2: qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
         let parsed = if let Some(frac) = v.strip_prefix("1.") {
-            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b == b'0') {
+            if frac.len() > 3 || !frac.bytes().all(|b| b == b'0') {
                 return None;
             }
             1000
@@ -707,14 +708,18 @@ fn parse_qvalue<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
             0
         } else {
             let frac = v.strip_prefix("0.")?;
-            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            let mut val = frac.parse::<u16>().ok()?;
-            for _ in frac.len()..3 {
-                val *= 10;
+            if frac.is_empty() {
+                0
+            } else {
+                let mut val = frac.parse::<u16>().ok()?;
+                for _ in frac.len()..3 {
+                    val *= 10;
+                }
+                val
             }
-            val
         };
         q = parsed;
     }
@@ -744,38 +749,34 @@ fn read_asset(
         .flatten();
     let has_compressed = br_candidate.is_some() || gz_candidate.is_some();
 
-    let (candidate, content_encoding, etag_suffix) = if has_compressed {
-        let Some(encoding) = negotiate_asset_encoding(
-            accept_encoding,
-            br_candidate.is_some(),
-            gz_candidate.is_some(),
-        ) else {
-            return Some(Asset {
-                body: Vec::new(),
-                len: 0,
-                etag: None,
-                not_modified: false,
-                not_acceptable: true,
-                vary_accept_encoding: true,
-                content_encoding: None,
-                content_type: "text/plain; charset=utf-8",
-            });
-        };
-        match encoding {
-            AssetEncoding::Brotli => (
-                br_candidate.unwrap_or(base_candidate.clone()),
-                Some("br"),
-                "-br",
-            ),
-            AssetEncoding::Gzip => (
-                gz_candidate.unwrap_or(base_candidate.clone()),
-                Some("gzip"),
-                "-gz",
-            ),
-            AssetEncoding::Identity => (base_candidate.clone(), None, ""),
-        }
-    } else {
-        (base_candidate.clone(), None, "")
+    let Some(encoding) = negotiate_asset_encoding(
+        accept_encoding,
+        br_candidate.is_some(),
+        gz_candidate.is_some(),
+    ) else {
+        return Some(Asset {
+            body: Vec::new(),
+            len: 0,
+            etag: None,
+            not_modified: false,
+            not_acceptable: true,
+            vary_accept_encoding: true,
+            content_encoding: None,
+            content_type: "text/plain; charset=utf-8",
+        });
+    };
+    let (candidate, content_encoding, etag_suffix) = match encoding {
+        AssetEncoding::Brotli => (
+            br_candidate.unwrap_or(base_candidate.clone()),
+            Some("br"),
+            "-br",
+        ),
+        AssetEncoding::Gzip => (
+            gz_candidate.unwrap_or(base_candidate.clone()),
+            Some("gzip"),
+            "-gz",
+        ),
+        AssetEncoding::Identity => (base_candidate.clone(), None, ""),
     };
 
     let metadata = std::fs::metadata(&candidate).ok()?;
@@ -1298,6 +1299,43 @@ mod tests {
             header(&not_acc, http::header::VARY).as_deref(),
             Some("accept-encoding")
         );
+
+        // Trailing decimal qvalues per RFC 9110 §12.4.2 (`q=0.`, `q=1.`).
+        let trailing_zero = try_serve_asset(
+            dir.as_path(),
+            &http::Method::GET,
+            "/build/assets/app.js",
+            None,
+            Some("identity;q=0."),
+        )
+        .await
+        .unwrap();
+        assert_eq!(trailing_zero.status(), StatusCode::NOT_ACCEPTABLE);
+        let trailing_one = try_serve_asset(
+            dir.as_path(),
+            &http::Method::GET,
+            "/build/assets/app.js",
+            None,
+            Some("gzip;q=1., br;q=0.5"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            header(&trailing_one, http::header::CONTENT_ENCODING).as_deref(),
+            Some("gzip")
+        );
+
+        // Uncompressed asset still enforces identity;q=0 -> 406.
+        let plain_406 = try_serve_asset(
+            dir.as_path(),
+            &http::Method::GET,
+            "/build/assets/app-DiwrgTda.js",
+            None,
+            Some("identity;q=0"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_406.status(), StatusCode::NOT_ACCEPTABLE);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
