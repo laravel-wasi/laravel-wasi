@@ -1,6 +1,6 @@
 [package]
-name = "laravel-wasi-ultra-host"
-description = "Production-ready ultra-low-overhead SO_REUSEPORT + AOT + Mailbox v2 custom Wasmtime host for laravel-wasi."
+name = "laravel-wasi-server"
+description = "High-throughput SO_REUSEPORT + AOT + Mailbox v2 Wasmtime server for laravel-wasi."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,11 +11,11 @@ repository.workspace = true
 workspace = true
 
 [lib]
-name = "laravel_wasi_ultra_host"
+name = "laravel_wasi_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "laravel-wasi-ultra-host"
+name = "laravel-wasi-server"
 path = "src/main.rs"
 
 [dependencies]
