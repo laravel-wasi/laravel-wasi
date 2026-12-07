@@ -26,6 +26,7 @@ pub(crate) struct GuestState {
     cached_realloc: Option<TypedFunc<(u32, u32, u32, u32), u32>>,
     crypto_scratch: Vec<u8>,
     json_scratch: Vec<u8>,
+    pub(crate) ext_req_body: Vec<u8>,
 }
 
 impl std::fmt::Debug for GuestState {
@@ -52,6 +53,16 @@ impl GuestState {
             cached_realloc: None,
             crypto_scratch: Vec::with_capacity(1024),
             json_scratch: Vec::with_capacity(1024),
+            ext_req_body: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear_ext_req_body(&mut self) {
+        const MAX_RETAINED_EXT_BODY: usize = 256 * 1024;
+        if self.ext_req_body.capacity() > MAX_RETAINED_EXT_BODY {
+            self.ext_req_body = Vec::new();
+        } else {
+            self.ext_req_body.clear();
         }
     }
 }
@@ -309,6 +320,23 @@ pub(crate) fn register_wasi_shims(linker: &mut Linker<GuestState>) -> Result<()>
             let (data, state) = mem.data_and_store_mut(&mut cx);
             Ok(encrypt_aes256_cbc_payload_in_mem(
                 data, state, key_ptr, key_len, pt_ptr, pt_len, out_ptr, out_cap,
+            ))
+        },
+    )?;
+
+    // Optional streaming request-body reader for Mailbox v2 guests handling payloads > 64 KiB.
+    linker.func_wrap(
+        "laravel:body",
+        "read_req_body",
+        |mut cx: Caller<'_, GuestState>, offset: u32, dst_ptr: u32, max_len: u32| -> Result<i32> {
+            let mem = get_mem(&mut cx)?;
+            let (data, state) = mem.data_and_store_mut(&mut cx);
+            Ok(read_req_body_in_mem(
+                data,
+                &state.ext_req_body,
+                offset,
+                dst_ptr,
+                max_len,
             ))
         },
     )?;
@@ -662,6 +690,27 @@ fn encrypt_aes256_cbc_payload_in_mem(
     i32::try_from(written).unwrap_or(-1)
 }
 
+#[inline]
+fn read_req_body_in_mem(
+    data: &mut [u8],
+    body: &[u8],
+    offset: u32,
+    dst_ptr: u32,
+    max_len: u32,
+) -> i32 {
+    let Some(dst) = checked_range(dst_ptr, max_len, data.len()) else {
+        return -1;
+    };
+    let off = offset as usize;
+    if off >= body.len() || max_len == 0 {
+        return 0;
+    }
+    let avail = body.len() - off;
+    let n = avail.min(max_len as usize).min(i32::MAX as usize);
+    data[dst.start..dst.start + n].copy_from_slice(&body[off..off + n]);
+    n as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,6 +889,27 @@ mod tests {
             encrypt_aes256_cbc_payload_in_mem(&mut mem, &mut state, 0, 16, 64, 16, 256, 1024),
             -1
         );
+    }
+
+    #[test]
+    fn read_req_body_streams_in_chunks_and_checks_bounds() {
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut mem = vec![0u8; 256];
+        let mut collected = Vec::new();
+        let mut off = 0u32;
+        loop {
+            let n = read_req_body_in_mem(&mut mem, &body, off, 16, 128);
+            assert!(n >= 0);
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&mem[16..16 + n as usize]);
+            off += n as u32;
+        }
+        assert_eq!(collected, body);
+        // Past EOF returns 0; out-of-bounds destination returns -1.
+        assert_eq!(read_req_body_in_mem(&mut mem, &body, 2000, 0, 64), 0);
+        assert_eq!(read_req_body_in_mem(&mut mem, &body, 0, 200, 128), -1);
     }
 
     #[test]

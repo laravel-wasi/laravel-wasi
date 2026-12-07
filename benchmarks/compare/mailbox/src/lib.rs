@@ -33,6 +33,59 @@ use tower::ServiceExt as _;
 const TARGET_CAP: usize = 4096;
 const REQ_HEADERS_CAP: usize = 16384;
 const REQ_BODY_CAP: usize = 65536;
+const FLAG_STREAM_REQ_BODY: u32 = 1;
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "laravel:body")]
+unsafe extern "C" {
+    fn read_req_body(offset: u32, dst_ptr: u32, max_len: u32) -> i32;
+}
+
+/// On-demand streaming body pulling >64 KiB request payloads in chunks from `laravel-wasi-server`.
+struct HostStreamBody {
+    offset: usize,
+    total: usize,
+}
+
+impl http_body::Body for HostStreamBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if self.offset >= self.total {
+            return Poll::Ready(None);
+        }
+        let remaining = self.total - self.offset;
+        let to_read = remaining.min(REQ_BODY_CAP);
+        let mut buf = vec![0u8; to_read];
+        #[cfg(target_arch = "wasm32")]
+        let n = unsafe { read_req_body(self.offset as u32, buf.as_mut_ptr() as u32, to_read as u32) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let n: i32 = 0;
+        if n < 0 {
+            return Poll::Ready(Some(Err(std::io::Error::other("host read_req_body failed"))));
+        }
+        if n == 0 {
+            self.offset = self.total;
+            return Poll::Ready(None);
+        }
+        let n = (n as usize).min(to_read);
+        buf.truncate(n);
+        self.offset += n;
+        Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(buf)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.offset >= self.total
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact((self.total.saturating_sub(self.offset)) as u64)
+    }
+}
 
 #[repr(C, align(8))]
 struct Mailbox {
@@ -49,7 +102,8 @@ struct Mailbox {
     resp_headers_len: u32,
     resp_body_ptr: u32,
     resp_body_len: u32,
-    _pad: [u32; 3],
+    flags: u32,
+    _pad: [u32; 2],
     target: [u8; TARGET_CAP],
     req_headers: [u8; REQ_HEADERS_CAP],
     req_body: [u8; REQ_BODY_CAP],
@@ -69,7 +123,8 @@ static mut MAILBOX: Mailbox = Mailbox {
     resp_headers_len: 0,
     resp_body_ptr: 0,
     resp_body_len: 0,
-    _pad: [0; 3],
+    flags: FLAG_STREAM_REQ_BODY,
+    _pad: [0; 2],
     target: [0; TARGET_CAP],
     req_headers: [0; REQ_HEADERS_CAP],
     req_body: [0; REQ_BODY_CAP],
@@ -173,11 +228,16 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
         }
     }
 
-    let req_body_len = (mb.req_body_len as usize).min(REQ_BODY_CAP);
+    let req_body_len = mb.req_body_len as usize;
     let body = if req_body_len == 0 {
         axum::body::Body::empty()
-    } else {
+    } else if req_body_len <= REQ_BODY_CAP {
         axum::body::Body::from(Bytes::copy_from_slice(&mb.req_body[..req_body_len]))
+    } else {
+        axum::body::Body::new(HostStreamBody {
+            offset: 0,
+            total: req_body_len,
+        })
     };
 
     let mut req = Request::new(body);

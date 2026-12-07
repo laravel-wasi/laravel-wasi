@@ -598,11 +598,10 @@ pub(crate) async fn handle_conn(
             if let Ok(path_str) = std::str::from_utf8(target)
                 && let Some(asset) = assets.get(path_str)
             {
-                let slice = if method_code == 1 {
-                    &asset.response[..asset.head_len]
-                } else {
-                    &asset.response[..]
-                };
+                let header_iter = hdr_ranges
+                    .iter()
+                    .map(|(kr, vr)| (&read_buf[kr.clone()], &read_buf[vr.clone()]));
+                let slice = asset.select_response(method_code == 1, header_iter);
                 if !write_all_with_timeout(
                     &mut stream,
                     slice,
@@ -688,6 +687,14 @@ pub(crate) async fn handle_conn(
         read_buf.drain(..total_len);
         if !keep_alive {
             return;
+        }
+        // Release oversized per-connection read buffers after large uploads so
+        // idle keep-alive connections don't retain multi-MiB heap allocations.
+        const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+        const READ_BUF_RETAIN_CAP: usize = 8 * 1024;
+        if read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD && read_buf.len() <= READ_BUF_RETAIN_CAP
+        {
+            read_buf.shrink_to(READ_BUF_RETAIN_CAP);
         }
     }
 }

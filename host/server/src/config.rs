@@ -89,7 +89,7 @@ impl UltraConfig {
         let mut max_memory_mib: usize = env_parse("LARAVEL_ULTRA_MAX_MEMORY_MIB")?.unwrap_or(256);
         let mut max_body_bytes: usize = env_parse::<usize>("LARAVEL_ULTRA_MAX_BODY_MIB")?
             .map(|mib| mib.saturating_mul(1024 * 1024))
-            .unwrap_or(64 * 1024);
+            .unwrap_or(4 * 1024 * 1024);
         let mut timeout_ms: u64 = env_parse("LARAVEL_ULTRA_TIMEOUT_MS")?.unwrap_or(30_000);
         let mut read_timeout_ms: u64 =
             env_parse("LARAVEL_ULTRA_READ_TIMEOUT_MS")?.unwrap_or(10_000);
