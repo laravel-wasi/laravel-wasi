@@ -60,6 +60,7 @@ pub struct RuntimeState {
     duration_count: AtomicU64,
     worker_threads: usize,
     track_metrics: bool,
+    drain_started: Mutex<Option<std::time::Instant>>,
     shutdown: Notify,
     drained: Notify,
     finished_notify: Notify,
@@ -82,6 +83,7 @@ impl RuntimeState {
             duration_count: AtomicU64::new(0),
             worker_threads,
             track_metrics: metrics == MetricsMode::Enabled,
+            drain_started: Mutex::new(None),
             shutdown: Notify::new(),
             drained: Notify::new(),
             finished_notify: Notify::new(),
@@ -134,6 +136,11 @@ impl RuntimeState {
     /// Initiates graceful shutdown: flips `/readyz` to 503 and wakes workers.
     pub fn begin_drain(&self) {
         if !self.draining.swap(true, Ordering::AcqRel) {
+            *self
+                .drain_started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
             self.shutdown.notify_waiters();
             if self.in_flight.load(Ordering::Acquire) == 0 {
                 self.drained.notify_waiters();
@@ -150,20 +157,29 @@ impl RuntimeState {
         notified.await;
     }
 
-    /// Waits until all in-flight requests finish or `timeout` elapses.
+    /// Waits until all in-flight requests finish or the shared shutdown deadline elapses.
     ///
+    /// Computes the remaining budget from when `begin_drain()` was called so synchronous guest
+    /// work that delays a worker's return to the event loop cannot extend the pod's drain window.
     /// Returns the number of requests still in flight (`0` on clean drain).
     pub async fn wait_drained(&self, timeout: Duration) -> usize {
-        let _ = tokio::time::timeout(timeout, async {
-            loop {
-                let notified = self.drained.notified();
-                if self.in_flight.load(Ordering::Acquire) == 0 {
-                    return;
+        let remaining = self
+            .drain_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or(timeout, |started| timeout.saturating_sub(started.elapsed()));
+        if !remaining.is_zero() {
+            let _ = tokio::time::timeout(remaining, async {
+                loop {
+                    let notified = self.drained.notified();
+                    if self.in_flight.load(Ordering::Acquire) == 0 {
+                        return;
+                    }
+                    notified.await;
                 }
-                notified.await;
-            }
-        })
-        .await;
+            })
+            .await;
+        }
         self.in_flight.load(Ordering::Acquire)
     }
 
@@ -549,12 +565,17 @@ impl Drop for PeerSlotGuard {
 
 /// Runs the lightweight Kubernetes admin server (`/healthz`, `/livez`, `/readyz`, `/metrics`) on
 /// `addr` until all workers finish shutting down.
+#[allow(dead_code)]
 pub async fn run_admin(addr: SocketAddr, state: Arc<RuntimeState>) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
     serve_admin_listener(listener, state).await
 }
 
-async fn serve_admin_listener(listener: TcpListener, state: Arc<RuntimeState>) -> Result<()> {
+/// Serves the admin HTTP endpoints on a pre-bound `TcpListener` until all workers finish.
+pub(crate) async fn serve_admin_listener(
+    listener: TcpListener,
+    state: Arc<RuntimeState>,
+) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
     let per_ip = Arc::new(PeerSlots::new());
     loop {
@@ -584,11 +605,26 @@ async fn serve_admin_listener(listener: TcpListener, state: Arc<RuntimeState>) -
 
 async fn handle_admin_conn(mut stream: TcpStream, state: Arc<RuntimeState>) {
     let mut buf = [0u8; 2048];
-    let n = match stream.read(&mut buf).await {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let line = buf[..n].split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let mut len = 0usize;
+    loop {
+        if len >= buf.len() {
+            break;
+        }
+        match stream.read(&mut buf[len..]).await {
+            Ok(0) => break,
+            Ok(n) => {
+                len += n;
+                if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") || buf[..len].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if len == 0 {
+        return;
+    }
+    let line = buf[..len].split(|&b| b == b'\n').next().unwrap_or(&[]);
     let mut parts = std::str::from_utf8(line).unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("");
@@ -738,6 +774,18 @@ mod tests {
         );
         state.set_ready();
         assert!(get(addr, "/readyz").await.starts_with("HTTP/1.1 200 OK"));
+        // Fragmented TCP request line across two writes must still succeed.
+        {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /re").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            s.write_all(b"adyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.starts_with("HTTP/1.1 200 OK"));
+        }
         assert!(get(addr, "/metrics").await.contains("laravel_wasi_ready 1"));
         state.begin_drain();
         assert!(

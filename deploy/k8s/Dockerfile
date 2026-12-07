@@ -14,6 +14,7 @@ RUN cargo build --release -p laravel-wasi-server
 ARG WASM_MODULE
 ARG ASSETS_DIR=public
 COPY ${WASM_MODULE} /tmp/app.wasm
+COPY ${ASSETS_DIR} /tmp/public
 RUN /src/target/release/laravel-wasi-server \
       --precompile /tmp/app.cwasm \
       /tmp/app.wasm
@@ -21,7 +22,7 @@ RUN /src/target/release/laravel-wasi-server \
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /src/target/release/laravel-wasi-server /usr/local/bin/laravel-wasi-server
 COPY --from=builder /tmp/app.cwasm /app/app.cwasm
-COPY public /app/public
+COPY --from=builder /tmp/public /app/public
 
 EXPOSE 8080 9090
 ENTRYPOINT ["/usr/local/bin/laravel-wasi-server"]

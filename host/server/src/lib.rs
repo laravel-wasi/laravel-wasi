@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, mpsc};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
@@ -39,7 +39,7 @@ pub use crate::tenant::TenantConfig;
 
 use crate::assets::AssetStore;
 use crate::http::{HttpTimeouts, TenantSlot, WorkerClock, WorkerRouter, handle_conn};
-use crate::k8s::{AccessLogger, run_admin, wait_for_shutdown_signal};
+use crate::k8s::{AccessLogger, serve_admin_listener, wait_for_shutdown_signal};
 use crate::pool::{CompiledEngine, EngineSet, WorkerPool};
 
 fn bind_reuseport(addr: SocketAddr) -> Result<TcpListener> {
@@ -153,9 +153,18 @@ pub fn run(config: UltraConfig) -> Result<()> {
         max_body_bytes: config.max_body_bytes,
     };
 
+    // Bind the optional admin listener synchronously before spawning workers so port conflicts
+    // fail fast instead of leaving HTTP workers running without probes.
+    let std_admin_listener = if let Some(addr) = config.admin_addr {
+        let l = std::net::TcpListener::bind(addr)?;
+        l.set_nonblocking(true)?;
+        Some(l)
+    } else {
+        None
+    };
+
     // Spawn control thread for SIGTERM/SIGINT graceful drain + optional Kubernetes admin server.
     let control_state = Arc::clone(&state);
-    let admin_addr = config.admin_addr;
     let control_thread = std::thread::Builder::new()
         .name("laravel-control".into())
         .spawn(move || -> Result<()> {
@@ -168,8 +177,9 @@ pub fn run(config: UltraConfig) -> Result<()> {
                     wait_for_shutdown_signal().await;
                     sig_state.begin_drain();
                 });
-                if let Some(addr) = admin_addr {
-                    run_admin(addr, Arc::clone(&control_state)).await?;
+                if let Some(std_listener) = std_admin_listener {
+                    let listener = TcpListener::from_std(std_listener)?;
+                    serve_admin_listener(listener, Arc::clone(&control_state)).await?;
                 } else {
                     control_state.notified_finished().await;
                 }
@@ -177,7 +187,7 @@ pub fn run(config: UltraConfig) -> Result<()> {
             })
         })?;
 
-    let ready_barrier = Arc::new(Barrier::new(config.threads + 1));
+    let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
     let mut handles = Vec::with_capacity(config.threads);
     for idx in 0..config.threads {
         let cfg = config.clone();
@@ -185,34 +195,20 @@ pub fn run(config: UltraConfig) -> Result<()> {
         let tenant_bundles = tenant_bundles.clone();
         let state = Arc::clone(&state);
         let access_log = access_log.clone();
-        let barrier = Arc::clone(&ready_barrier);
+        let tx = ready_tx.clone();
 
         let handle = std::thread::Builder::new()
             .name(format!("laravel-w-{idx}"))
             .spawn(move || -> Result<()> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let local = tokio::task::LocalSet::new();
-                rt.block_on(local.run_until(async move {
-                    let router = if tenant_bundles.is_empty() {
-                        let b = default_bundle.expect("validated non-empty default bundle");
-                        let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
-                            b.primary,
-                            b.epoch_only,
-                            b.epoch_paths,
-                            &cfg,
-                            b.epoch_ticks,
-                            b.max_memory_mib,
-                            b.instances_per_thread,
-                        )?));
-                        Rc::new(WorkerRouter::Single {
-                            pool,
-                            assets: b.assets,
-                        })
-                    } else {
-                        let mut map = HashMap::with_capacity(tenant_bundles.len());
-                        for (host, b) in tenant_bundles {
+                let err_tx = tx.clone();
+                let init_and_run = || -> Result<()> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let local = tokio::task::LocalSet::new();
+                    rt.block_on(local.run_until(async move {
+                        let router = if tenant_bundles.is_empty() {
+                            let b = default_bundle.expect("validated non-empty default bundle");
                             let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
                                 b.primary,
                                 b.epoch_only,
@@ -222,76 +218,135 @@ pub fn run(config: UltraConfig) -> Result<()> {
                                 b.max_memory_mib,
                                 b.instances_per_thread,
                             )?));
-                            map.insert(
-                                host,
-                                TenantSlot {
-                                    pool,
-                                    assets: b.assets,
-                                },
-                            );
-                        }
-                        let default = if let Some(b) = default_bundle {
-                            let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
-                                b.primary,
-                                b.epoch_only,
-                                b.epoch_paths,
-                                &cfg,
-                                b.epoch_ticks,
-                                b.max_memory_mib,
-                                b.instances_per_thread,
-                            )?));
-                            Some(TenantSlot {
+                            Rc::new(WorkerRouter::Single {
                                 pool,
                                 assets: b.assets,
                             })
                         } else {
-                            None
+                            let mut map = HashMap::with_capacity(tenant_bundles.len());
+                            for (host, b) in tenant_bundles {
+                                let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
+                                    b.primary,
+                                    b.epoch_only,
+                                    b.epoch_paths,
+                                    &cfg,
+                                    b.epoch_ticks,
+                                    b.max_memory_mib,
+                                    b.instances_per_thread,
+                                )?));
+                                map.insert(
+                                    host,
+                                    TenantSlot {
+                                        pool,
+                                        assets: b.assets,
+                                    },
+                                );
+                            }
+                            let default = if let Some(b) = default_bundle {
+                                let pool = Rc::new(RefCell::new(WorkerPool::new_with_limits(
+                                    b.primary,
+                                    b.epoch_only,
+                                    b.epoch_paths,
+                                    &cfg,
+                                    b.epoch_ticks,
+                                    b.max_memory_mib,
+                                    b.instances_per_thread,
+                                )?));
+                                Some(TenantSlot {
+                                    pool,
+                                    assets: b.assets,
+                                })
+                            } else {
+                                None
+                            };
+                            Rc::new(WorkerRouter::Multi {
+                                tenants: map,
+                                default,
+                            })
                         };
-                        Rc::new(WorkerRouter::Multi {
-                            tenants: map,
-                            default,
-                        })
-                    };
 
-                    let clock = WorkerClock::spawn();
-                    let listener = bind_reuseport(cfg.listen)?;
-                    barrier.wait();
+                        let clock = WorkerClock::spawn();
+                        let listener = bind_reuseport(cfg.listen)?;
+                        let _ = tx.send(Ok(()));
 
-                    loop {
-                        tokio::select! {
-                            biased;
-                            () = state.notified_shutdown() => break,
-                            accepted = listener.accept() => {
-                                let (stream, _) = accepted?;
-                                let router = Rc::clone(&router);
-                                let clock = clock.clone_handle();
-                                let conn_state = Arc::clone(&state);
-                                let conn_log = access_log.clone();
-                                tokio::task::spawn_local(handle_conn(
-                                    stream, router, timeouts, clock, conn_state, conn_log,
-                                ));
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = state.notified_shutdown() => break,
+                                accepted = listener.accept() => {
+                                    let (stream, _) = accepted?;
+                                    let router = Rc::clone(&router);
+                                    let clock = clock.clone_handle();
+                                    let conn_state = Arc::clone(&state);
+                                    let conn_log = access_log.clone();
+                                    tokio::task::spawn_local(handle_conn(
+                                        stream, router, timeouts, clock, conn_state, conn_log,
+                                    ));
+                                }
                             }
                         }
-                    }
 
-                    // Drain in-flight requests on this worker up to `shutdown_timeout`.
-                    let _ = state.wait_drained(cfg.shutdown_timeout).await;
-                    Ok(())
-                }))
+                        // Drain in-flight requests on this worker up to the shared shutdown deadline.
+                        let _ = state.wait_drained(cfg.shutdown_timeout).await;
+                        Ok(())
+                    }))
+                };
+                let res = init_and_run();
+                if let Err(ref e) = res {
+                    let _ = err_tx.send(Err(e.to_string()));
+                }
+                res
             })?;
         handles.push(handle);
     }
+    drop(ready_tx);
 
-    ready_barrier.wait();
-    state.set_ready();
+    let mut startup_err: Option<String> = None;
+    for _ in 0..config.threads {
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                startup_err.get_or_insert(msg);
+                state.begin_drain();
+            }
+            Err(_) => {
+                startup_err.get_or_insert_with(|| "worker exited during startup".into());
+                state.begin_drain();
+                break;
+            }
+        }
+    }
 
+    if startup_err.is_none() {
+        state.set_ready();
+    }
+
+    let mut first_worker_err: Option<wasmtime::Error> = None;
     for h in handles {
-        h.join()
-            .map_err(|_| wasmtime::format_err!("worker panicked"))??;
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_worker_err.is_none() {
+                    first_worker_err = Some(e);
+                }
+            }
+            Err(_) => {
+                if first_worker_err.is_none() {
+                    first_worker_err = Some(wasmtime::format_err!("worker panicked"));
+                }
+            }
+        }
     }
     state.mark_finished();
-    control_thread
+    let control_res = control_thread
         .join()
-        .map_err(|_| wasmtime::format_err!("control thread panicked"))??;
-    Ok(())
+        .map_err(|_| wasmtime::format_err!("control thread panicked"))?;
+
+    if let Some(err) = first_worker_err {
+        return Err(err);
+    }
+    if let Some(msg) = startup_err {
+        return Err(wasmtime::format_err!("{msg}"));
+    }
+    control_res
 }

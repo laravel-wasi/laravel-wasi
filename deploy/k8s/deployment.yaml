@@ -67,3 +67,27 @@ spec:
     - name: http
       port: 80
       targetPort: http
+---
+# Restrict unauthenticated admin probes & Prometheus /metrics (port 9090) to monitoring pods only.
+# Kubelet liveness/readiness probes originate from the node and bypass pod-selector ingress rules.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: laravel-wasi-admin-restrict
+spec:
+  podSelector:
+    matchLabels:
+      app: laravel-wasi
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090

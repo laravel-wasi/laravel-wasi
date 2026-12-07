@@ -535,6 +535,10 @@ pub(crate) async fn handle_conn(
             }
         };
 
+        // Count the request as in-flight as soon as headers are parsed so SIGTERM drain waits
+        // for in-progress request body uploads instead of dropping them mid-transfer.
+        let _in_flight = state.track_in_flight();
+
         let (total_len, decoded_chunked) = if is_chunked {
             let mut decoder = ChunkedDecoder::new(timeouts.max_body_bytes);
             loop {
@@ -619,7 +623,6 @@ pub(crate) async fn handle_conn(
             (total_len, None)
         };
 
-        let _in_flight = state.track_in_flight();
         let req_start = observe.then(Instant::now);
         let method_bytes: &[u8] = match method_code {
             0 => b"GET",
