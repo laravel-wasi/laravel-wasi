@@ -32,10 +32,10 @@ One Laravel + Inertia application (`upstream/src/main.rs` for unmodified upstrea
 
 ```sh
 ./build.sh
-python3 bench.py --oha /path/to/oha --output results/4cpu
-python3 bench.py --oha /path/to/oha --server-cpus 0 --concurrency 16 --include-workerd --output results/1cpu
-python3 summarize.py results/4cpu/measurements.csv
-python3 summarize.py results/1cpu/measurements.csv
+python3 bench.py --oha /path/to/oha --output results/local-4cpu
+python3 bench.py --oha /path/to/oha --server-cpus 0 --concurrency 16 --include-workerd --output results/local-1cpu
+python3 summarize.py results/local-4cpu/measurements.csv
+python3 summarize.py results/local-1cpu/measurements.csv
 ```
 
 `bench.py` pins each server to `--server-cpus` (with `TOKIO_WORKER_THREADS` equal to server CPU count) and `oha` to `--client-cpus` (`4-7`), verifies HTTP 200 and expected body substring on every endpoint before loading, then runs a 2 s warmup and an 8 s measurement per endpoint across 3 rotated rounds. Any run with errors or a non-200 status is rejected.

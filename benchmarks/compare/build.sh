@@ -4,7 +4,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Pin build outputs to the repository target directory so bench.py, laravel.toml,
+# and spin.toml always launch the freshly built artifacts.
+export CARGO_TARGET_DIR="$ROOT/target"
 WASI_SDK_PATH="${WASI_SDK_PATH:-$ROOT/.wasi-sdk}"
 
 echo "==> Building unmodified upstream laravel-rust v0.2.0 native binary"

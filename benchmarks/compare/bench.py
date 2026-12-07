@@ -326,7 +326,9 @@ def main():
     addr = f"127.0.0.1:{args.port}"
     base = f"http://{addr}"
 
-    with (args.output / "measurements.csv").open("w", newline="") as data:
+    final_csv = args.output / "measurements.csv"
+    tmp_csv = args.output / "measurements.csv.tmp"
+    with tmp_csv.open("w", newline="") as data:
         writer = csv.writer(data, lineterminator="\n")
         writer.writerow(
             ("server", "round", "endpoint", "rps", "p50_ms", "p99_ms", "peak_rss_kib")
@@ -366,6 +368,7 @@ def main():
                         writer.writerow(row)
                         data.flush()
                         print(*row, sep="\t", flush=True)
+    os.replace(tmp_csv, final_csv)
 
 
 if __name__ == "__main__":

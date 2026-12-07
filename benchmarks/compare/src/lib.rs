@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub const INERTIA_VERSION: &str = "bench-v1";
 const COUNTER_JS: &str = include_str!("../public/pkg/counter.js");
+const APP_JS: &str = include_str!("../public/build/assets/app.js");
 
 pub struct HandleInertiaRequests;
 
@@ -101,10 +102,22 @@ async fn static_counter_js() -> Response {
     ))
 }
 
+async fn static_app_js() -> Response {
+    Response::new((
+        StatusCode::OK,
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "public, max-age=31536000, immutable"),
+        ],
+        APP_JS,
+    ))
+}
+
 fn web_routes(router: &mut Router) {
     router.get("/", counter_page);
     router.get("/about", about_page);
     router.get("/pkg/counter.js", static_counter_js);
+    router.get("/build/assets/app.js", static_app_js);
 }
 
 fn api_routes(router: &mut Router) {

@@ -5,6 +5,9 @@
 /.wrangler
 /workers/.wrangler
 /__pycache__
+/results/local-*
+*.server.log
+*.tmp
 /results/*/*.json
 /results/*/*.log
 /results/latest
