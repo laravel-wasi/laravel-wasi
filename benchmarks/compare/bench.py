@@ -79,8 +79,10 @@ def find_bin(preferred: str | None, fallback_path: Path, name: str) -> str:
 
 def servers(args):
     wasm = ROOT / "target/wasm32-wasip2/release/laravel-wasi-bench-compare.wasm"
+    mailbox_wasm = ROOT / "target/wasm32-wasip2/release/laravel_wasi_bench_compare_mailbox.wasm"
     upstream_bin = ROOT / "target/release/laravel-rust-bench-upstream"
     host_bin = ROOT / "target/release/laravel-wasi-host"
+    ultra_host_bin = ROOT / "target/release/laravel-wasi-ultra-host"
     wasmtime_bin = find_bin(args.wasmtime, ROOT / ".wasmtime/wasmtime", "wasmtime")
     spin_bin = find_bin(args.spin, ROOT / ".spin/spin", "spin")
 
@@ -96,6 +98,17 @@ def servers(args):
             "127.0.0.1",
             "--port",
             "{port}",
+        ],
+        "laravel-wasi-ultra": [
+            str(ultra_host_bin),
+            "--listen",
+            "{addr}",
+            "--threads",
+            str(cpu_count(args.server_cpus)),
+            "--assets-dir",
+            str(HERE / "public"),
+            *wasmtime_env_flags,
+            str(mailbox_wasm),
         ],
         "laravel-wasi": [
             str(host_bin),
@@ -122,23 +135,63 @@ def servers(args):
             "{addr}",
             str(wasm),
         ],
-        "spin": [
+        "spin-p3": [
+            spin_bin,
+            "up",
+            "--from",
+            str(HERE / "spin-p3/spin.toml"),
+            "--listen",
+            "{addr}",
+            "--max-instance-reuse-count",
+            "20000",
+        ],
+    }
+
+    if args.server and "spin" in args.server:
+        stacks["spin"] = [
             spin_bin,
             "up",
             "--from",
             str(HERE / "spin.toml"),
             "--listen",
             "{addr}",
-        ],
-    }
+        ]
 
-    if args.include_workerd or (args.server and "workerd" in args.server):
-        wrangler = shutil.which("wrangler")
-        if wrangler:
-            cmd = [wrangler]
-        else:
-            cmd = ["npx", "--yes", "wrangler"]
+    want_workerd = (
+        ("workerd" in args.server) if args.server else args.include_workerd
+    )
+    if want_workerd:
+        workerd_bin = shutil.which("workerd")
+        if not workerd_bin:
+            import glob
+            candidates = sorted(
+                glob.glob(
+                    os.path.expanduser(
+                        "~/.npm/_npx/*/node_modules/@cloudflare/workerd-*/bin/workerd"
+                    )
+                )
+            )
+            if candidates:
+                workerd_bin = candidates[0]
+        capnp = HERE / "workers/workerd.capnp"
+        wasm_bundle = HERE / "workers/build/index_bg.wasm"
+        if not (workerd_bin and capnp.is_file() and wasm_bundle.is_file()):
+            raise RuntimeError(
+                "direct workerd requires `workerd` in PATH (or cached @cloudflare/workerd), "
+                f"{capnp}, and {wasm_bundle}; use --server wrangler for wrangler dev"
+            )
         stacks["workerd"] = [
+            workerd_bin,
+            "serve",
+            str(capnp),
+            "--socket-addr",
+            "http={addr}",
+        ]
+
+    if args.server and "wrangler" in args.server:
+        wrangler = shutil.which("wrangler")
+        cmd = [wrangler] if wrangler else ["npx", "--yes", "wrangler"]
+        stacks["wrangler"] = [
             *cmd,
             "dev",
             "--config",

@@ -62,6 +62,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
+
+[[package]]
 name = "ambient-authority"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2043,6 +2049,7 @@ dependencies = [
  "laravel-rust",
  "serde",
  "serde_json",
+ "talc",
 ]
 
 [[package]]
@@ -2077,7 +2084,9 @@ name = "laravel-workers-entry"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "bytes",
  "http",
+ "http-body",
  "laravel-wasi-rt",
  "tokio",
  "tower",
@@ -3079,6 +3088,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "talc"
+version = "5.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bdc62107e1a4c0a67e090afe41d515f95e3a4d0c6b14c9fdab8732613001497"
+dependencies = [
+ "allocator-api2",
+ "lock_api",
 ]
 
 [[package]]

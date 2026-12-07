@@ -1,0 +1,23 @@
+[package]
+name = "laravel-wasi-ultra-host"
+description = "Ultra-low-overhead SO_REUSEPORT + AOT + Mailbox v2 custom host for laravel-wasi."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+bytes = "1"
+getrandom = "0.4"
+httparse = "1.10"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "signal", "macros"] }
+wasmparser = "0.245"
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "cache", "std"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
