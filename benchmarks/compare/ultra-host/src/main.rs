@@ -92,18 +92,14 @@ fn load_assets(dir: &Path) -> Result<HashMap<String, StaticAsset>> {
 struct GuestState {
     envs: Vec<(String, String)>,
     started: Instant,
-    rng: u64,
 }
 
-impl GuestState {
-    fn next_u64(&mut self) -> u64 {
-        // SplitMix64 for fast deterministic-free pseudo-random seeding on WASI guest boot.
-        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
+fn csprng_fill(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|e| wasmtime::format_err!("OS CSPRNG error: {e}"))
+}
+
+fn csprng_u64() -> Result<u64> {
+    getrandom::u64().map_err(|e| wasmtime::format_err!("OS CSPRNG error: {e}"))
 }
 
 fn get_mem(cx: &mut Caller<'_, GuestState>) -> Result<Memory> {
@@ -182,7 +178,7 @@ fn register_wasi_shims(linker: &mut Linker<GuestState>) -> Result<()> {
         )?;
     }
 
-    // Randomness.
+    // Randomness (OS CSPRNG via getrandom).
     for iface in [
         "wasi:random/insecure-seed@0.2.0",
         "wasi:random/insecure-seed@0.2.12",
@@ -191,8 +187,8 @@ fn register_wasi_shims(linker: &mut Linker<GuestState>) -> Result<()> {
             iface,
             "insecure-seed",
             |mut cx: Caller<'_, GuestState>, ret: u32| -> Result<()> {
-                let a = cx.data_mut().next_u64();
-                let b = cx.data_mut().next_u64();
+                let a = csprng_u64()?;
+                let b = csprng_u64()?;
                 w64(&mut cx, ret, a)?;
                 w64(&mut cx, ret + 8, b)
             },
@@ -202,22 +198,19 @@ fn register_wasi_shims(linker: &mut Linker<GuestState>) -> Result<()> {
         linker.func_wrap(
             iface,
             "get-random-u64",
-            |mut cx: Caller<'_, GuestState>| -> u64 { cx.data_mut().next_u64() },
+            |_: Caller<'_, GuestState>| -> Result<u64> { csprng_u64() },
         )?;
         linker.func_wrap(
             iface,
             "get-random-bytes",
             |mut cx: Caller<'_, GuestState>, len: u64, ret: u32| -> Result<()> {
-                let len32 = len as u32;
+                let len32 = u32::try_from(len).context("get-random-bytes length exceeds u32")?;
                 let ptr = if len32 == 0 {
                     0
                 } else {
                     let p = cabi_realloc(&mut cx, len32, 1)?;
                     let mut buf = vec![0u8; len32 as usize];
-                    for chunk in buf.chunks_mut(8) {
-                        let v = cx.data_mut().next_u64().to_le_bytes();
-                        chunk.copy_from_slice(&v[..chunk.len()]);
-                    }
+                    csprng_fill(&mut buf)?;
                     let mem = get_mem(&mut cx)?;
                     mem.data_mut(&mut cx)[p as usize..p as usize + buf.len()].copy_from_slice(&buf);
                     p
@@ -232,10 +225,7 @@ fn register_wasi_shims(linker: &mut Linker<GuestState>) -> Result<()> {
         "random_get",
         |mut cx: Caller<'_, GuestState>, buf_ptr: u32, buf_len: u32| -> Result<u32> {
             let mut tmp = vec![0u8; buf_len as usize];
-            for chunk in tmp.chunks_mut(8) {
-                let v = cx.data_mut().next_u64().to_le_bytes();
-                chunk.copy_from_slice(&v[..chunk.len()]);
-            }
+            csprng_fill(&mut tmp)?;
             let mem = get_mem(&mut cx)?;
             mem.data_mut(&mut cx)[buf_ptr as usize..buf_ptr as usize + tmp.len()]
                 .copy_from_slice(&tmp);
@@ -368,14 +358,10 @@ struct WorkerGuest {
 }
 
 impl WorkerGuest {
-    fn new(engine: &Engine, module: &Module, envs: &[(String, String)], seed: u64) -> Result<Self> {
+    fn new(engine: &Engine, module: &Module, envs: &[(String, String)]) -> Result<Self> {
         let state = GuestState {
             envs: envs.to_vec(),
             started: Instant::now(),
-            rng: seed
-                ^ SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos() as u64),
         };
         let mut store = Store::new(engine, state);
         let mut linker: Linker<GuestState> = Linker::new(engine);
@@ -468,44 +454,52 @@ impl WorkerGuest {
         let rb_ptr = read_u32(OFF_RESP_BODY_PTR);
         let rb_len = read_u32(OFF_RESP_BODY_LEN);
 
-        out.clear();
-        let reason = match status {
-            200 => "OK",
-            201 => "Created",
-            204 => "No Content",
-            302 => "Found",
-            304 => "Not Modified",
-            400 => "Bad Request",
-            404 => "Not Found",
-            500 => "Internal Server Error",
-            _ => "OK",
-        };
         let resp_headers = if rh_len > 0 {
             &data[rh_ptr..rh_ptr + rh_len]
         } else {
             &[]
         };
-        let has_cl = method == 1
-            && std::str::from_utf8(resp_headers).is_ok_and(|s| {
-                s.lines().any(|line| {
-                    line.split_once(':')
-                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-                })
-            });
-        use std::io::Write as _;
-        let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
-        if !resp_headers.is_empty() {
-            out.extend_from_slice(resp_headers);
-        }
-        if has_cl {
-            out.extend_from_slice(b"\r\n");
+        let resp_body = if rb_len > 0 {
+            &data[rb_ptr..rb_ptr + rb_len]
         } else {
-            let _ = write!(out, "content-length: {rb_len}\r\n\r\n");
-        }
-        if rb_len > 0 {
-            out.extend_from_slice(&data[rb_ptr..rb_ptr + rb_len]);
-        }
+            &[]
+        };
+        format_http_response(method, status, resp_headers, resp_body, out);
         Ok(())
+    }
+}
+
+fn format_http_response(
+    method: u32,
+    status: usize,
+    resp_headers: &[u8],
+    body: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    use std::io::Write as _;
+    let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
+    if !resp_headers.is_empty() {
+        out.extend_from_slice(resp_headers);
+    }
+    if method == 1 {
+        out.extend_from_slice(b"\r\n");
+    } else {
+        let _ = write!(out, "content-length: {}\r\n\r\n", body.len());
+        if !body.is_empty() {
+            out.extend_from_slice(body);
+        }
     }
 }
 
@@ -885,10 +879,7 @@ fn main() -> Result<()> {
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(async move {
                     let guest = std::rc::Rc::new(std::cell::RefCell::new(WorkerGuest::new(
-                        &engine,
-                        &module,
-                        &envs,
-                        (idx as u64).wrapping_add(1),
+                        &engine, &module, &envs,
                     )?));
                     let listener = bind_reuseport(listen)?;
                     loop {
@@ -911,7 +902,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChunkedParse, parse_chunked};
+    use super::{ChunkedParse, format_http_response, parse_chunked};
 
     fn complete(buf: &[u8], max_body: usize) -> (usize, Vec<u8>) {
         match parse_chunked(buf, max_body) {
@@ -967,5 +958,44 @@ mod tests {
             parse_chunked(b"4\r\nWi", 1024),
             ChunkedParse::Incomplete
         ));
+    }
+
+    #[test]
+    fn head_without_known_content_length_omits_header_and_body() {
+        let mut out = Vec::new();
+        format_http_response(
+            1,
+            200,
+            b"content-type: text/plain\r\n",
+            b"ignored",
+            &mut out,
+        );
+        assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n");
+    }
+
+    #[test]
+    fn head_with_known_content_length_preserves_header_without_body() {
+        let mut out = Vec::new();
+        format_http_response(
+            1,
+            200,
+            b"content-type: text/plain\r\ncontent-length: 42\r\n",
+            b"",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 42\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn get_synthesizes_content_length_and_writes_body() {
+        let mut out = Vec::new();
+        format_http_response(0, 200, b"content-type: text/plain\r\n", b"hello", &mut out);
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\n\r\nhello"
+        );
     }
 }

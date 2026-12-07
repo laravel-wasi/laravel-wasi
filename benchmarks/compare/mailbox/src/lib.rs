@@ -215,13 +215,14 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
             bufs.headers.extend_from_slice(value.as_bytes());
             bufs.headers.extend_from_slice(b"\r\n");
         }
-        if is_head && !has_content_length {
-            if let Some(exact) = body.size_hint().exact() {
-                use std::fmt::Write as _;
-                let mut line = String::new();
-                let _ = write!(line, "content-length: {exact}\r\n");
-                bufs.headers.extend_from_slice(line.as_bytes());
-            }
+        if is_head
+            && !has_content_length
+            && let Some(exact) = body.size_hint().exact()
+        {
+            use std::fmt::Write as _;
+            let mut line = String::new();
+            let _ = write!(line, "content-length: {exact}\r\n");
+            bufs.headers.extend_from_slice(line.as_bytes());
         }
         mb.resp_headers_ptr = bufs.headers.as_ptr() as u32;
         mb.resp_headers_len = bufs.headers.len() as u32;
@@ -233,17 +234,58 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
         }
 
         let mut cx = Context::from_waker(Waker::noop());
-        if let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut body).poll_frame(&mut cx)
-            && body.is_end_stream()
-            && let Ok(bytes) = frame.into_data()
-        {
-            mb.resp_body_ptr = bytes.as_ptr() as u32;
-            mb.resp_body_len = bytes.len() as u32;
-            bufs.body = bytes;
-            return;
+        match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(None) => {
+                mb.resp_body_ptr = 0;
+                mb.resp_body_len = 0;
+                return;
+            }
+            Poll::Ready(Some(Ok(frame))) if body.is_end_stream() => {
+                if let Ok(bytes) = frame.into_data() {
+                    mb.resp_body_ptr = bytes.as_ptr() as u32;
+                    mb.resp_body_len = bytes.len() as u32;
+                    bufs.body = bytes;
+                } else {
+                    mb.resp_body_ptr = 0;
+                    mb.resp_body_len = 0;
+                }
+                return;
+            }
+            Poll::Ready(Some(Ok(frame))) => {
+                bufs.body_vec.clear();
+                if let Ok(chunk) = frame.into_data() {
+                    bufs.body_vec.extend_from_slice(&chunk);
+                }
+                let ok = runtime().block_on(async {
+                    while let Some(res) = body.frame().await {
+                        match res {
+                            Ok(next) => {
+                                if let Ok(chunk) = next.into_data() {
+                                    bufs.body_vec.extend_from_slice(&chunk);
+                                }
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                    true
+                });
+                if ok {
+                    mb.resp_body_ptr = bufs.body_vec.as_ptr() as u32;
+                    mb.resp_body_len = bufs.body_vec.len() as u32;
+                } else {
+                    mb.resp_body_ptr = 0;
+                    mb.resp_body_len = 0;
+                }
+                return;
+            }
+            Poll::Ready(Some(Err(_))) => {
+                mb.resp_body_ptr = 0;
+                mb.resp_body_len = 0;
+                return;
+            }
+            Poll::Pending => {}
         }
 
-        bufs.body_vec.clear();
         let collected = runtime().block_on(body.collect());
         if let Ok(collected) = collected {
             let bytes = collected.to_bytes();
