@@ -23,12 +23,14 @@ pub struct AssetStore {
     files: HashMap<String, StaticAsset>,
 }
 
+const DEFAULT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const SYMLINK_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
+
 impl AssetStore {
     /// Load all configured mounts into memory. Symlinks escaping the mount root and symlink
     /// loops are safely skipped.
     pub fn load(mounts: &[AssetMount], cache_control: Option<&str>) -> Result<Self> {
         let mut files = HashMap::new();
-        let cc = cache_control.unwrap_or("public, max-age=31536000, immutable");
         for mount in mounts {
             if !mount.dir.is_dir() {
                 continue;
@@ -40,7 +42,8 @@ impl AssetStore {
                 &root,
                 Path::new(""),
                 &mount.prefix,
-                cc,
+                cache_control,
+                false,
                 &mut ancestors,
                 &mut files,
             )?;
@@ -95,12 +98,14 @@ fn is_safe_asset_path(path: &str) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     root: &Path,
     dir: &Path,
     rel_dir: &Path,
     prefix: &str,
-    cache_control: &str,
+    cache_control_override: Option<&str>,
+    via_symlink: bool,
     ancestors: &mut HashSet<PathBuf>,
     out: &mut HashMap<String, StaticAsset>,
 ) -> Result<()> {
@@ -117,6 +122,10 @@ fn walk(
         let path = entry.path();
         let name = entry.file_name();
         let rel_path = rel_dir.join(&name);
+        let is_entry_symlink = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let entry_via_symlink = via_symlink || is_entry_symlink;
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
@@ -127,7 +136,8 @@ fn walk(
                 &path,
                 &rel_path,
                 prefix,
-                cache_control,
+                cache_control_override,
+                entry_via_symlink,
                 ancestors,
                 out,
             )?;
@@ -144,6 +154,11 @@ fn walk(
             };
             let body = std::fs::read(&canon_file)?;
             let ct = content_type_for(&rel_path);
+            let cache_control = match cache_control_override {
+                Some(cc) => cc,
+                None if entry_via_symlink => SYMLINK_CACHE_CONTROL,
+                None => DEFAULT_CACHE_CONTROL,
+            };
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\nx-content-type-options: nosniff\r\ncache-control: {cache_control}\r\ncontent-length: {}\r\n\r\n",
                 body.len()
@@ -227,10 +242,31 @@ mod tests {
         )
         .unwrap();
 
-        assert!(store.get("/pkg/v1/app.123.js").is_some());
-        assert!(store.get("/pkg/current.js").is_some());
-        assert!(store.get("/pkg/latest/app.123.js").is_some());
+        let canonical = store.get("/pkg/v1/app.123.js").unwrap();
+        let file_alias = store.get("/pkg/current.js").unwrap();
+        let dir_alias = store.get("/pkg/latest/app.123.js").unwrap();
         assert!(store.get("/pkg/escape.txt").is_none());
+
+        let canonical_hdr = std::str::from_utf8(&canonical.response[..canonical.head_len]).unwrap();
+        let file_alias_hdr =
+            std::str::from_utf8(&file_alias.response[..file_alias.head_len]).unwrap();
+        let dir_alias_hdr = std::str::from_utf8(&dir_alias.response[..dir_alias.head_len]).unwrap();
+        assert!(canonical_hdr.contains(DEFAULT_CACHE_CONTROL));
+        assert!(file_alias_hdr.contains(SYMLINK_CACHE_CONTROL));
+        assert!(dir_alias_hdr.contains(SYMLINK_CACHE_CONTROL));
+
+        let overridden = AssetStore::load(
+            &[AssetMount {
+                prefix: "/pkg".into(),
+                dir: root.clone(),
+            }],
+            Some("public, max-age=60"),
+        )
+        .unwrap();
+        let override_alias = overridden.get("/pkg/current.js").unwrap();
+        let override_hdr =
+            std::str::from_utf8(&override_alias.response[..override_alias.head_len]).unwrap();
+        assert!(override_hdr.contains("cache-control: public, max-age=60"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

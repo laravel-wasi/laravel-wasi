@@ -206,30 +206,45 @@ enum ReadOutcome {
     Error,
 }
 
-/// Read bytes from `stream` enforcing either a relative idle timeout or an absolute per-request
-/// deadline (`absolute_deadline`).
+/// Read bytes from `stream` enforcing either a relative keep-alive idle timeout (via `WorkerClock`)
+/// or an exact absolute per-request `tokio::time::Instant` deadline (`absolute_deadline`).
 ///
-/// When `absolute_deadline` is `Some(deadline)`, reading is bounded by that fixed deadline across
-/// all fragments of a request (slow-trickle protection). When `None`, `timeout` is measured from
-/// `last_active_ms` (keep-alive idle timeout).
+/// Using `tokio::time::Instant` for in-progress multi-fragment requests guarantees accurate short
+/// `--read-timeout-ms` enforcement (e.g. 50 ms) without coarse 100 ms tick rounding, while keeping
+/// single-packet keep-alive reads completely free of timer/clock syscalls.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 async fn read_with_lazy_timeout(
     stream: &mut TcpStream,
     tmp: &mut [u8],
     timeout: Duration,
-    absolute_deadline: Option<u64>,
+    absolute_deadline: Option<tokio::time::Instant>,
     clock: &WorkerClock,
     last_active_ms: &mut u64,
     sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
     sleep_deadline_ms: &mut u64,
 ) -> Result<usize, ReadOutcome> {
     if let Some(deadline) = absolute_deadline {
-        let now = clock.now_ms();
-        if now.wrapping_sub(deadline) < (1u64 << 63) {
+        if tokio::time::Instant::now() >= deadline {
             return Err(ReadOutcome::TimedOut);
         }
+        if let Ok(n) = stream.try_read(tmp) {
+            *last_active_ms = clock.now_ms();
+            return Ok(n);
+        }
+        sleep.as_mut().reset(deadline);
+        *sleep_deadline_ms = 0;
+        return tokio::select! {
+            biased;
+            res = stream.read(tmp) => {
+                let n = res.map_err(|_| ReadOutcome::Error)?;
+                *last_active_ms = clock.now_ms();
+                Ok(n)
+            }
+            () = &mut *sleep => Err(ReadOutcome::TimedOut),
+        };
     }
+
     if let Ok(n) = stream.try_read(tmp) {
         *last_active_ms = clock.now_ms();
         return Ok(n);
@@ -241,10 +256,10 @@ async fn read_with_lazy_timeout(
     }
 
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-    let desired_deadline =
-        absolute_deadline.unwrap_or_else(|| last_active_ms.wrapping_add(timeout_ms));
-    if sleep_deadline_ms.wrapping_sub(desired_deadline) < (1u64 << 63)
-        && *sleep_deadline_ms != desired_deadline
+    let desired_deadline = last_active_ms.wrapping_add(timeout_ms);
+    if *sleep_deadline_ms == 0
+        || (sleep_deadline_ms.wrapping_sub(desired_deadline) < (1u64 << 63)
+            && *sleep_deadline_ms != desired_deadline)
     {
         let now = clock.now_ms();
         if now.wrapping_sub(desired_deadline) < (1u64 << 63) {
@@ -267,8 +282,7 @@ async fn read_with_lazy_timeout(
             }
             () = &mut *sleep => {
                 let now = clock.now_ms();
-                let target_deadline = absolute_deadline
-                    .unwrap_or_else(|| last_active_ms.wrapping_add(timeout_ms));
+                let target_deadline = last_active_ms.wrapping_add(timeout_ms);
                 if now.wrapping_sub(target_deadline) < (1u64 << 63) {
                     return Err(ReadOutcome::TimedOut);
                 }
@@ -308,14 +322,8 @@ pub(crate) async fn handle_conn(
     let timer = tokio::time::sleep(initial_wait);
     tokio::pin!(timer);
 
-    let read_timeout_ms = u64::try_from(timeouts.read.as_millis()).unwrap_or(u64::MAX);
-
     loop {
-        let mut req_deadline_ms: Option<u64> = if !read_buf.is_empty() && !timeouts.read.is_zero() {
-            Some(clock.now_ms().wrapping_add(read_timeout_ms))
-        } else {
-            None
-        };
+        let mut req_deadline: Option<tokio::time::Instant> = None;
         let (header_len, method_code, path_range, content_len, is_chunked, keep_alive) = loop {
             if !read_buf.is_empty() {
                 let mut headers = [httparse::EMPTY_HEADER; 64];
@@ -431,13 +439,16 @@ pub(crate) async fn handle_conn(
             let wait_timeout = if read_buf.is_empty() {
                 timeouts.idle
             } else {
+                if req_deadline.is_none() && !timeouts.read.is_zero() {
+                    req_deadline = Some(tokio::time::Instant::now() + timeouts.read);
+                }
                 timeouts.read
             };
             match read_with_lazy_timeout(
                 &mut stream,
                 &mut tmp,
                 wait_timeout,
-                req_deadline_ms,
+                req_deadline,
                 &clock,
                 &mut last_active_ms,
                 &mut timer,
@@ -446,12 +457,7 @@ pub(crate) async fn handle_conn(
             .await
             {
                 Ok(0) => return,
-                Ok(n) => {
-                    if read_buf.is_empty() && !timeouts.read.is_zero() {
-                        req_deadline_ms = Some(clock.now_ms().wrapping_add(read_timeout_ms));
-                    }
-                    read_buf.extend_from_slice(&tmp[..n]);
-                }
+                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
                 Err(ReadOutcome::TimedOut) => {
                     if !read_buf.is_empty() {
                         send_simple_error(&mut stream, "408 Request Timeout").await;
@@ -478,11 +484,14 @@ pub(crate) async fn handle_conn(
                         return;
                     }
                     ChunkedStep::Incomplete => {
+                        if req_deadline.is_none() && !timeouts.read.is_zero() {
+                            req_deadline = Some(tokio::time::Instant::now() + timeouts.read);
+                        }
                         match read_with_lazy_timeout(
                             &mut stream,
                             &mut tmp,
                             timeouts.read,
-                            req_deadline_ms,
+                            req_deadline,
                             &clock,
                             &mut last_active_ms,
                             &mut timer,
@@ -516,11 +525,14 @@ pub(crate) async fn handle_conn(
             }
             let total_len = header_len + content_len;
             while read_buf.len() < total_len {
+                if req_deadline.is_none() && !timeouts.read.is_zero() {
+                    req_deadline = Some(tokio::time::Instant::now() + timeouts.read);
+                }
                 match read_with_lazy_timeout(
                     &mut stream,
                     &mut tmp,
                     timeouts.read,
-                    req_deadline_ms,
+                    req_deadline,
                     &clock,
                     &mut last_active_ms,
                     &mut timer,
