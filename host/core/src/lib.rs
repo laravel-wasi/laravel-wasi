@@ -331,11 +331,14 @@ impl Host {
                 .headers()
                 .get(http::header::IF_NONE_MATCH)
                 .and_then(|value| value.to_str().ok());
+            let accept_encoding =
+                join_header_values(request.headers(), http::header::ACCEPT_ENCODING);
             let asset = try_serve_asset(
                 assets_dir,
                 request.method(),
                 request.uri().path(),
                 if_none_match,
+                accept_encoding.as_deref(),
             );
             match tokio::time::timeout_at(deadline, asset).await {
                 Ok(Some(response)) => {
@@ -483,12 +486,15 @@ fn engine() -> wasmtime::Result<Engine> {
 
 /// Answers a `GET` or `HEAD` for a file under `assets_dir` at `/build/...`, or `None` for the guest
 /// to answer it. A file named with a content hash, as Vite names its output, may be cached for good;
-/// any other is revalidated against its `ETag`. The file is read off the async workers.
+/// any other is revalidated against its `ETag`. Precompressed `.br` and `.gz` siblings are
+/// negotiated via `Accept-Encoding` with `Vary: Accept-Encoding` and per-encoding ETags.
+/// The file is read off the async workers.
 async fn try_serve_asset(
     assets_dir: &Path,
     method: &http::Method,
     uri_path: &str,
     if_none_match: Option<&str>,
+    accept_encoding: Option<&str>,
 ) -> Option<Response<WasiBody>> {
     if *method != http::Method::GET && *method != http::Method::HEAD {
         return None;
@@ -512,11 +518,32 @@ async fn try_serve_asset(
     let (root, rel) = (assets_dir.to_path_buf(), rel.to_owned());
     let head = *method == http::Method::HEAD;
     let if_none_match = if_none_match.map(ToOwned::to_owned);
+    let accept_encoding = accept_encoding.map(ToOwned::to_owned);
     let asset = tokio::task::spawn_blocking(move || {
-        read_asset(&root, &rel, head, if_none_match.as_deref())
+        read_asset(
+            &root,
+            &rel,
+            head,
+            if_none_match.as_deref(),
+            accept_encoding.as_deref(),
+        )
     })
     .await
     .ok()??;
+
+    if asset.not_acceptable {
+        let mut response = plain(StatusCode::NOT_ACCEPTABLE);
+        response.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("accept-encoding"),
+        );
+        if head {
+            *response.body_mut() = Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed_unsync();
+        }
+        return Some(response);
+    }
 
     let mut response = Response::new(
         Full::new(Bytes::from(asset.body))
@@ -532,6 +559,12 @@ async fn try_serve_asset(
             "no-cache"
         }),
     );
+    if asset.vary_accept_encoding {
+        headers.insert(
+            http::header::VARY,
+            HeaderValue::from_static("accept-encoding"),
+        );
+    }
     if let Some(etag) = asset
         .etag
         .and_then(|etag| HeaderValue::from_str(&etag).ok())
@@ -546,6 +579,12 @@ async fn try_serve_asset(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static(asset.content_type),
     );
+    if let Some(enc) = asset.content_encoding {
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static(enc),
+        );
+    }
     headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(asset.len));
     Some(response)
 }
@@ -557,16 +596,188 @@ struct Asset {
     len: u64,
     etag: Option<String>,
     not_modified: bool,
+    not_acceptable: bool,
+    vary_accept_encoding: bool,
+    content_encoding: Option<&'static str>,
     content_type: &'static str,
 }
 
-/// Reads `rel` under `root`, unless it leaves `root` or isn't a file. Blocks.
-fn read_asset(root: &Path, rel: &str, head: bool, if_none_match: Option<&str>) -> Option<Asset> {
-    let canonical_root = std::fs::canonicalize(root).ok()?;
-    let candidate = std::fs::canonicalize(canonical_root.join(rel)).ok()?;
-    if !candidate.starts_with(&canonical_root) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssetEncoding {
+    Identity,
+    Gzip,
+    Brotli,
+}
+
+fn join_header_values(headers: &http::HeaderMap, name: http::HeaderName) -> Option<String> {
+    let mut iter = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
+    let first = iter.next()?;
+    let mut joined = first.to_owned();
+    for val in iter {
+        joined.push_str(", ");
+        joined.push_str(val);
+    }
+    Some(joined)
+}
+
+fn canonical_confined_file(canonical_root: &Path, path: PathBuf) -> Option<PathBuf> {
+    let candidate = std::fs::canonicalize(path).ok()?;
+    if !candidate.starts_with(canonical_root) {
         return None;
     }
+    let metadata = std::fs::metadata(&candidate).ok()?;
+    metadata.is_file().then_some(candidate)
+}
+
+fn negotiate_asset_encoding(
+    accept_encoding: Option<&str>,
+    has_br: bool,
+    has_gz: bool,
+) -> Option<AssetEncoding> {
+    let mut br_q: Option<u16> = None;
+    let mut gz_q: Option<u16> = None;
+    let mut id_q: Option<u16> = None;
+    let mut star_q: Option<u16> = None;
+    if let Some(header) = accept_encoding {
+        for item in header.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or_default().trim();
+            if coding.is_empty() {
+                continue;
+            }
+            let Some(q) = parse_qvalue(parts) else {
+                continue;
+            };
+            if coding.eq_ignore_ascii_case("br") {
+                br_q = Some(q);
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                gz_q = Some(q);
+            } else if coding.eq_ignore_ascii_case("identity") {
+                id_q = Some(q);
+            } else if coding == "*" {
+                star_q = Some(q);
+            }
+        }
+    }
+    let br = if has_br {
+        br_q.or(star_q).unwrap_or(0)
+    } else {
+        0
+    };
+    let gz = if has_gz {
+        gz_q.or(star_q).unwrap_or(0)
+    } else {
+        0
+    };
+    let id_acceptable = match (id_q, star_q) {
+        (Some(q), _) => q > 0,
+        (None, Some(0)) => false,
+        (None, _) => true,
+    };
+    let id = id_q.unwrap_or(0);
+    if br > 0 && br >= gz && br >= id {
+        Some(AssetEncoding::Brotli)
+    } else if gz > 0 && gz >= id {
+        Some(AssetEncoding::Gzip)
+    } else if id_acceptable {
+        Some(AssetEncoding::Identity)
+    } else {
+        None
+    }
+}
+
+fn parse_qvalue<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
+    let mut q = 1000u16;
+    for param in params {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("q") {
+            continue;
+        }
+        let v = v.trim();
+        let parsed = if let Some(frac) = v.strip_prefix("1.") {
+            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b == b'0') {
+                return None;
+            }
+            1000
+        } else if v == "1" {
+            1000
+        } else if v == "0" {
+            0
+        } else {
+            let frac = v.strip_prefix("0.")?;
+            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut val = frac.parse::<u16>().ok()?;
+            for _ in frac.len()..3 {
+                val *= 10;
+            }
+            val
+        };
+        q = parsed;
+    }
+    Some(q)
+}
+
+/// Reads `rel` under `root`, unless it leaves `root` or isn't a file. Blocks.
+fn read_asset(
+    root: &Path,
+    rel: &str,
+    head: bool,
+    if_none_match: Option<&str>,
+    accept_encoding: Option<&str>,
+) -> Option<Asset> {
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let base_candidate = canonical_confined_file(&canonical_root, canonical_root.join(rel))?;
+
+    let is_already_compressed = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("br") || ext.eq_ignore_ascii_case("gz"));
+    let br_candidate = (!is_already_compressed)
+        .then(|| canonical_confined_file(&canonical_root, canonical_root.join(format!("{rel}.br"))))
+        .flatten();
+    let gz_candidate = (!is_already_compressed)
+        .then(|| canonical_confined_file(&canonical_root, canonical_root.join(format!("{rel}.gz"))))
+        .flatten();
+    let has_compressed = br_candidate.is_some() || gz_candidate.is_some();
+
+    let (candidate, content_encoding, etag_suffix) = if has_compressed {
+        let Some(encoding) = negotiate_asset_encoding(
+            accept_encoding,
+            br_candidate.is_some(),
+            gz_candidate.is_some(),
+        ) else {
+            return Some(Asset {
+                body: Vec::new(),
+                len: 0,
+                etag: None,
+                not_modified: false,
+                not_acceptable: true,
+                vary_accept_encoding: true,
+                content_encoding: None,
+                content_type: "text/plain; charset=utf-8",
+            });
+        };
+        match encoding {
+            AssetEncoding::Brotli => (
+                br_candidate.unwrap_or(base_candidate.clone()),
+                Some("br"),
+                "-br",
+            ),
+            AssetEncoding::Gzip => (
+                gz_candidate.unwrap_or(base_candidate.clone()),
+                Some("gzip"),
+                "-gz",
+            ),
+            AssetEncoding::Identity => (base_candidate.clone(), None, ""),
+        }
+    } else {
+        (base_candidate.clone(), None, "")
+    };
+
     let metadata = std::fs::metadata(&candidate).ok()?;
     if !metadata.is_file() {
         return None;
@@ -576,7 +787,13 @@ fn read_asset(root: &Path, rel: &str, head: bool, if_none_match: Option<&str>) -
         .modified()
         .ok()
         .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|age| format!("W/\"{:x}-{:x}\"", metadata.len(), age.as_nanos()));
+        .map(|age| {
+            format!(
+                "W/\"{:x}-{:x}{etag_suffix}\"",
+                metadata.len(),
+                age.as_nanos()
+            )
+        });
     let not_modified = etag
         .as_deref()
         .zip(if_none_match)
@@ -591,7 +808,7 @@ fn read_asset(root: &Path, rel: &str, head: bool, if_none_match: Option<&str>) -
     } else {
         body.len() as u64
     };
-    let content_type = match candidate.extension().and_then(|e| e.to_str()) {
+    let content_type = match base_candidate.extension().and_then(|e| e.to_str()) {
         Some("js" | "mjs") => "application/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
@@ -610,6 +827,9 @@ fn read_asset(root: &Path, rel: &str, head: bool, if_none_match: Option<&str>) -
         len,
         etag,
         not_modified,
+        not_acceptable: false,
+        vary_accept_encoding: has_compressed,
+        content_encoding,
         content_type,
     })
 }
@@ -894,7 +1114,14 @@ mod tests {
         let get = |path: &'static str, if_none_match: Option<&str>| {
             let (dir, if_none_match) = (dir.clone(), if_none_match.map(str::to_owned));
             async move {
-                try_serve_asset(&dir, &http::Method::GET, path, if_none_match.as_deref()).await
+                try_serve_asset(
+                    &dir,
+                    &http::Method::GET,
+                    path,
+                    if_none_match.as_deref(),
+                    None,
+                )
+                .await
             }
         };
         let header = |response: &Response<WasiBody>, name| {
@@ -951,9 +1178,15 @@ mod tests {
             Some("no-cache")
         );
 
-        let head = try_serve_asset(&dir, &http::Method::HEAD, "/build/assets/app.js", None)
-            .await
-            .unwrap();
+        let head = try_serve_asset(
+            &dir,
+            &http::Method::HEAD,
+            "/build/assets/app.js",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             header(&head, http::header::CONTENT_LENGTH).as_deref(),
             Some("18")
@@ -973,10 +1206,97 @@ mod tests {
         );
         assert!(get("/build/assets/missing.js", None).await.is_none());
         assert!(
-            try_serve_asset(&dir, &http::Method::POST, "/build/assets/app.js", None)
-                .await
-                .is_none(),
+            try_serve_asset(
+                &dir,
+                &http::Method::POST,
+                "/build/assets/app.js",
+                None,
+                None
+            )
+            .await
+            .is_none(),
             "non-GET/HEAD requests must fall through to guest"
+        );
+
+        // Precompressed .br and .gz sibling negotiation.
+        std::fs::write(dir.join("assets/app.js.br"), b"BR_COMPRESSED").unwrap();
+        std::fs::write(dir.join("assets/app.js.gz"), b"GZ_COMPRESSED").unwrap();
+
+        let br_resp = try_serve_asset(
+            &dir,
+            &http::Method::GET,
+            "/build/assets/app.js",
+            None,
+            Some("gzip, br"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(br_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&br_resp, http::header::CONTENT_TYPE).as_deref(),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            header(&br_resp, http::header::CONTENT_ENCODING).as_deref(),
+            Some("br")
+        );
+        assert_eq!(
+            header(&br_resp, http::header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
+        let br_etag = header(&br_resp, http::header::ETAG).unwrap();
+        assert!(br_etag.ends_with("-br\""), "{br_etag}");
+        assert_eq!(
+            &br_resp.into_body().collect().await.unwrap().to_bytes()[..],
+            b"BR_COMPRESSED"
+        );
+
+        let gz_resp = try_serve_asset(
+            &dir,
+            &http::Method::GET,
+            "/build/assets/app.js",
+            None,
+            Some("br;q=0.2, gzip;q=0.9"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            header(&gz_resp, http::header::CONTENT_ENCODING).as_deref(),
+            Some("gzip")
+        );
+        assert_eq!(
+            &gz_resp.into_body().collect().await.unwrap().to_bytes()[..],
+            b"GZ_COMPRESSED"
+        );
+
+        let br_not_mod = try_serve_asset(
+            &dir,
+            &http::Method::GET,
+            "/build/assets/app.js",
+            Some(&br_etag),
+            Some("br"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(br_not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header(&br_not_mod, http::header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
+
+        let not_acc = try_serve_asset(
+            &dir,
+            &http::Method::GET,
+            "/build/assets/app.js",
+            None,
+            Some("identity;q=0"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_acc.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(
+            header(&not_acc, http::header::VARY).as_deref(),
+            Some("accept-encoding")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

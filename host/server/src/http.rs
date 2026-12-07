@@ -598,11 +598,10 @@ pub(crate) async fn handle_conn(
             if let Ok(path_str) = std::str::from_utf8(target)
                 && let Some(asset) = assets.get(path_str)
             {
-                let slice = if method_code == 1 {
-                    &asset.response[..asset.head_len]
-                } else {
-                    &asset.response[..]
-                };
+                let header_iter = hdr_ranges
+                    .iter()
+                    .map(|(kr, vr)| (&read_buf[kr.clone()], &read_buf[vr.clone()]));
+                let slice = asset.select_response(method_code == 1, header_iter);
                 if !write_all_with_timeout(
                     &mut stream,
                     slice,

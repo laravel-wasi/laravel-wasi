@@ -26,7 +26,9 @@ const OFF_RESP_HEADERS_PTR: usize = 36;
 const OFF_RESP_HEADERS_LEN: usize = 40;
 const OFF_RESP_BODY_PTR: usize = 44;
 const OFF_RESP_BODY_LEN: usize = 48;
+const OFF_FLAGS: usize = 52;
 const OFF_DATA: usize = 64;
+const FLAG_STREAM_REQ_BODY: u32 = 1;
 
 /// Precision of epoch interruption ticks (10 ms).
 pub(crate) const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -279,6 +281,7 @@ pub(crate) struct WorkerGuest {
     target_cap: usize,
     req_headers_cap: usize,
     req_body_cap: usize,
+    supports_stream_req_body: bool,
     requests_served: u64,
     epoch_enabled: bool,
 }
@@ -316,6 +319,7 @@ impl WorkerGuest {
         let target_cap = read_u32(OFF_TARGET_CAP);
         let req_headers_cap = read_u32(OFF_REQ_HEADERS_CAP);
         let req_body_cap = read_u32(OFF_REQ_BODY_CAP);
+        let supports_stream_req_body = (read_u32(OFF_FLAGS) as u32 & FLAG_STREAM_REQ_BODY) != 0;
 
         let required_end = base
             .saturating_add(OFF_DATA)
@@ -334,6 +338,7 @@ impl WorkerGuest {
             target_cap,
             req_headers_cap,
             req_body_cap,
+            supports_stream_req_body,
             requests_served: 0,
             epoch_enabled: compiled.epoch_enabled,
         })
@@ -356,9 +361,14 @@ impl WorkerGuest {
         if target.len() > self.target_cap {
             return Err(DispatchError::UriTooLong);
         }
-        if body.len() > self.req_body_cap {
-            return Err(DispatchError::PayloadTooLarge);
-        }
+        let use_ext_body = if body.len() > self.req_body_cap {
+            if !self.supports_stream_req_body || u32::try_from(body.len()).is_err() {
+                return Err(DispatchError::PayloadTooLarge);
+            }
+            true
+        } else {
+            false
+        };
         let mut total_hdr_bytes = 0usize;
         for &(k, v) in headers {
             total_hdr_bytes = total_hdr_bytes.saturating_add(k.len() + 1 + v.len() + 1);
@@ -369,6 +379,12 @@ impl WorkerGuest {
 
         if self.epoch_enabled {
             self.store.set_epoch_deadline(epoch_ticks);
+        }
+
+        if use_ext_body {
+            let ext = &mut self.store.data_mut().ext_req_body;
+            ext.clear();
+            ext.extend_from_slice(body);
         }
 
         let data = self.memory.data_mut(&mut self.store);
@@ -390,7 +406,7 @@ impl WorkerGuest {
         }
 
         let b_len = body.len();
-        if b_len > 0 {
+        if b_len > 0 && !use_ext_body {
             data[b_off..b_off + b_len].copy_from_slice(body);
         }
 
@@ -402,7 +418,11 @@ impl WorkerGuest {
         data[base + OFF_REQ_BODY_LEN..base + OFF_REQ_BODY_LEN + 4]
             .copy_from_slice(&(b_len as u32).to_le_bytes());
 
-        if let Err(err) = self.handle.call(&mut self.store, ()) {
+        let call_res = self.handle.call(&mut self.store, ());
+        if use_ext_body {
+            self.store.data_mut().clear_ext_req_body();
+        }
+        if let Err(err) = call_res {
             if err.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
                 return Err(DispatchError::Timeout);
             }
