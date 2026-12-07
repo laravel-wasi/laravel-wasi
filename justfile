@@ -5,13 +5,9 @@ wasi_sdk_dir := env_var_or_default("WASI_SDK_PATH", justfile_directory() / ".was
 default:
     @just --list
 
-# Install pinned Rust targets and wasi-sdk 25 (for ring/C deps on wasm32-wasip2).
+# Install the pinned Rust targets, WASI runtimes, Workers tooling, and test dependencies.
 setup:
-    rustup target add wasm32-wasip2 wasm32-unknown-unknown
-    WASI_SDK_PATH="{{wasi_sdk_dir}}" ./scripts/install-wasi-sdk.sh
-    @echo "Setup complete."
-    @echo "  rustc:    $(rustc --version)"
-    @echo "  wasi-sdk: {{wasi_sdk_dir}}/bin/clang"
+    ./scripts/setup-devin.sh
 
 # Run native tests across the root workspace and framework/.
 test-native:

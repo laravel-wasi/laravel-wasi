@@ -85,12 +85,14 @@ These ran as throwaway spikes before any framework code was written. Details and
 
 ## Development
 
-Requires Rust 1.100.1 (pinned in `rust-toolchain.toml`) and [`just`](https://github.com/casey/just).
+Requires Rust 1.100.1 (pinned in `rust-toolchain.toml`), Node.js with `npx`, and [`just`](https://github.com/casey/just).
 
 ```sh
-just setup      # wasm targets and wasi-sdk
+just setup      # wasm targets, WASI tools, Workers tools, sqlite3, and starter frontend dependencies
 just test-rt    # runtime suite on native, Wasmtime and workerd
 ```
+
+On Linux (including Devin machines), `./scripts/setup-devin.sh` is the same idempotent setup entrypoint and does not require `just` to already be installed.
 
 ## Contributing
 
