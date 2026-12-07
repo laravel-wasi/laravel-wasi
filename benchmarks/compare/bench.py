@@ -67,7 +67,7 @@ ENDPOINTS = {
 def find_bin(preferred: str | None, fallback_path: Path, name: str) -> str:
     if preferred:
         if os.sep in preferred or (os.altsep and os.altsep in preferred):
-            return str(Path(preferred).resolve())
+            return os.path.abspath(preferred)
         return preferred
     if fallback_path.is_file():
         return str(fallback_path)

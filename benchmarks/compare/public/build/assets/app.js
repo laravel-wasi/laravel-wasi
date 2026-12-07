@@ -8,23 +8,23 @@ function renderPage(el, page) {
     const notes = Array.isArray(props.notes) ? props.notes : [];
     const list = notes.map((n) => `<li>${escapeHtml(String(n))}</li>`).join("");
     el.innerHTML = `
-      <section data-counter-root>
+      <section class="card" data-counter-root>
         <h1>${escapeHtml(String(props.title || "Counter"))}</h1>
-        <p>${escapeHtml(String(props.subtitle || ""))}</p>
-        <div>
+        <p class="subtitle">${escapeHtml(String(props.subtitle || ""))}</p>
+        <div class="counter-bar">
           <span data-counter-value>${escapeHtml(String(props.initial_count ?? 0))}</span>
           <button type="button" data-counter-increment>Increment</button>
           <span data-testid="counter-status">Loading</span>
         </div>
-        <ul>${list}</ul>
+        <ul class="notes">${list}</ul>
       </section>
     `;
     initCounter(el.querySelector("[data-counter-root]"));
   } else {
     el.innerHTML = `
-      <section>
+      <section class="card">
         <h1>${escapeHtml(String(props.title || page.component || "About"))}</h1>
-        <p>${escapeHtml(String(props.description || ""))}</p>
+        <p class="subtitle">${escapeHtml(String(props.description || ""))}</p>
       </section>
     `;
   }
