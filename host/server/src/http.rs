@@ -829,23 +829,14 @@ async fn handle_conn_io<S: ConnStream>(
                 Some(buf) => buf.as_slice(),
                 None => &read_buf[header_len..total_len],
             };
-            let mut tls_target_buf = Vec::new();
-            let dispatch_target: &[u8] = if stream.is_tls() {
-                let host = hdr_slices[..hdr_count]
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-                    .and_then(|(_, v)| std::str::from_utf8(v).ok());
-                crate::h2::build_https_guest_target(target, host, &mut tls_target_buf)
-            } else {
-                target
-            };
             let dispatch_res = {
                 let mut p = slot_pool.borrow_mut();
                 p.dispatch(
                     method_code,
-                    dispatch_target,
+                    target,
                     &hdr_slices[..hdr_count],
                     body,
+                    stream.is_tls(),
                     &mut write_buf,
                 )
             };

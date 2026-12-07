@@ -431,18 +431,9 @@ async fn serve_stream(
         hdr_slices.push((k.as_str(), v.as_slice()));
     }
 
-    // Carry the authenticated `https` scheme into the guest URI so Laravel records `https://`
-    // URLs (e.g. StartSession previous URL, redirects) on direct TLS connections.
-    let mut https_target = Vec::new();
-    let guest_target = build_https_guest_target(
-        target.as_bytes(),
-        converted.host.as_deref(),
-        &mut https_target,
-    );
-
     let dispatch_res = {
         let mut p = slot_pool.borrow_mut();
-        p.dispatch_raw(method_code, guest_target, &hdr_slices, &body)
+        p.dispatch_raw(method_code, target.as_bytes(), &hdr_slices, &body, true)
     };
 
     match dispatch_res {

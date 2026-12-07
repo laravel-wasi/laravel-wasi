@@ -34,6 +34,9 @@ const TARGET_CAP: usize = 4096;
 const REQ_HEADERS_CAP: usize = 16384;
 const REQ_BODY_CAP: usize = 65536;
 const FLAG_STREAM_REQ_BODY: u32 = 1;
+const FLAG_TLS_SCHEME: u32 = 1 << 1;
+const REQ_METHOD_MASK: u32 = 0x7FFF_FFFF;
+const REQ_FLAG_TLS: u32 = 1 << 31;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "laravel:body")]
@@ -123,7 +126,7 @@ static mut MAILBOX: Mailbox = Mailbox {
     resp_headers_len: 0,
     resp_body_ptr: 0,
     resp_body_len: 0,
-    flags: FLAG_STREAM_REQ_BODY,
+    flags: FLAG_STREAM_REQ_BODY | FLAG_TLS_SCHEME,
     _pad: [0; 2],
     target: [0; TARGET_CAP],
     req_headers: [0; REQ_HEADERS_CAP],
@@ -188,7 +191,8 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
         return 1;
     };
 
-    let method = match mb.method {
+    let is_tls = (mb.method & REQ_FLAG_TLS) != 0;
+    let method = match mb.method & REQ_METHOD_MASK {
         0 => Method::GET,
         1 => Method::HEAD,
         2 => Method::POST,
@@ -199,20 +203,6 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
         _ => Method::GET,
     };
     let is_head = method == Method::HEAD;
-
-    let target_len = (mb.target_len as usize).min(TARGET_CAP);
-    let target_bytes = &mb.target[..target_len];
-    let uri = match Uri::try_from(target_bytes) {
-        Ok(u) => u,
-        Err(_) => {
-            mb.resp_status = 400;
-            mb.resp_headers_ptr = 0;
-            mb.resp_headers_len = 0;
-            mb.resp_body_ptr = 0;
-            mb.resp_body_len = 0;
-            return 0;
-        }
-    };
 
     let req_headers_len = (mb.req_headers_len as usize).min(REQ_HEADERS_CAP);
     let mut headers = HeaderMap::with_capacity(8);
@@ -227,6 +217,41 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
             }
         }
     }
+
+    let target_len = (mb.target_len as usize).min(TARGET_CAP);
+    let target_bytes = &mb.target[..target_len];
+    let parsed_uri = match Uri::try_from(target_bytes) {
+        Ok(u) => u,
+        Err(_) => {
+            mb.resp_status = 400;
+            mb.resp_headers_ptr = 0;
+            mb.resp_headers_len = 0;
+            mb.resp_body_ptr = 0;
+            mb.resp_body_len = 0;
+            return 0;
+        }
+    };
+    let uri = if is_tls {
+        let mut parts = parsed_uri.clone().into_parts();
+        if parts.authority.is_none()
+            && let Some(host) = headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+            && let Ok(auth) = http::uri::Authority::try_from(host)
+        {
+            parts.authority = Some(auth);
+        }
+        if parts.authority.is_some() {
+            parts.scheme = Some(http::uri::Scheme::HTTPS);
+            Uri::from_parts(parts).unwrap_or(parsed_uri)
+        } else {
+            parsed_uri
+        }
+    } else {
+        parsed_uri
+    };
 
     let req_body_len = mb.req_body_len as usize;
     let body = if req_body_len == 0 {

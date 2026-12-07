@@ -29,6 +29,8 @@ const OFF_RESP_BODY_LEN: usize = 48;
 const OFF_FLAGS: usize = 52;
 const OFF_DATA: usize = 64;
 const FLAG_STREAM_REQ_BODY: u32 = 1;
+const FLAG_TLS_SCHEME: u32 = 1 << 1;
+const REQ_FLAG_TLS: u32 = 1 << 31;
 
 /// Precision of epoch interruption ticks (10 ms).
 pub(crate) const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -361,6 +363,7 @@ pub(crate) struct WorkerGuest {
     req_headers_cap: usize,
     req_body_cap: usize,
     supports_stream_req_body: bool,
+    supports_tls_scheme: bool,
     requests_served: u64,
     epoch_enabled: bool,
 }
@@ -406,7 +409,9 @@ impl WorkerGuest {
         let target_cap = read_u32(OFF_TARGET_CAP);
         let req_headers_cap = read_u32(OFF_REQ_HEADERS_CAP);
         let req_body_cap = read_u32(OFF_REQ_BODY_CAP);
-        let supports_stream_req_body = (read_u32(OFF_FLAGS) as u32 & FLAG_STREAM_REQ_BODY) != 0;
+        let flags = read_u32(OFF_FLAGS) as u32;
+        let supports_stream_req_body = (flags & FLAG_STREAM_REQ_BODY) != 0;
+        let supports_tls_scheme = (flags & FLAG_TLS_SCHEME) != 0;
 
         let required_end = base
             .saturating_add(OFF_DATA)
@@ -426,17 +431,20 @@ impl WorkerGuest {
             req_headers_cap,
             req_body_cap,
             supports_stream_req_body,
+            supports_tls_scheme,
             requests_served: 0,
             epoch_enabled: compiled.epoch_enabled,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_with<T>(
         &mut self,
         method: u32,
         target: &[u8],
         headers: &[(&str, &[u8])],
         body: &[u8],
+        is_tls: bool,
         epoch_ticks: u64,
         on_response: impl FnOnce(usize, &[u8], &[u8]) -> T,
     ) -> std::result::Result<T, DispatchError> {
@@ -445,7 +453,28 @@ impl WorkerGuest {
         let h_off = t_off + self.target_cap;
         let b_off = h_off + self.req_headers_cap;
 
-        if target.len() > self.target_cap {
+        // When the guest advertises FLAG_TLS_SCHEME, pass the authenticated TLS transport flag in
+        // OFF_METHOD and preserve the full `target_cap` budget for the original path+query.
+        // Older guests fall back to rewriting the target with `https://<host>`.
+        let mut legacy_tls_target = Vec::new();
+        let (wire_method, wire_target): (u32, &[u8]) = if is_tls {
+            if self.supports_tls_scheme {
+                (method | REQ_FLAG_TLS, target)
+            } else {
+                let host = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                    .and_then(|(_, v)| std::str::from_utf8(v).ok());
+                (
+                    method,
+                    crate::h2::build_https_guest_target(target, host, &mut legacy_tls_target),
+                )
+            }
+        } else {
+            (method, target)
+        };
+
+        if wire_target.len() > self.target_cap {
             return Err(DispatchError::UriTooLong);
         }
         let use_ext_body = if body.len() > self.req_body_cap {
@@ -475,8 +504,8 @@ impl WorkerGuest {
         }
 
         let data = self.memory.data_mut(&mut self.store);
-        let t_len = target.len();
-        data[t_off..t_off + t_len].copy_from_slice(target);
+        let t_len = wire_target.len();
+        data[t_off..t_off + t_len].copy_from_slice(wire_target);
 
         let mut h_pos = 0usize;
         for &(k, v) in headers {
@@ -497,7 +526,7 @@ impl WorkerGuest {
             data[b_off..b_off + b_len].copy_from_slice(body);
         }
 
-        data[base + OFF_METHOD..base + OFF_METHOD + 4].copy_from_slice(&method.to_le_bytes());
+        data[base + OFF_METHOD..base + OFF_METHOD + 4].copy_from_slice(&wire_method.to_le_bytes());
         data[base + OFF_TARGET_LEN..base + OFF_TARGET_LEN + 4]
             .copy_from_slice(&(t_len as u32).to_le_bytes());
         data[base + OFF_REQ_HEADERS_LEN..base + OFF_REQ_HEADERS_LEN + 4]
@@ -548,12 +577,14 @@ impl WorkerGuest {
         Ok(on_response(status, resp_headers, resp_body))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &mut self,
         method: u32,
         target: &[u8],
         headers: &[(&str, &[u8])],
         body: &[u8],
+        is_tls: bool,
         epoch_ticks: u64,
         out: &mut Vec<u8>,
     ) -> std::result::Result<u16, DispatchError> {
@@ -562,6 +593,7 @@ impl WorkerGuest {
             target,
             headers,
             body,
+            is_tls,
             epoch_ticks,
             |status, resp_headers, resp_body| {
                 // Zero-copy wire formatting straight from Wasm linear memory into the connection buffer.
@@ -577,6 +609,7 @@ impl WorkerGuest {
         target: &[u8],
         headers: &[(&str, &[u8])],
         body: &[u8],
+        is_tls: bool,
         epoch_ticks: u64,
     ) -> std::result::Result<RawResponse, DispatchError> {
         self.dispatch_with(
@@ -584,6 +617,7 @@ impl WorkerGuest {
             target,
             headers,
             body,
+            is_tls,
             epoch_ticks,
             |status, resp_headers, resp_body| RawResponse {
                 status: u16::try_from(status).unwrap_or(500),
@@ -663,10 +697,11 @@ impl WorkerPool {
         target: &[u8],
         headers: &[(&str, &[u8])],
         body: &[u8],
+        is_tls: bool,
         out: &mut Vec<u8>,
     ) -> std::result::Result<u16, DispatchError> {
         self.run_on_guest(target, |guest, ticks| {
-            guest.dispatch(method, target, headers, body, ticks, out)
+            guest.dispatch(method, target, headers, body, is_tls, ticks, out)
         })
     }
 
@@ -676,9 +711,10 @@ impl WorkerPool {
         target: &[u8],
         headers: &[(&str, &[u8])],
         body: &[u8],
+        is_tls: bool,
     ) -> std::result::Result<RawResponse, DispatchError> {
         self.run_on_guest(target, |guest, ticks| {
-            guest.dispatch_raw(method, target, headers, body, ticks)
+            guest.dispatch_raw(method, target, headers, body, is_tls, ticks)
         })
     }
 
@@ -919,5 +955,130 @@ mod tests {
         drop(engines);
         let _ = std::fs::remove_file(&wasm_path);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tls_flag_preserves_full_4096_byte_target_budget() {
+        // Hand-assembled minimal core Wasm module exporting:
+        // - memory (1 page = 64 KiB) with Mailbox v2 header at offset 0:
+        //     target_cap=4096, req_headers_cap=256, req_body_cap=256, flags=FLAG_TLS_SCHEME (2)
+        // - laravel_mailbox_ptr() -> i32 { 0 }
+        // - laravel_mailbox_handle() -> i32: sets resp_status = 200 iff
+        //     (method & 0x8000_0000) != 0 && target_len == 4096, else 400.
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(&2u32.to_le_bytes()); // version = 2
+        hdr[12..16].copy_from_slice(&4096u32.to_le_bytes()); // target_cap
+        hdr[20..24].copy_from_slice(&256u32.to_le_bytes()); // req_headers_cap
+        hdr[28..32].copy_from_slice(&256u32.to_le_bytes()); // req_body_cap
+        hdr[52..56].copy_from_slice(&FLAG_TLS_SCHEME.to_le_bytes()); // flags
+
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(b"\0asm\x01\0\0\0");
+        // Type section (id=1): 1 type: () -> i32
+        wasm.extend_from_slice(&[1, 5, 1, 0x60, 0, 1, 0x7f]);
+        // Function section (id=3): 2 funcs of type 0
+        wasm.extend_from_slice(&[3, 3, 2, 0, 0]);
+        // Memory section (id=5): 1 memory, min 1 page
+        wasm.extend_from_slice(&[5, 3, 1, 0, 1]);
+        // Export section (id=7): memory(0), laravel_mailbox_ptr(func 0), laravel_mailbox_handle(func 1)
+        let mut exp = Vec::new();
+        exp.push(3); // 3 exports
+        for (name, kind, idx) in [
+            ("memory", 2u8, 0u8),
+            ("laravel_mailbox_ptr", 0u8, 0u8),
+            ("laravel_mailbox_handle", 0u8, 1u8),
+        ] {
+            exp.push(name.len() as u8);
+            exp.extend_from_slice(name.as_bytes());
+            exp.push(kind);
+            exp.push(idx);
+        }
+        wasm.push(7);
+        wasm.push(exp.len() as u8);
+        wasm.extend_from_slice(&exp);
+
+        // Code section (id=10):
+        // func 0 (ptr): i32.const 0; end
+        let f0: &[u8] = &[0, 0x41, 0x00, 0x0b];
+        // func 1 (handle):
+        //   i32.const 32 (OFF_RESP_STATUS)
+        //   i32.const 200
+        //   i32.const 400
+        //   (i32.load 4) & 0x8000_0000 != 0 && (i32.load 8) == 4096
+        //   select
+        //   i32.store 0
+        //   i32.const 0; end
+        let f1: &[u8] = &[
+            0, // 0 locals
+            0x41, 32, // i32.const 32
+            0x41, 0xc8, 0x01, // i32.const 200
+            0x41, 0x90, 0x03, // i32.const 400
+            // (i32.load offset=4 (i32.const 0)) < 0  (signed < 0 iff bit 31 is set)
+            0x41, 0, 0x28, 2, 4, 0x41, 0, 0x48, // i32.lt_s
+            // (i32.load offset=8 (i32.const 0)) == 4096
+            0x41, 0, 0x28, 2, 8, 0x41, 0x80, 0x20, 0x46, // i32.eq
+            0x71, // i32.and
+            0x1b, // select
+            0x36, 2, 0, // i32.store align=2 offset=0
+            0x41, 0, // return 0
+            0x0b,
+        ];
+        let code_payload_len = 1 + (1 + f0.len()) + (1 + f1.len());
+        wasm.push(10);
+        wasm.push(code_payload_len as u8);
+        wasm.push(2); // 2 bodies
+        wasm.push(f0.len() as u8);
+        wasm.extend_from_slice(f0);
+        wasm.push(f1.len() as u8);
+        wasm.extend_from_slice(f1);
+
+        // Data section (id=11): active segment at offset 0 with 64-byte header
+        let mut data_sec = Vec::new();
+        data_sec.push(1); // 1 segment
+        data_sec.push(0); // mem 0 active
+        data_sec.extend_from_slice(&[0x41, 0, 0x0b]); // offset 0
+        data_sec.push(hdr.len() as u8);
+        data_sec.extend_from_slice(&hdr);
+        wasm.push(11);
+        wasm.push(data_sec.len() as u8);
+        wasm.extend_from_slice(&data_sec);
+
+        let engine = Engine::default();
+        let module = Module::new(&engine, &wasm).expect("valid test wasm");
+        let linker = Linker::new(&engine);
+        let compiled = Arc::new(CompiledEngine {
+            engine,
+            module,
+            linker,
+            epoch_enabled: false,
+        });
+        let cfg = UltraConfig::from_args(["app.wasm".into()]).unwrap();
+        let mut pool = WorkerPool::new_with_limits(compiled, None, Vec::new(), &cfg, 0, 64, 1)
+            .expect("pool initializes");
+
+        // Exact 4,096-byte target that would overflow if `https://app.example` were prepended.
+        let mut long_target = Vec::with_capacity(4096);
+        long_target.extend_from_slice(b"/hello?q=");
+        long_target.resize(4096, b'a');
+        let headers = [("host", b"app.example".as_slice())];
+
+        // TLS HTTP/1.1 path
+        let mut out = Vec::new();
+        let status = pool
+            .dispatch(0, &long_target, &headers, b"", true, &mut out)
+            .expect("4096-byte target should succeed over TLS HTTP/1.1");
+        assert_eq!(status, 200);
+
+        // HTTP/2 path
+        let raw = pool
+            .dispatch_raw(0, &long_target, &headers, b"", true)
+            .expect("4096-byte target should succeed over HTTP/2");
+        assert_eq!(raw.status, 200);
+
+        // Cleartext path must NOT set REQ_FLAG_TLS (guest returns 400).
+        let clear_status = pool
+            .dispatch(0, &long_target, &headers, b"", false, &mut out)
+            .expect("cleartext dispatch succeeds");
+        assert_eq!(clear_status, 400);
     }
 }
