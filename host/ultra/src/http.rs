@@ -160,7 +160,37 @@ pub(crate) fn parse_chunked(buf: &[u8], max_body: usize) -> ChunkedParse {
 
 async fn send_simple_error(stream: &mut TcpStream, status: &str) {
     let msg = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    let _ = stream.write_all(msg.as_bytes()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(msg.as_bytes())).await;
+}
+
+async fn write_all_with_timeout(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    timeout: Duration,
+    sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    sleep_deadline_ms: &mut u64,
+) -> bool {
+    while !buf.is_empty() {
+        match stream.try_write(buf) {
+            Ok(0) => return false,
+            Ok(n) => buf = &buf[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => return false,
+        }
+    }
+    if buf.is_empty() {
+        return true;
+    }
+    if timeout.is_zero() {
+        return stream.write_all(buf).await.is_ok();
+    }
+    *sleep_deadline_ms = 0;
+    sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+    tokio::select! {
+        biased;
+        res = stream.write_all(buf) => res.is_ok(),
+        () = &mut *sleep => false,
+    }
 }
 
 /// Per-connection zero-overhead lazy deadline guard.
@@ -330,6 +360,11 @@ pub(crate) async fn handle_conn(
                 let mut req = httparse::Request::new(&mut headers);
                 match req.parse(&read_buf) {
                     Ok(httparse::Status::Complete(hlen)) => {
+                        if hlen > MAX_REQ_HEADER_BYTES {
+                            send_simple_error(&mut stream, "431 Request Header Fields Too Large")
+                                .await;
+                            return;
+                        }
                         let method_code = match req.method.unwrap_or("") {
                             "GET" => 0u32,
                             "HEAD" => 1,
@@ -562,7 +597,15 @@ pub(crate) async fn handle_conn(
                 } else {
                     &asset.response[..]
                 };
-                if stream.write_all(slice).await.is_err() {
+                if !write_all_with_timeout(
+                    &mut stream,
+                    slice,
+                    timeouts.read,
+                    &mut timer,
+                    &mut sleep_deadline_ms,
+                )
+                .await
+                {
                     return;
                 }
                 true
@@ -601,7 +644,15 @@ pub(crate) async fn handle_conn(
             };
             match dispatch_res {
                 Ok(()) => {
-                    if stream.write_all(&write_buf).await.is_err() {
+                    if !write_all_with_timeout(
+                        &mut stream,
+                        &write_buf,
+                        timeouts.read,
+                        &mut timer,
+                        &mut sleep_deadline_ms,
+                    )
+                    .await
+                    {
                         return;
                     }
                 }

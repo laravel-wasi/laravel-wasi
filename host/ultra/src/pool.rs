@@ -502,20 +502,7 @@ impl WorkerPool {
 
     #[inline]
     fn matches_epoch_path(&self, target: &[u8]) -> bool {
-        if self.epoch_paths.is_empty() {
-            return false;
-        }
-        let Ok(path) = std::str::from_utf8(target) else {
-            return true;
-        };
-        let path_only = path.split('?').next().unwrap_or(path);
-        self.epoch_paths.iter().any(|prefix| {
-            prefix == "/"
-                || path_only == prefix
-                || path_only
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        matches_epoch_path_list(&self.epoch_paths, target)
     }
 
     pub(crate) fn dispatch(
@@ -637,9 +624,62 @@ pub(crate) fn format_http_response(
     }
 }
 
+fn target_path(target: &str) -> &str {
+    let no_query = target.split('?').next().unwrap_or(target);
+    if no_query.starts_with('/') {
+        return no_query;
+    }
+    if let Some((_, rest)) = no_query.split_once("://") {
+        match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        }
+    } else {
+        no_query
+    }
+}
+
+fn matches_epoch_path_list(epoch_paths: &[String], target: &[u8]) -> bool {
+    if epoch_paths.is_empty() {
+        return false;
+    }
+    let Ok(raw) = std::str::from_utf8(target) else {
+        return true;
+    };
+    let path_only = target_path(raw);
+    epoch_paths.iter().any(|prefix| {
+        prefix == "/"
+            || path_only == prefix
+            || path_only
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_epoch_path_handles_origin_and_absolute_form_targets() {
+        let paths = vec!["/api".to_string()];
+        assert!(matches_epoch_path_list(&paths, b"/api"));
+        assert!(matches_epoch_path_list(&paths, b"/api/slow?x=1"));
+        assert!(matches_epoch_path_list(
+            &paths,
+            b"http://example.com/api/slow?x=1"
+        ));
+        assert!(matches_epoch_path_list(&paths, b"https://example.com/api"));
+        assert!(!matches_epoch_path_list(
+            &paths,
+            b"http://example.com/apiv2"
+        ));
+        assert!(!matches_epoch_path_list(
+            &paths,
+            b"http://example.com/about"
+        ));
+        assert!(!matches_epoch_path_list(&paths, b"http://example.com"));
+    }
 
     #[test]
     fn ticks_for_rounds_up_and_pads() {

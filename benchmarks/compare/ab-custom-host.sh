@@ -144,6 +144,11 @@ print(f"{rps:.1f},{p99:.2f}")
     ACTIVE_LOG=""
 }
 
+if ! [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ROUNDS must be a positive integer (got: '$ROUNDS')" >&2
+    exit 1
+fi
+
 for r in $(seq 1 "$ROUNDS"); do
     if (( r % 2 == 1 )); then
         run_one "$r" base "$BASE_BIN"
@@ -159,6 +164,8 @@ import csv, statistics, sys
 from collections import defaultdict
 
 rows = list(csv.DictReader(open(sys.argv[1])))
+if not rows:
+    raise SystemExit("FAIL: no benchmark measurements recorded")
 cpus, rounds = sys.argv[2], sys.argv[3]
 by_ep = defaultdict(lambda: {"base": [], "cand": [], "base_p99": [], "cand_p99": []})
 order = []
