@@ -394,6 +394,18 @@ async fn serve_stream(
         return;
     }
 
+    // RFC 9110 §10.1.1: acknowledge Expect: 100-continue before awaiting an open request body
+    // so clients waiting for approval do not stall until the read deadline.
+    if converted.expect_continue && !recv_body.is_end_stream() {
+        let interim = Response::builder()
+            .status(StatusCode::CONTINUE)
+            .body(())
+            .expect("valid 100 Continue response");
+        if respond.send_informational(interim).is_err() {
+            return;
+        }
+    }
+
     // Read request body with size & timeout bounds.
     let body = match read_h2_body(recv_body, timeouts.max_body_bytes, timeouts.read).await {
         Ok(b) => b,
@@ -419,9 +431,18 @@ async fn serve_stream(
         hdr_slices.push((k.as_str(), v.as_slice()));
     }
 
+    // Carry the authenticated `https` scheme into the guest URI so Laravel records `https://`
+    // URLs (e.g. StartSession previous URL, redirects) on direct TLS connections.
+    let mut https_target = Vec::new();
+    let guest_target = build_https_guest_target(
+        target.as_bytes(),
+        converted.host.as_deref(),
+        &mut https_target,
+    );
+
     let dispatch_res = {
         let mut p = slot_pool.borrow_mut();
-        p.dispatch_raw(method_code, target.as_bytes(), &hdr_slices, &body)
+        p.dispatch_raw(method_code, guest_target, &hdr_slices, &body)
     };
 
     match dispatch_res {
@@ -509,6 +530,37 @@ struct ConvertedHeaders {
     headers: Vec<(String, Vec<u8>)>,
     host: Option<String>,
     traceparent: Option<String>,
+    expect_continue: bool,
+}
+
+/// Constructs an authenticated `https://<authority><path>` guest target for direct TLS requests
+/// (both HTTP/2 and TLS HTTP/1.1) while leaving non-origin targets (such as `*`) untouched.
+pub(crate) fn build_https_guest_target<'a>(
+    target: &'a [u8],
+    authority: Option<&str>,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if target.starts_with(b"/")
+        && let Some(raw_auth) = authority
+    {
+        let auth = raw_auth.trim();
+        if !auth.is_empty() && http::uri::Authority::try_from(auth).is_ok() {
+            scratch.clear();
+            scratch.reserve(8 + auth.len() + target.len());
+            scratch.extend_from_slice(b"https://");
+            scratch.extend_from_slice(auth.as_bytes());
+            scratch.extend_from_slice(target);
+            return scratch.as_slice();
+        }
+    } else if target.len() > 7 && target[..7].eq_ignore_ascii_case(b"http://") {
+        // Prevent an absolute-form `http://` request target over TLS from downgrading the scheme.
+        scratch.clear();
+        scratch.reserve(target.len() + 1);
+        scratch.extend_from_slice(b"https://");
+        scratch.extend_from_slice(&target[7..]);
+        return scratch.as_slice();
+    }
+    target
 }
 
 fn convert_headers(
@@ -520,6 +572,7 @@ fn convert_headers(
     let mut seen_host: Option<&str> = None;
     let mut content_length: Option<usize> = None;
     let mut traceparent: Option<String> = None;
+    let mut expect_continue = false;
     let mut total_bytes: usize = 0;
 
     for (name, value) in &parts.headers {
@@ -553,6 +606,13 @@ fn convert_headers(
                 return Err(413);
             }
             content_length = Some(parsed);
+        } else if name == http::header::EXPECT {
+            let exp = value.to_str().map_err(|_| 417u16)?;
+            if exp.trim().eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else {
+                return Err(417);
+            }
         } else if name_str.eq_ignore_ascii_case("traceparent")
             && traceparent.is_none()
             && let Ok(tp) = value.to_str()
@@ -605,6 +665,7 @@ fn convert_headers(
         headers,
         host: resolved_host,
         traceparent,
+        expect_continue,
     })
 }
 
@@ -982,5 +1043,125 @@ mod tests {
             resp_304_rep.headers().get("content-length").unwrap(),
             "1234"
         );
+    }
+
+    #[test]
+    fn builds_authenticated_https_guest_target() {
+        let mut buf = Vec::new();
+        assert_eq!(
+            build_https_guest_target(b"/about?tab=1", Some("app.example:8443"), &mut buf),
+            b"https://app.example:8443/about?tab=1"
+        );
+        assert_eq!(
+            build_https_guest_target(b"http://app.example/about", Some("app.example"), &mut buf),
+            b"https://app.example/about"
+        );
+        assert_eq!(
+            build_https_guest_target(b"*", Some("app.example"), &mut buf),
+            b"*"
+        );
+    }
+
+    #[test]
+    fn parses_expect_100_continue_and_rejects_unknown_expect() {
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("https://app.example/upload")
+            .header("expect", "100-continue")
+            .body(())
+            .unwrap();
+        let (parts, ()) = req.into_parts();
+        let converted = convert_headers(&parts, 1024).unwrap();
+        assert!(converted.expect_continue);
+
+        let bad = http::Request::builder()
+            .method("POST")
+            .uri("https://app.example/upload")
+            .header("expect", "something-else")
+            .body(())
+            .unwrap();
+        let (bad_parts, ()) = bad.into_parts();
+        assert_eq!(convert_headers(&bad_parts, 1024).err(), Some(417));
+    }
+
+    #[tokio::test]
+    async fn h2_sends_100_continue_before_client_uploads_body() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+        let server = tokio::spawn(async move {
+            let mut conn = server::handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let stream_task = tokio::spawn(async move {
+                let (parts, recv) = req.into_parts();
+                let converted = convert_headers(&parts, 1024 * 1024).unwrap();
+                assert!(converted.expect_continue);
+                assert!(!recv.is_end_stream());
+
+                let interim = Response::builder()
+                    .status(StatusCode::CONTINUE)
+                    .body(())
+                    .unwrap();
+                respond.send_informational(interim).unwrap();
+
+                let body = read_h2_body(recv, 1024 * 1024, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                assert_eq!(body, b"uploaded-after-continue");
+                send_buffered_h2(
+                    &mut respond,
+                    200,
+                    b"content-type: text/plain\r\n",
+                    Bytes::from_static(b"ok"),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            });
+            while let Some(Ok(_)) = conn.accept().await {}
+            stream_task.await.unwrap();
+        });
+
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.unwrap();
+        let drive = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("https://app.example/upload")
+            .header("expect", "100-continue")
+            .body(())
+            .unwrap();
+        let (mut resp_fut, mut send_stream) = send_req.send_request(req, false).unwrap();
+
+        // Client waits for 100 Continue BEFORE sending DATA.
+        let interim = tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_fn(|cx| resp_fut.poll_informational(cx)),
+        )
+        .await
+        .expect("timed out waiting for 100 Continue")
+        .expect("expected 100 Continue")
+        .unwrap();
+        assert_eq!(interim.status(), StatusCode::CONTINUE);
+
+        send_stream
+            .send_data(Bytes::from_static(b"uploaded-after-continue"), true)
+            .unwrap();
+        drop(send_stream);
+
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut recv_body = resp.into_body();
+        let mut resp_bytes = Vec::new();
+        while let Some(chunk) = recv_body.data().await {
+            resp_bytes.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(resp_bytes, b"ok");
+        drop(recv_body);
+        drop(send_req);
+        server.await.unwrap();
+        drive.await.unwrap();
     }
 }
