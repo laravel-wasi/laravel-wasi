@@ -365,6 +365,14 @@ pub(crate) struct WorkerGuest {
     epoch_enabled: bool,
 }
 
+/// Raw HTTP response extracted directly from Wasm linear memory for HTTP/2 without formatting
+/// or re-parsing an intermediate HTTP/1.1 wire buffer.
+pub(crate) struct RawResponse {
+    pub(crate) status: u16,
+    pub(crate) headers_raw: Vec<u8>,
+    pub(crate) body: bytes::Bytes,
+}
+
 impl WorkerGuest {
     fn new(
         compiled: &CompiledEngine,
@@ -423,15 +431,15 @@ impl WorkerGuest {
         })
     }
 
-    fn dispatch(
+    fn dispatch_with<T>(
         &mut self,
         method: u32,
         target: &[u8],
         headers: &[(&str, &[u8])],
         body: &[u8],
         epoch_ticks: u64,
-        out: &mut Vec<u8>,
-    ) -> std::result::Result<u16, DispatchError> {
+        on_response: impl FnOnce(usize, &[u8], &[u8]) -> T,
+    ) -> std::result::Result<T, DispatchError> {
         let base = self.base;
         let t_off = base + OFF_DATA;
         let h_off = t_off + self.target_cap;
@@ -537,9 +545,52 @@ impl WorkerGuest {
             &[]
         };
 
-        // Zero-copy wire formatting straight from Wasm linear memory into the connection buffer.
-        format_http_response(method, status, resp_headers, resp_body, out);
-        Ok(u16::try_from(status).unwrap_or(500))
+        Ok(on_response(status, resp_headers, resp_body))
+    }
+
+    fn dispatch(
+        &mut self,
+        method: u32,
+        target: &[u8],
+        headers: &[(&str, &[u8])],
+        body: &[u8],
+        epoch_ticks: u64,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<u16, DispatchError> {
+        self.dispatch_with(
+            method,
+            target,
+            headers,
+            body,
+            epoch_ticks,
+            |status, resp_headers, resp_body| {
+                // Zero-copy wire formatting straight from Wasm linear memory into the connection buffer.
+                format_http_response(method, status, resp_headers, resp_body, out);
+                u16::try_from(status).unwrap_or(500)
+            },
+        )
+    }
+
+    fn dispatch_raw(
+        &mut self,
+        method: u32,
+        target: &[u8],
+        headers: &[(&str, &[u8])],
+        body: &[u8],
+        epoch_ticks: u64,
+    ) -> std::result::Result<RawResponse, DispatchError> {
+        self.dispatch_with(
+            method,
+            target,
+            headers,
+            body,
+            epoch_ticks,
+            |status, resp_headers, resp_body| RawResponse {
+                status: u16::try_from(status).unwrap_or(500),
+                headers_raw: resp_headers.to_vec(),
+                body: bytes::Bytes::copy_from_slice(resp_body),
+            },
+        )
     }
 }
 
@@ -614,6 +665,28 @@ impl WorkerPool {
         body: &[u8],
         out: &mut Vec<u8>,
     ) -> std::result::Result<u16, DispatchError> {
+        self.run_on_guest(target, |guest, ticks| {
+            guest.dispatch(method, target, headers, body, ticks, out)
+        })
+    }
+
+    pub(crate) fn dispatch_raw(
+        &mut self,
+        method: u32,
+        target: &[u8],
+        headers: &[(&str, &[u8])],
+        body: &[u8],
+    ) -> std::result::Result<RawResponse, DispatchError> {
+        self.run_on_guest(target, |guest, ticks| {
+            guest.dispatch_raw(method, target, headers, body, ticks)
+        })
+    }
+
+    fn run_on_guest<T>(
+        &mut self,
+        target: &[u8],
+        f: impl FnOnce(&mut WorkerGuest, u64) -> std::result::Result<T, DispatchError>,
+    ) -> std::result::Result<T, DispatchError> {
         let path_matched = self.matches_epoch_path(target);
         let use_epoch_engine = self.epoch_engine.is_some() && path_matched;
         let (engine, idle) = if use_epoch_engine {
@@ -644,15 +717,15 @@ impl WorkerPool {
         }
 
         let guest = idle.last_mut().expect("non-empty idle pool");
-        let res = guest.dispatch(method, target, headers, body, req_epoch_ticks, out);
+        let res = f(guest, req_epoch_ticks);
         match res {
-            Ok(status) => {
+            Ok(val) => {
                 if (self.max_reuse != 0 && guest.requests_served >= self.max_reuse)
                     || idle.len() > self.max_instances
                 {
                     let _ = idle.pop();
                 }
-                Ok(status)
+                Ok(val)
             }
             Err(err) => {
                 // Only drop the guest if it actually executed and trapped/timed out.

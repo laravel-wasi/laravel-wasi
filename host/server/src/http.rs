@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio_rustls::server::TlsStream;
 
 use crate::assets::AssetStore;
 use crate::k8s::{AccessLogger, RuntimeState, extract_traceparent, format_json_access_log};
@@ -179,20 +180,63 @@ pub(crate) fn parse_chunked(buf: &[u8], max_body: usize) -> ChunkedParse {
     }
 }
 
-async fn send_simple_error(stream: &mut TcpStream, status: &str) {
-    let msg = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(msg.as_bytes())).await;
+pub(crate) trait ConnStream: AsyncRead + AsyncWrite + Unpin {
+    fn try_read_fast(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    fn try_write_fast(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+    fn is_tls(&self) -> bool {
+        false
+    }
 }
 
-async fn write_all_with_timeout(
-    stream: &mut TcpStream,
+impl ConnStream for TcpStream {
+    #[inline]
+    fn try_read_fast(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.try_read(buf)
+    }
+
+    #[inline]
+    fn try_write_fast(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.try_write(buf)
+    }
+}
+
+impl ConnStream for TlsStream<TcpStream> {
+    #[inline]
+    fn try_read_fast(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+    }
+
+    #[inline]
+    fn try_write_fast(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+    }
+
+    #[inline]
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+async fn send_simple_error<S: ConnStream>(stream: &mut S, status: &str) {
+    let msg = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = stream.write_all(msg.as_bytes()).await;
+        if stream.is_tls() {
+            let _ = stream.flush().await;
+        }
+    })
+    .await;
+}
+
+async fn write_all_with_timeout<S: ConnStream>(
+    stream: &mut S,
     mut buf: &[u8],
     timeout: Duration,
     sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
     sleep_deadline_ms: &mut u64,
 ) -> bool {
     while !buf.is_empty() {
-        match stream.try_write(buf) {
+        match stream.try_write_fast(buf) {
             Ok(0) => return false,
             Ok(n) => buf = &buf[n..],
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -215,6 +259,21 @@ async fn write_all_with_timeout(
                 }
             }
             Err(_) => return false,
+        }
+    }
+    if stream.is_tls() {
+        if timeout.is_zero() {
+            if stream.flush().await.is_err() {
+                return false;
+            }
+        } else {
+            *sleep_deadline_ms = 0;
+            sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+            tokio::select! {
+                biased;
+                res = stream.flush() => if res.is_err() { return false; },
+                () = &mut *sleep => return false,
+            }
         }
     }
     true
@@ -271,8 +330,8 @@ enum ReadOutcome {
 /// single-packet keep-alive reads completely free of timer/clock syscalls.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-async fn read_with_lazy_timeout(
-    stream: &mut TcpStream,
+async fn read_with_lazy_timeout<S: ConnStream>(
+    stream: &mut S,
     tmp: &mut [u8],
     timeout: Duration,
     absolute_deadline: Option<tokio::time::Instant>,
@@ -285,7 +344,7 @@ async fn read_with_lazy_timeout(
         if tokio::time::Instant::now() >= deadline {
             return Err(ReadOutcome::TimedOut);
         }
-        if let Ok(n) = stream.try_read(tmp) {
+        if let Ok(n) = stream.try_read_fast(tmp) {
             *last_active_ms = clock.now_ms();
             return Ok(n);
         }
@@ -302,7 +361,7 @@ async fn read_with_lazy_timeout(
         };
     }
 
-    if let Ok(n) = stream.try_read(tmp) {
+    if let Ok(n) = stream.try_read_fast(tmp) {
         *last_active_ms = clock.now_ms();
         return Ok(n);
     }
@@ -354,7 +413,7 @@ async fn read_with_lazy_timeout(
 }
 
 pub(crate) async fn handle_conn(
-    mut stream: TcpStream,
+    stream: TcpStream,
     router: Rc<WorkerRouter>,
     timeouts: HttpTimeouts,
     clock: WorkerClock,
@@ -362,6 +421,46 @@ pub(crate) async fn handle_conn(
     access_log: Option<AccessLogger>,
 ) {
     let _ = stream.set_nodelay(true);
+    handle_conn_io(stream, router, timeouts, clock, state, access_log).await;
+}
+
+pub(crate) async fn handle_conn_tls(
+    mut stream: TlsStream<TcpStream>,
+    router: Rc<WorkerRouter>,
+    timeouts: HttpTimeouts,
+    clock: WorkerClock,
+    state: Arc<RuntimeState>,
+    access_log: Option<AccessLogger>,
+) {
+    handle_conn_io(&mut stream, router, timeouts, clock, state, access_log).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.shutdown()).await;
+}
+
+impl<S: ConnStream> ConnStream for &mut S {
+    #[inline]
+    fn try_read_fast(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (**self).try_read_fast(buf)
+    }
+
+    #[inline]
+    fn try_write_fast(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (**self).try_write_fast(buf)
+    }
+
+    #[inline]
+    fn is_tls(&self) -> bool {
+        (**self).is_tls()
+    }
+}
+
+async fn handle_conn_io<S: ConnStream>(
+    mut stream: S,
+    router: Rc<WorkerRouter>,
+    timeouts: HttpTimeouts,
+    clock: WorkerClock,
+    state: Arc<RuntimeState>,
+    access_log: Option<AccessLogger>,
+) {
     let mut read_buf = Vec::<u8>::with_capacity(8192);
     let mut write_buf = Vec::<u8>::with_capacity(8192);
     let mut hdr_ranges: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> =

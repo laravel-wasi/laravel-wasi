@@ -77,6 +77,10 @@ pub struct UltraConfig {
     pub precompile: Option<PathBuf>,
     /// Optional target triple for `--precompile` cross-compilation (e.g. `x86_64-unknown-linux-gnu`).
     pub target: Option<String>,
+    /// Optional PEM certificate chain for direct TLS 1.2/1.3 + HTTP/2 (`--tls-cert`).
+    pub tls_cert: Option<PathBuf>,
+    /// Optional PEM private key for direct TLS 1.2/1.3 + HTTP/2 (`--tls-key`).
+    pub tls_key: Option<PathBuf>,
 }
 
 impl UltraConfig {
@@ -132,6 +136,14 @@ impl UltraConfig {
         let mut tenants: Vec<TenantConfig> = Vec::new();
         let mut precompile: Option<PathBuf> = None;
         let mut target: Option<String> = None;
+        let mut tls_cert: Option<PathBuf> = std::env::var("LARAVEL_ULTRA_TLS_CERT")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let mut tls_key: Option<PathBuf> = std::env::var("LARAVEL_ULTRA_TLS_KEY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -235,6 +247,12 @@ impl UltraConfig {
                         bail!("--env expects KEY=VALUE, got `{kv}`");
                     }
                 }
+                "--tls-cert" => {
+                    tls_cert = Some(PathBuf::from(iter.next().context("--tls-cert")?));
+                }
+                "--tls-key" => {
+                    tls_key = Some(PathBuf::from(iter.next().context("--tls-key")?));
+                }
                 other if !other.starts_with('-') => {
                     module_path = Some(PathBuf::from(other));
                 }
@@ -260,6 +278,9 @@ impl UltraConfig {
         }
         if precompile.is_some() && module_path.is_none() {
             bail!("--precompile requires an input <module.wasm>");
+        }
+        if tls_cert.is_some() != tls_key.is_some() {
+            bail!("--tls-cert and --tls-key must both be specified");
         }
         if module_path.is_none() && tenants.is_empty() {
             bail!("usage: laravel-wasi-server [options] <module.wasm|.cwasm> (or --tenant ...)");
@@ -295,6 +316,8 @@ impl UltraConfig {
             tenants,
             precompile,
             target,
+            tls_cert,
+            tls_key,
         })
     }
 }

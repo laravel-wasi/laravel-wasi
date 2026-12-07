@@ -157,17 +157,21 @@ impl RuntimeState {
         notified.await;
     }
 
+    /// Returns the remaining graceful-drain budget from when `begin_drain()` was called.
+    pub(crate) fn remaining_drain(&self, timeout: Duration) -> Duration {
+        self.drain_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or(timeout, |started| timeout.saturating_sub(started.elapsed()))
+    }
+
     /// Waits until all in-flight requests finish or the shared shutdown deadline elapses.
     ///
     /// Computes the remaining budget from when `begin_drain()` was called so synchronous guest
     /// work that delays a worker's return to the event loop cannot extend the pod's drain window.
     /// Returns the number of requests still in flight (`0` on clean drain).
     pub async fn wait_drained(&self, timeout: Duration) -> usize {
-        let remaining = self
-            .drain_started
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map_or(timeout, |started| timeout.saturating_sub(started.elapsed()));
+        let remaining = self.remaining_drain(timeout);
         if !remaining.is_zero() {
             let _ = tokio::time::timeout(remaining, async {
                 loop {
