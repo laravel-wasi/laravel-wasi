@@ -19,9 +19,15 @@ name = "laravel-wasi-ultra-host"
 path = "src/main.rs"
 
 [dependencies]
+aes = "0.9"
+base64 = "0.22"
 bytes = "1"
+cbc = { version = "0.2", features = ["alloc"] }
 getrandom = "0.4"
+hmac = "0.13"
 httparse = "1.10"
+rand_chacha = "0.9"
+sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "signal", "macros"] }
 wasmparser = "0.263"
