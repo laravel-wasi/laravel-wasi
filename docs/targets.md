@@ -19,6 +19,12 @@
 
 ## Per-target limits and caveats
 
+### `laravel-wasi-ultra` (High-throughput Wasmtime host)
+
+- **Mailbox v2 ABI + `host-crypto`:** Runs a core Wasm guest module (`-C link-arg=--skip-wit-component` with the framework's `host-crypto` feature) inside share-nothing per-CPU `SO_REUSEPORT` Wasmtime worker pools.
+- **Native-beating throughput:** Beats native `laravel-rust` v0.2.0 on all 7/7 benchmarked endpoints (up to 1.27× API, 1.14× session/cookie HTML, 10.08× in-RAM static assets) via per-guest OS-seeded ChaCha20 CSPRNG and native AES-NI / SHA-NI host crypto imports (see [Benchmarks & Budgets](benchmarks.md)).
+- **Limits & asset serving:** Supports `--assets /prefix=dir` in-RAM serving (with `must-revalidate` default on symlinked paths/mounts), per-route `--epoch-path` deadlines, `--read-timeout-ms`, `--memory-limit`, and `--max-instance-reuse-count`.
+
 ### `laravel-wasi-host` (Wasmtime)
 
 - **Request isolation:** Each incoming HTTP request runs in a fresh Wasmtime store created from a pre-linked `ProxyPre` instance. In-memory state does not persist across requests; use `SESSION_DRIVER=database`, `CACHE_STORE=database` (or KV), and `QUEUE_CONNECTION=database`.

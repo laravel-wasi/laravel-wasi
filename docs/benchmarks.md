@@ -84,6 +84,24 @@ Peak RSS (1 CPU): `laravel-rust` 20.6 MiB, `laravel-wasi` 85.1 MiB, `wasmtime` 8
 
 Raw CSVs and runner scripts live in `benchmarks/compare/` (`benchmarks/compare/README.md`, `benchmarks/compare/results/4cpu/measurements.csv`, `benchmarks/compare/results/1cpu/measurements.csv`).
 
+## Latest Results: `laravel-wasi-ultra` Outperforms Native `laravel-rust` (7/7 Endpoints)
+
+Adding per-guest OS-seeded ChaCha20 CSPRNG, cached Wasm `"memory"`/`"cabi_realloc"` exports, and opt-in native AES-NI/SHA-NI host crypto imports (`laravel:crypto` via the `host-crypto` feature, with pure-Rust fallback on Spin/Workers) closed the remaining web-route (`StartSession` + `EncryptCookies`) gap. `laravel-wasi-ultra` now beats native `laravel-rust` v0.2.0 on **all 7/7 endpoints** in both throughput and p99 latency.
+
+Head-to-head on 4 server CPUs (`0-3`), 4 client CPUs (`4-7`), 64 connections, median of 3 rotated rounds, `--no-epoch --max-instance-reuse-count 0`:
+
+| Endpoint | Native `laravel-rust` | `laravel-wasi-ultra` | Ratio | Native p99 | Ultra p99 |
+|---|---:|---:|---:|---:|---:|
+| `counter` (`GET /`) | 19,241 req/s | **21,466 req/s** | **1.12×** | 6.16 ms | **5.05 ms** |
+| `about` (`GET /about`) | 19,332 req/s | **21,990 req/s** | **1.14×** | 6.21 ms | **5.39 ms** |
+| `inertia_nav` (`GET /about` Inertia) | 29,070 req/s | **30,484 req/s** | **1.05×** | 4.05 ms | **3.71 ms** |
+| `get_count` (`POST /api/get_count`) | 108,915 req/s | **138,282 req/s** | **1.27×** | 1.21 ms | **0.86 ms** |
+| `increment_count` (`POST /api/increment_count`) | 82,745 req/s | **88,803 req/s** | **1.07×** | 1.59 ms | **1.18 ms** |
+| `hello` (`GET /api/hello`) | 122,302 req/s | **154,933 req/s** | **1.27×** | 1.11 ms | **0.83 ms** |
+| `static_js` (`GET /pkg/counter.js`) | 34,490 req/s | **347,603 req/s** | **10.08×** | 3.41 ms | **3.11 ms** |
+
+---
+
 ## Ultra Optimizations (`laravel-wasi-ultra`, Lean Adapters, Spin WASIp3, Direct `workerd`)
 
 Adopting the key optimizations from [`leptos_wasi` (`ultra`)](https://github.com/codeitlikemiley/leptos_wasi/tree/ultra):

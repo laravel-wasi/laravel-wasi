@@ -49,12 +49,14 @@ See [Host Runtime](host.md) for the full `laravel.toml` schema.
 
 | Path | Role |
 |---|---|
-| `framework/` | Fork of `laravel/rust-framework` with `runtime-native`, `runtime-wasi`, and `runtime-workers` modes |
+| `framework/` | Fork of `laravel/rust-framework` (`v0.2.0`) with `runtime-native`, `runtime-wasi`, `runtime-workers`, and `host-crypto` modes |
 | `crates/platform/` | Platform traits and adapters for SQL, KV, blob storage, variables, and outbound HTTP |
 | `crates/manifest/` | `laravel.toml` parser and validator |
 | `wit/` | Frozen WIT world (Spin 2.0 interfaces + `wasi:http`) |
-| `host/` | `laravel-wasi-host` Wasmtime runtime and built-in providers |
+| `host/core/` & `host/providers/` | `laravel-wasi-host` manifest-driven Wasmtime runtime and built-in SQLite, KV, blob, and variables providers |
+| `host/ultra/` | `laravel-wasi-ultra` thread-pinned high-throughput Wasmtime host (mailbox ABI, in-RAM assets, ChaCha20 + AES-NI/SHA-NI host crypto) |
 | `cli/` | `laravel-wasi` CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`) |
 | `starter/` | Reference application verified across native, host, Spin, and workerd |
 | `conformance/` | F1 conformance app and multi-target test harness |
+| `benchmarks/` | Cross-runtime native vs WASI vs `laravel-wasi-ultra` benchmark harness |
 | `docs/` | Documentation sources and generated support matrix |

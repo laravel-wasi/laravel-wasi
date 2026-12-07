@@ -80,4 +80,11 @@ laravel-wasi package azure     # dist/azure/host.json + http/function.json
 laravel-wasi package gcp       # dist/gcp/Dockerfile + service.yaml
 ```
 
-See [Targets & Per-Target Limits](targets.md) for runtime constraints on each target.
+For maximum throughput on EC2, bare-metal Linux, or Kubernetes, you can also serve a compiled Mailbox v2 guest with `laravel-wasi-ultra`:
+
+```sh
+cargo build --release -p laravel-wasi-ultra
+./target/release/laravel-wasi-ultra --wasm path/to/app.wasm --listen 0.0.0.0:8080 --assets /pkg=public/pkg
+```
+
+See [Targets & Per-Target Limits](targets.md) and [Benchmarks & Budgets](benchmarks.md) for runtime constraints and throughput numbers on each target.
