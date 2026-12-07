@@ -77,7 +77,7 @@ def find_bin(preferred: str | None, fallback_path: Path, name: str) -> str:
 
 def servers(args):
     wasm = ROOT / "target/wasm32-wasip2/release/laravel-wasi-bench-compare.wasm"
-    native_bin = ROOT / "target/release/laravel-wasi-bench-compare"
+    upstream_bin = ROOT / "target/release/laravel-rust-bench-upstream"
     host_bin = ROOT / "target/release/laravel-wasi-host"
     wasmtime_bin = find_bin(args.wasmtime, ROOT / ".wasmtime/wasmtime", "wasmtime")
     spin_bin = find_bin(args.spin, ROOT / ".spin/spin", "spin")
@@ -87,8 +87,26 @@ def servers(args):
         wasmtime_env_flags += ["--env", f"{k}={v}"]
 
     stacks = {
-        "native": [str(native_bin), "serve", "--host", "127.0.0.1", "--port", "{port}"],
-        "wasmtime serve": [
+        "laravel-rust": [
+            str(upstream_bin),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "{port}",
+        ],
+        "laravel-wasi": [
+            str(host_bin),
+            "--manifest",
+            str(HERE / "laravel.toml"),
+            "--requests-per-instance",
+            "20000",
+            "--concurrent-requests",
+            str(max(args.concurrency, 64)),
+            "--listen",
+            "{addr}",
+        ],
+        "wasmtime": [
             wasmtime_bin,
             "serve",
             "-S",
@@ -101,17 +119,6 @@ def servers(args):
             "--addr",
             "{addr}",
             str(wasm),
-        ],
-        "laravel-wasi-host": [
-            str(host_bin),
-            "--manifest",
-            str(HERE / "laravel.toml"),
-            "--requests-per-instance",
-            "20000",
-            "--concurrent-requests",
-            str(max(args.concurrency, 64)),
-            "--listen",
-            "{addr}",
         ],
         "spin": [
             spin_bin,

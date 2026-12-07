@@ -1,4 +1,5 @@
 /target
+/upstream/target
 /workers/target
 /workers/build
 /.wrangler

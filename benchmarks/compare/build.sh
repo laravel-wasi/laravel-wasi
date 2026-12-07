@@ -7,7 +7,10 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 WASI_SDK_PATH="${WASI_SDK_PATH:-$ROOT/.wasi-sdk}"
 
-echo "==> Building native release binary"
+echo "==> Building unmodified upstream laravel-rust v0.2.0 native binary"
+(cd "$HERE/upstream" && cargo build --release)
+
+echo "==> Building laravel-wasi native release binary"
 (cd "$HERE" && cargo build --release)
 
 echo "==> Building wasm32-wasip2 release component"
