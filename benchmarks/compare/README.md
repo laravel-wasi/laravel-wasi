@@ -2,11 +2,11 @@
 
 Port of [`leptos_wasi/benchmarks/compare`](https://github.com/codeitlikemiley/leptos_wasi/tree/ultra/benchmarks/compare) to Laravel Rust (`laravel-rust` v0.2.0) with Inertia (`inertia-laravel-rust`), measured with the same `oha` methodology so every optimization is verified apples-to-apples against unmodified upstream `laravel-rust`.
 
-## Latest Results: `laravel-wasi-ultra` Beats Native `laravel-rust` (7/7 Endpoints)
+## Latest Results: `laravel-wasi` Beats Native `laravel-rust` (7/7 Endpoints)
 
-4 server CPUs (`0-3`), 4 client CPUs (`4-7`), 64 connections, 3 rotated rounds, median throughput and p99 latency, `--no-epoch --max-instance-reuse-count 0` (with per-guest OS-seeded ChaCha20 CSPRNG + opt-in native AES-NI/SHA-NI `host-crypto` imports + in-RAM static assets + `lto = "fat"`):
+4 server CPUs (`0-3`), 4 client CPUs (`4-7`), 64 connections, 3 rotated rounds, median throughput and p99 latency, `--no-epoch --max-instance-reuse-count 0` (using `host/server` with per-guest OS-seeded ChaCha20 CSPRNG + opt-in native AES-NI/SHA-NI `host-crypto` imports + in-RAM static assets + `lto = "fat"`):
 
-| Endpoint | Native `laravel-rust` | `laravel-wasi-ultra` | Ratio | Native p99 | Ultra p99 |
+| Endpoint | Native `laravel-rust` | `laravel-wasi` | Ratio | Native p99 | `laravel-wasi` p99 |
 |---|---:|---:|---:|---:|---:|
 | `counter` (`GET /`) | 19,241 req/s | **21,466 req/s** | **1.12×** | 6.16 ms | **5.05 ms** |
 | `about` (`GET /about`) | 19,332 req/s | **21,990 req/s** | **1.14×** | 6.21 ms | **5.39 ms** |
@@ -17,7 +17,7 @@ Port of [`leptos_wasi/benchmarks/compare`](https://github.com/codeitlikemiley/le
 | `static_js` (`GET /pkg/counter.js`) | 34,490 req/s | **347,603 req/s** | **10.08×** | 3.41 ms | **3.11 ms** |
 
 **What changed to beat native:**
-- **Custom thread-pinned host (`host/ultra`)**: share-nothing per-CPU `SO_REUSEPORT` workers with a zero-host-call Mailbox v2 shared-memory ABI (`mailbox/`), Wasmtime 51 pooling allocator, in-RAM static asset serving, `+simd128`, and `talc` v5 Wasm allocator.
+- **Thread-pinned server (`host/server`)**: share-nothing per-CPU `SO_REUSEPORT` workers with a zero-host-call Mailbox v2 shared-memory ABI (`mailbox/`), Wasmtime 51 pooling allocator, in-RAM static asset serving, `+simd128`, and `talc` v5 Wasm allocator.
 - **Hardware-accelerated host crypto (`host-crypto`)**: per-guest OS-seeded `ChaCha20Rng` CSPRNG, cached Wasm `"memory"`/`"cabi_realloc"` exports, and native AES-NI / SHA-NI host imports (`laravel:crypto`) for Laravel's `EncryptCookies` and `StartSession` hot path (with pure-Rust fallback on Spin and Cloudflare Workers).
 
 ## Runtimes compared
@@ -25,8 +25,8 @@ Port of [`leptos_wasi/benchmarks/compare`](https://github.com/codeitlikemiley/le
 | Label | What it runs |
 |---|---|
 | `laravel-rust` | Unmodified upstream [`laravel/rust-framework` `v0.2.0`](https://github.com/laravel/rust-framework/tree/v0.2.0) compiled natively (`upstream/src/main.rs`) |
-| `laravel-wasi-ultra` | `laravel-wasi-ultra` (`host/ultra/`) serving the Mailbox v2 core Wasm module (`mailbox/`, `host-crypto`, in-RAM static assets) |
-| `laravel-wasi` | `laravel-wasi-host` serving our `wasm32-wasip2` component (`src/lib.rs`, `--requests-per-instance 20000`) |
+| `laravel-wasi` (`host/server`) | `laravel-wasi-server` (`host/server/`) serving the Mailbox v2 core Wasm module (`mailbox/`, `host-crypto`, in-RAM static assets) |
+| `laravel-wasi (WASI 0.2)` | `laravel-wasi-host` serving our `wasm32-wasip2` component (`src/lib.rs`, `--requests-per-instance 20000`) |
 | `wasmtime` | `wasmtime serve` serving the same `wasm32-wasip2` component (`--max-instance-reuse-count 20000`) |
 | `spin-p3` | Fermyon `spin up` (4.3.0) serving the WASIp3 (`wasi:http/handler@0.3.2`) component (`spin-p3/`, `--max-instance-reuse-count 20000`) |
 | `workerd` | Direct `workerd serve` serving the `wasm32-unknown-unknown` bundle (`workers/`, cached Axum router per isolate) |
@@ -35,7 +35,7 @@ Port of [`leptos_wasi/benchmarks/compare`](https://github.com/codeitlikemiley/le
 
 ## Shared application & endpoints
 
-One Laravel + Inertia application (`upstream/src/main.rs` for unmodified upstream `laravel-rust`, `mailbox/src/lib.rs` for `laravel-wasi-ultra`, `src/lib.rs` for `wasm32-wasip2` and Workers, `spin-p3/src/lib.rs` for Spin WASIp3):
+One Laravel + Inertia application (`upstream/src/main.rs` for unmodified upstream `laravel-rust`, `mailbox/src/lib.rs` for `host/server`, `src/lib.rs` for `wasm32-wasip2` and Workers, `spin-p3/src/lib.rs` for Spin WASIp3):
 
 | Endpoint | Request | Expected | Equivalent in `leptos_wasi` |
 |---|---|---|---|
@@ -56,19 +56,19 @@ python3 bench.py --oha /path/to/oha --server-cpus 0 --concurrency 16 --include-w
 python3 summarize.py results/local-4cpu/measurements.csv
 python3 summarize.py results/local-1cpu/measurements.csv
 
-# A/B regression check for host/ultra changes:
-./ab-custom-host.sh <baseline-bin> <candidate-bin> <mailbox.wasm>
+# A/B regression check for host/server changes:
+./ab-custom-host.sh <baseline-bin> <candidate-bin>
 ```
 
 `bench.py` pins each server to `--server-cpus` (with `TOKIO_WORKER_THREADS` equal to server CPU count) and `oha` to `--client-cpus` (`4-7`), verifies HTTP 200 and expected body substring on every endpoint before loading, then runs a warmup and measurement window per endpoint across 3 rotated rounds. Any run with errors or a non-200 status is rejected.
 
-## Full Cross-Runtime Matrix (Pre-`host-crypto` Ultra Snapshot)
+## Full Cross-Runtime Matrix (Pre-`host-crypto` Snapshot)
 
 Measured on an 8-CPU x86-64 Linux VM (`rustc 1.100.0`, `wasmtime 51.0.0`, `spin 4.3.0`, `workerd`, `oha 1.17.0`, median of 3 rotated rounds, **req/s (p99)**):
 
 ### 4 server CPUs (`0-3`), 64 connections
 
-| Endpoint | `laravel-rust` | `laravel-wasi-ultra` (pre-`host-crypto`) | `laravel-wasi` | `wasmtime` | `spin-p3` |
+| Endpoint | `laravel-rust` | `laravel-wasi` (pre-`host-crypto`) | `laravel-wasi (WASI 0.2)` | `wasmtime` | `spin-p3` |
 |---|---:|---:|---:|---:|---:|
 | `counter` (`GET /`) | 19,433 (6.25 ms) | 17,023 (7.04 ms) | 10,900 (11.65 ms) | 11,276 (11.88 ms) | 7,672 (16.99 ms) |
 | `about` (`GET /about`) | 20,161 (6.11 ms) | 17,778 (6.90 ms) | 10,570 (12.40 ms) | 11,578 (11.67 ms) | 7,783 (16.89 ms) |
@@ -78,11 +78,11 @@ Measured on an 8-CPU x86-64 Linux VM (`rustc 1.100.0`, `wasmtime 51.0.0`, `spin 
 | `hello` (`GET /api/hello`) | 138,580 (0.92 ms) | 153,903 (0.84 ms) | 32,440 (4.14 ms) | 43,255 (3.13 ms) | 16,137 (8.12 ms) |
 | `static_js` (`GET /pkg/counter.js`) | 34,122 (3.65 ms) | 300,411 (3.17 ms) | 13,497 (9.80 ms) | 15,882 (8.38 ms) | 8,926 (14.99 ms) |
 
-Peak RSS (4 CPUs): `laravel-rust` 23.8 MiB, `laravel-wasi-ultra` 64.1 MiB, `laravel-wasi` 133.9 MiB, `wasmtime` 137.6 MiB, `spin-p3` 192.3 MiB.
+Peak RSS (4 CPUs): `laravel-rust` 23.8 MiB, `laravel-wasi` (`host/server`) 64.1 MiB, `laravel-wasi (WASI 0.2)` 133.9 MiB, `wasmtime` 137.6 MiB, `spin-p3` 192.3 MiB.
 
 ### 1 server CPU (`0`), 16 connections
 
-| Endpoint | `laravel-rust` | `laravel-wasi-ultra` (pre-`host-crypto`) | `laravel-wasi` | `wasmtime` | `spin-p3` | `workerd` |
+| Endpoint | `laravel-rust` | `laravel-wasi` (pre-`host-crypto`) | `laravel-wasi (WASI 0.2)` | `wasmtime` | `spin-p3` | `workerd` |
 |---|---:|---:|---:|---:|---:|---:|
 | `counter` (`GET /`) | 5,530 (3.74 ms) | 4,613 (3.99 ms) | 2,816 (9.12 ms) | 3,211 (7.56 ms) | 1,962 (14.88 ms) | 1,911 (26.15 ms) |
 | `about` (`GET /about`) | 5,712 (3.85 ms) | 4,606 (4.20 ms) | 2,878 (8.60 ms) | 3,274 (8.62 ms) | 1,959 (14.73 ms) | 2,303 (25.51 ms) |
@@ -92,6 +92,6 @@ Peak RSS (4 CPUs): `laravel-rust` 23.8 MiB, `laravel-wasi-ultra` 64.1 MiB, `lara
 | `hello` (`GET /api/hello`) | 46,093 (0.53 ms) | 43,289 (0.53 ms) | 9,012 (2.98 ms) | 11,665 (2.51 ms) | 4,250 (5.41 ms) | 6,216 (3.19 ms) |
 | `static_js` (`GET /pkg/counter.js`) | 10,717 (2.07 ms) | 115,912 (0.21 ms) | 3,710 (7.81 ms) | 4,315 (6.47 ms) | 2,300 (7.90 ms) | 2,980 (6.05 ms) |
 
-Peak RSS (1 CPU): `laravel-rust` 20.8 MiB, `laravel-wasi-ultra` 58.0 MiB, `laravel-wasi` 81.3 MiB, `wasmtime` 77.8 MiB, `spin-p3` 162.2 MiB, `workerd` 403.9 MiB.
+Peak RSS (1 CPU): `laravel-rust` 20.8 MiB, `laravel-wasi` (`host/server`) 58.0 MiB, `laravel-wasi (WASI 0.2)` 81.3 MiB, `wasmtime` 77.8 MiB, `spin-p3` 162.2 MiB, `workerd` 403.9 MiB.
 
 *(Historical pre-optimization baseline CSVs remain archived in `results/4cpu/measurements.csv`, `results/1cpu/measurements.csv`, `results/ultra-4cpu/measurements.csv`, and `results/ultra-1cpu/measurements.csv`; see [`docs/benchmarks.md`](../../docs/benchmarks.md) for the full progression.)*

@@ -1,4 +1,4 @@
-//! Zero-host-call Mailbox v2 Wasm core module entrypoint for `laravel-wasi-ultra`.
+//! Zero-host-call Mailbox v2 Wasm core module entrypoint for `laravel-wasi-server`.
 //!
 //! Layout (all little-endian u32 at `laravel_mailbox_ptr()`):
 //!   0:  version (= 2)

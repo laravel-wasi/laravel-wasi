@@ -1,4 +1,4 @@
-//! CLI and environment configuration for `laravel-wasi-ultra-host`.
+//! CLI and environment configuration for `laravel-wasi-server`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -195,7 +195,7 @@ impl UltraConfig {
         }
 
         let module_path =
-            module_path.context("usage: laravel-wasi-ultra-host [options] <module.wasm|.cwasm>")?;
+            module_path.context("usage: laravel-wasi-server [options] <module.wasm|.cwasm>")?;
 
         let epoch_mode = if no_epoch {
             EpochMode::Disabled

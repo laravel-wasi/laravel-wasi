@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rotated A/B throughput benchmark comparing two laravel-wasi-ultra-host binaries on identical CPUs.
+# Rotated A/B throughput benchmark comparing two laravel-wasi-server binaries on identical CPUs.
 # Usage:
 #   ./benchmarks/compare/ab-custom-host.sh <base_bin> <cand_bin> [cpus=1|4] [rounds=3] [extra_cand_args...]
 set -euo pipefail

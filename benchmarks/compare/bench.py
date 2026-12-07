@@ -82,7 +82,7 @@ def servers(args):
     mailbox_wasm = ROOT / "target/wasm32-wasip2/release/laravel_wasi_bench_compare_mailbox.wasm"
     upstream_bin = ROOT / "target/release/laravel-rust-bench-upstream"
     host_bin = ROOT / "target/release/laravel-wasi-host"
-    ultra_host_bin = ROOT / "target/release/laravel-wasi-ultra-host"
+    server_bin = ROOT / "target/release/laravel-wasi-server"
     wasmtime_bin = find_bin(args.wasmtime, ROOT / ".wasmtime/wasmtime", "wasmtime")
     spin_bin = find_bin(args.spin, ROOT / ".spin/spin", "spin")
 
@@ -99,8 +99,8 @@ def servers(args):
             "--port",
             "{port}",
         ],
-        "laravel-wasi-ultra": [
-            str(ultra_host_bin),
+        "laravel-wasi-server": [
+            str(server_bin),
             "--listen",
             "{addr}",
             "--threads",

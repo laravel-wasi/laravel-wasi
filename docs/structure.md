@@ -54,9 +54,9 @@ See [Host Runtime](host.md) for the full `laravel.toml` schema.
 | `crates/manifest/` | `laravel.toml` parser and validator |
 | `wit/` | Frozen WIT world (Spin 2.0 interfaces + `wasi:http`) |
 | `host/core/` & `host/providers/` | `laravel-wasi-host` manifest-driven Wasmtime runtime and built-in SQLite, KV, blob, and variables providers |
-| `host/ultra/` | `laravel-wasi-ultra` thread-pinned high-throughput Wasmtime host (mailbox ABI, in-RAM assets, ChaCha20 + AES-NI/SHA-NI host crypto) |
+| `host/server/` | `laravel-wasi-server` thread-pinned high-throughput Wasmtime server (mailbox ABI, in-RAM assets, ChaCha20 + AES-NI/SHA-NI host crypto) |
 | `cli/` | `laravel-wasi` CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`) |
 | `starter/` | Reference application verified across native, host, Spin, and workerd |
 | `conformance/` | F1 conformance app and multi-target test harness |
-| `benchmarks/` | Cross-runtime native vs WASI vs `laravel-wasi-ultra` benchmark harness |
+| `benchmarks/` | Cross-runtime native vs `laravel-wasi` benchmark harness |
 | `docs/` | Documentation sources and generated support matrix |

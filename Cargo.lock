@@ -2644,7 +2644,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-wasi-ultra-host"
+name = "laravel-wasi-server"
 version = "0.1.0"
 dependencies = [
  "aes",

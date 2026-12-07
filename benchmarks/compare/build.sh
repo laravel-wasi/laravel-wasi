@@ -31,7 +31,7 @@ echo "==> Building laravel-wasi-host release binary"
 echo "==> Building Mailbox v2 guest module (wasm32-wasip2)"
 (
   cd "$HERE/mailbox"
-  # Mailbox v2 runs directly as a core Wasm module on laravel-wasi-ultra-host (which provides
+  # Mailbox v2 runs directly as a core Wasm module on laravel-wasi-server (which provides
   # the optional `laravel:crypto` native AES-NI/SHA-NI host imports), so skip component wrapping.
   CC_wasm32_wasip2="${WASI_SDK_PATH}/bin/clang" \
   AR_wasm32_wasip2="${WASI_SDK_PATH}/bin/llvm-ar" \
@@ -40,8 +40,8 @@ echo "==> Building Mailbox v2 guest module (wasm32-wasip2)"
     cargo build --release --target wasm32-wasip2
 )
 
-echo "==> Building laravel-wasi-ultra-host release binary"
-(cd "$ROOT" && cargo build --release -p laravel-wasi-ultra-host --bin laravel-wasi-ultra-host)
+echo "==> Building laravel-wasi-server release binary"
+(cd "$ROOT" && cargo build --release -p laravel-wasi-server --bin laravel-wasi-server)
 
 echo "==> Building Spin WASIp3 component (wasm32-wasip2)"
 (

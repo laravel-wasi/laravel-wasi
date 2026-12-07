@@ -270,21 +270,21 @@ Explicit limit flags override the corresponding manifest settings. The guest get
 environment resolved from the manifest or named with `--env`, plus `LARAVEL_CLIENT_ADDR_HEADER`, which names
 the header (`laravel-client-addr`) the host writes the peer's address in.
 
-## High-throughput host (`laravel-wasi-ultra`)
+## High-throughput server (`laravel-wasi-server`)
 
-For latency- and throughput-critical deployments on EC2, bare-metal Linux, or Kubernetes, `host/ultra/` provides `laravel-wasi-ultra` alongside `laravel-wasi-host`:
+For latency- and throughput-critical deployments on EC2, bare-metal Linux, or Kubernetes, `host/server/` provides `laravel-wasi-server` alongside `laravel-wasi-host`:
 
 - Share-nothing per-CPU `SO_REUSEPORT` worker threads with local `!Send` Wasmtime instance pools and a direct linear-memory Mailbox v2 ABI.
-- Pre-loaded in-RAM static asset serving (`--assets /prefix=dir`) with `immutable` defaults on regular files and `must-revalidate` on symlinked paths/mounts.
+- Pre-loaded in-RAM static asset serving (`--assets-dir <dir>` / `--assets /prefix=dir`) with `immutable` defaults on regular files and `must-revalidate` on symlinked paths/mounts.
 - Per-guest OS-seeded ChaCha20 CSPRNG and opt-in native AES-NI / SHA-NI host crypto imports (`laravel:crypto`, enabled via the framework's `host-crypto` feature).
 - Configurable per-request wall-clock deadlines, epoch interruption (`--epoch-path` / `--no-epoch`), memory limits, and instance reuse caps.
 
 ```sh
-cargo build --release -p laravel-wasi-ultra
-./target/release/laravel-wasi-ultra \
-  --wasm path/to/app.wasm \
+cargo build --release -p laravel-wasi-server
+./target/release/laravel-wasi-server \
   --listen 0.0.0.0:8080 \
-  --assets /pkg=public/pkg
+  --assets-dir public \
+  path/to/app.wasm
 ```
 
-See [Benchmarks & Budgets](benchmarks.md) for head-to-head native `laravel-rust` vs `laravel-wasi-ultra` throughput and p99 latency numbers.
+See [Benchmarks & Budgets](benchmarks.md) for head-to-head native `laravel-rust` vs `laravel-wasi` throughput and p99 latency numbers.
