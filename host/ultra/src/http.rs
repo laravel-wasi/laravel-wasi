@@ -174,23 +174,29 @@ async fn write_all_with_timeout(
         match stream.try_write(buf) {
             Ok(0) => return false,
             Ok(n) => buf = &buf[n..],
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if timeout.is_zero() {
+                    match stream.write(buf).await {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => buf = &buf[n..],
+                    }
+                    continue;
+                }
+                *sleep_deadline_ms = 0;
+                sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+                tokio::select! {
+                    biased;
+                    res = stream.write(buf) => match res {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => buf = &buf[n..],
+                    },
+                    () = &mut *sleep => return false,
+                }
+            }
             Err(_) => return false,
         }
     }
-    if buf.is_empty() {
-        return true;
-    }
-    if timeout.is_zero() {
-        return stream.write_all(buf).await.is_ok();
-    }
-    *sleep_deadline_ms = 0;
-    sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
-    tokio::select! {
-        biased;
-        res = stream.write_all(buf) => res.is_ok(),
-        () = &mut *sleep => false,
-    }
+    true
 }
 
 /// Per-connection zero-overhead lazy deadline guard.
