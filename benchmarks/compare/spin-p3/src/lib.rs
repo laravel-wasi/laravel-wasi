@@ -55,7 +55,12 @@ fn convert_method(method: &P3Method) -> Method {
     }
 }
 
-async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>, ErrorCode> {
+enum DecodeError {
+    PayloadTooLarge,
+    Wasi(ErrorCode),
+}
+
+async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>, DecodeError> {
     let method = convert_method(&request.get_method());
     let path_and_query = request
         .get_path_with_query()
@@ -87,7 +92,7 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
         _ => None,
     };
     let uri: Uri = if path_and_query == "*" {
-        Uri::try_from("*").map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+        Uri::try_from("*").map_err(|_| DecodeError::Wasi(ErrorCode::HttpRequestUriInvalid))?
     } else if let Some(scheme) = scheme_str {
         if authority.is_none() && !headers.contains_key(header::HOST) {
             authority = request.get_authority();
@@ -101,16 +106,16 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
             } else {
                 format!("{scheme}://{host}/{path_and_query}")
             };
-            Uri::try_from(full).map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+            Uri::try_from(full).map_err(|_| DecodeError::Wasi(ErrorCode::HttpRequestUriInvalid))?
         } else {
             path_and_query
                 .parse()
-                .map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+                .map_err(|_| DecodeError::Wasi(ErrorCode::HttpRequestUriInvalid))?
         }
     } else {
         path_and_query
             .parse()
-            .map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+            .map_err(|_| DecodeError::Wasi(ErrorCode::HttpRequestUriInvalid))?
     };
 
     let declared_len = headers
@@ -124,7 +129,7 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
 
     const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
     if declared_len.is_some_and(|n| n > MAX_BODY_BYTES) {
-        return Err(ErrorCode::HttpRequestBodySize(Some(MAX_BODY_BYTES as u64)));
+        return Err(DecodeError::PayloadTooLarge);
     }
 
     let body = if !has_body {
@@ -139,7 +144,7 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
                 if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
                     drop(reader);
                     drop(res_tx);
-                    return Err(ErrorCode::HttpRequestBodySize(Some(MAX_BODY_BYTES as u64)));
+                    return Err(DecodeError::PayloadTooLarge);
                 }
                 buf.extend_from_slice(&chunk);
             }
@@ -157,7 +162,7 @@ async fn decode_request(request: P3Request) -> Result<Request<axum::body::Body>,
     }
     builder
         .body(body)
-        .map_err(|_| ErrorCode::InternalError(None))
+        .map_err(|_| DecodeError::Wasi(ErrorCode::InternalError(None)))
 }
 
 fn build_p3_response(
@@ -264,7 +269,17 @@ impl Guest for Server {
             );
         };
 
-        let req = decode_request(request).await?;
+        let req = match decode_request(request).await {
+            Ok(req) => req,
+            Err(DecodeError::PayloadTooLarge) => {
+                return build_p3_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &HeaderMap::new(),
+                    Some(Bytes::from_static(b"Payload Too Large")),
+                );
+            }
+            Err(DecodeError::Wasi(code)) => return Err(code),
+        };
         let is_head = *req.method() == Method::HEAD;
 
         let response = runtime().block_on(async {

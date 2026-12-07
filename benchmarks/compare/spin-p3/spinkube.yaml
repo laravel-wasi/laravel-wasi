@@ -1,9 +1,15 @@
+# Example SpinKube manifest for deploying the WASIp3 benchmark component.
+# Push the built Spin app to your OCI registry first:
+#   spin registry push <your-registry>/laravel-wasi-compare-spin-p3:latest
+# Then replace `spec.image` (and uncomment `imagePullSecrets` if the registry is private).
 apiVersion: core.spinkube.dev/v1alpha1
 kind: SpinApp
 metadata:
   name: laravel-wasi-compare
 spec:
-  image: ghcr.io/laravel-wasi/compare-spin-p3:latest
+  image: ttl.sh/laravel-wasi-compare-spin-p3:1h
+  # imagePullSecrets:
+  #   - name: regcred
   executor: containerd-shim-spin
   replicas: 2
   enableAutoscaling: false
