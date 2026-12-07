@@ -88,7 +88,7 @@ Raw CSVs and runner scripts live in `benchmarks/compare/` (`benchmarks/compare/R
 
 Adopting the key optimizations from [`leptos_wasi` (`ultra`)](https://github.com/codeitlikemiley/leptos_wasi/tree/ultra):
 
-- **`laravel-wasi-ultra`**: zero-host-call Mailbox v2 shared-memory ABI (`benchmarks/compare/mailbox/`) running inside a per-CPU `SO_REUSEPORT` Wasmtime custom host (`benchmarks/compare/ultra-host/`) with in-memory static assets, `+simd128`, and `talc` v5 Wasm allocator.
+- **`laravel-wasi-ultra`**: zero-host-call Mailbox v2 shared-memory ABI (`benchmarks/compare/mailbox/`) running inside a per-CPU `SO_REUSEPORT` Wasmtime custom host (`host/ultra/`) with Wasmtime 51.0.0 pooling allocator, per-worker instance pools, memory/timeout/epoch limits, in-memory static assets, `+simd128`, and `talc` v5 Wasm allocator.
 - **`laravel-wasi` & `wasmtime`**: direct `wasip2::http::types` fast path in `framework/crates/wasi` (skips body streams on `GET`/`HEAD`, single-frame `HttpBody::poll_frame` probe, `blocking_write_and_flush` 4096-byte chunks, cached Tokio runtime + Axum router), `+simd128`, and `talc`.
 - **`spin-p3`**: Spin 4.3.0 WASIp3 (`wasi:http/handler@0.3.2`, `benchmarks/compare/spin-p3/`) enabling instance reuse (`--max-instance-reuse-count 20000`).
 - **`workerd`**: cached Axum router per isolate, single-call JS `Headers` flattening, direct `Uint8Array::view` ready responses (skipping JS `ReadableStream`), idle `wait_until` skip, and direct `workerd serve`.

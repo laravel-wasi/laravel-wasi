@@ -2644,6 +2644,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-wasi-ultra-host"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "httparse",
+ "socket2",
+ "tokio",
+ "wasmparser 0.263.0",
+ "wasmtime",
+]
+
+[[package]]
 name = "laravel-wasi-wit-check"
 version = "0.1.0"
 dependencies = [
