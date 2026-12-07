@@ -908,3 +908,64 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ChunkedParse, parse_chunked};
+
+    fn complete(buf: &[u8], max_body: usize) -> (usize, Vec<u8>) {
+        match parse_chunked(buf, max_body) {
+            ChunkedParse::Complete { consumed, body } => (consumed, body),
+            other => panic!("expected complete chunked body, got {}", kind(&other)),
+        }
+    }
+
+    fn kind(parse: &ChunkedParse) -> &'static str {
+        match parse {
+            ChunkedParse::Complete { .. } => "complete",
+            ChunkedParse::Incomplete => "incomplete",
+            ChunkedParse::TooLarge => "too large",
+            ChunkedParse::Invalid => "invalid",
+        }
+    }
+
+    #[test]
+    fn chunked_body_is_decoded_and_framing_is_consumed() {
+        let wire = b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\nGET / HTTP/1.1\r\n";
+        let (consumed, body) = complete(wire, 1024);
+        assert_eq!(body, b"Wikipedia");
+        assert_eq!(&wire[consumed..], b"GET / HTTP/1.1\r\n");
+    }
+
+    #[test]
+    fn chunked_trailers_are_consumed() {
+        let wire = b"1\r\nx\r\n0\r\nx-check: yes\r\n\r\nnext";
+        let (consumed, body) = complete(wire, 1024);
+        assert_eq!(body, b"x");
+        assert_eq!(&wire[consumed..], b"next");
+    }
+
+    #[test]
+    fn chunked_body_limit_counts_decoded_bytes() {
+        assert!(matches!(
+            parse_chunked(b"4\r\nWiki\r\n4\r\npedia\r\n0\r\n\r\n", 7),
+            ChunkedParse::TooLarge
+        ));
+        assert!(matches!(
+            parse_chunked(b"4\r\nWiki\r\n4\r\npedi\r\n0\r\n\r\n", 8),
+            ChunkedParse::Complete { .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_or_partial_chunks_are_not_consumed() {
+        assert!(matches!(
+            parse_chunked(b"4\r\nWikiXX", 1024),
+            ChunkedParse::Invalid
+        ));
+        assert!(matches!(
+            parse_chunked(b"4\r\nWi", 1024),
+            ChunkedParse::Incomplete
+        ));
+    }
+}
