@@ -5,8 +5,15 @@ wasi_sdk_dir := env_var_or_default("WASI_SDK_PATH", justfile_directory() / ".was
 default:
     @just --list
 
-# Install the pinned Rust targets, WASI runtimes, Workers tooling, and test dependencies.
+# Install the portable Rust targets, WASI SDK, and starter frontend dependencies.
 setup:
+    rustup toolchain install --no-self-update
+    rustup target add wasm32-wasip2 wasm32-unknown-unknown
+    WASI_SDK_PATH="{{wasi_sdk_dir}}" ./scripts/install-wasi-sdk.sh
+    cd starter && npm install
+
+# Install the complete Linux x86-64 Devin toolchain, including Wasmtime, Spin, Workers tooling, and sqlite3.
+setup-devin:
     ./scripts/setup-devin.sh
 
 # Run native tests across the root workspace and framework/.

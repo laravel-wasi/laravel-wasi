@@ -18,9 +18,9 @@ From the repository root:
 just setup
 ```
 
-This adds `wasm32-wasip2` and `wasm32-unknown-unknown` to `rustup`, installs `wasi-sdk` into `.wasi-sdk/`, installs the pinned Wasmtime and Spin runtimes into `.wasmtime/` and `.spin/`, links them into `~/.local/bin`, installs `worker-build` 0.9.0, installs the starter frontend dependencies, and installs `sqlite3` on apt-based Linux systems.
+`just setup` adds `wasm32-wasip2` and `wasm32-unknown-unknown` to `rustup`, installs `wasi-sdk` into `${WASI_SDK_PATH:-.wasi-sdk/}`, and installs the starter frontend dependencies. It is portable to the platforms supported by `wasi-sdk` 25.
 
-On Linux machines without `just`, run `./scripts/setup-devin.sh` directly; it is idempotent.
+On Linux x86-64, `just setup-devin` additionally installs the pinned Wasmtime and Spin runtimes into `.wasmtime/` and `.spin/`, exposes them through `~/.local/bin` only when those destinations are free or already point to the same binaries, installs `worker-build` 0.9.0, and installs `sqlite3` on apt-based systems. On Linux machines without `just`, run `./scripts/setup-devin.sh` directly; it is idempotent and preserves unrelated preinstalled binaries.
 
 Verify your environment with the CLI doctor:
 
