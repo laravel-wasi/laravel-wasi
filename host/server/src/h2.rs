@@ -148,18 +148,22 @@ pub(crate) async fn serve_connection(
     let mut drain_mode = DrainMode::PeerClosed;
 
     loop {
+        if state.is_draining() {
+            drain_mode = DrainMode::Graceful;
+            break;
+        }
         let next = if active_streams.get() == 0 {
             if !timeouts.idle.is_zero() {
                 let sleep = tokio::time::sleep(timeouts.idle);
                 tokio::pin!(sleep);
                 tokio::select! {
                     biased;
-                    item = h2_conn.accept() => item,
-                    () = &mut sleep => {
+                    () = state.notified_shutdown() => {
                         drain_mode = DrainMode::Graceful;
                         break;
                     }
-                    () = state.notified_shutdown() => {
+                    item = h2_conn.accept() => item,
+                    () = &mut sleep => {
                         drain_mode = DrainMode::Graceful;
                         break;
                     }
@@ -167,22 +171,22 @@ pub(crate) async fn serve_connection(
             } else {
                 tokio::select! {
                     biased;
-                    item = h2_conn.accept() => item,
                     () = state.notified_shutdown() => {
                         drain_mode = DrainMode::Graceful;
                         break;
                     }
+                    item = h2_conn.accept() => item,
                 }
             }
         } else {
             tokio::select! {
                 biased;
-                item = h2_conn.accept() => item,
-                () = idle_notify.notified() => continue,
                 () = state.notified_shutdown() => {
                     drain_mode = DrainMode::Graceful;
                     break;
                 }
+                item = h2_conn.accept() => item,
+                () = idle_notify.notified() => continue,
             }
         };
 
@@ -645,13 +649,13 @@ async fn send_buffered_h2(
     is_head: bool,
     write_timeout: Duration,
 ) -> std::io::Result<()> {
-    let extra_len = if is_head {
+    let no_body = is_head || status == 204 || status == 304 || (100..200).contains(&status);
+    let extra_len = if no_body {
         None
     } else {
         u64::try_from(body.len()).ok()
     };
     let response = build_response(status, headers_raw, extra_len)?;
-    let no_body = is_head || status == 204 || status == 304 || (100..200).contains(&status);
     let end_of_stream = no_body || body.is_empty();
     let mut stream = respond
         .send_response(response, end_of_stream)
@@ -676,8 +680,7 @@ async fn send_http1_as_h2(
         .send_response(response, end_of_stream)
         .map_err(h2_to_io)?;
     if !end_of_stream {
-        send_bytes_with_backpressure(&mut stream, Bytes::copy_from_slice(body), write_timeout)
-            .await?;
+        send_slice_with_backpressure(&mut stream, body, write_timeout).await?;
     }
     Ok(status)
 }
@@ -754,6 +757,7 @@ fn build_response(
     let status_code = StatusCode::from_u16(status).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP status code")
     })?;
+    let forbid_content_length = status == 204 || (100..200).contains(&status);
     let mut builder = Response::builder().status(status_code);
     if let Some(headers) = builder.headers_mut() {
         let mut has_content_length = false;
@@ -771,6 +775,9 @@ fn build_response(
                 continue;
             }
             if name_bytes.eq_ignore_ascii_case(b"content-length") {
+                if forbid_content_length {
+                    continue;
+                }
                 has_content_length = true;
             }
             let Ok(name) = HeaderName::from_bytes(name_bytes) else {
@@ -782,6 +789,7 @@ fn build_response(
             headers.append(name, value);
         }
         if !has_content_length
+            && !forbid_content_length
             && let Some(len) = extra_content_length
             && let Ok(value) = HeaderValue::from_str(&len.to_string())
         {
@@ -809,6 +817,51 @@ fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
+}
+
+async fn send_slice_with_backpressure(
+    stream: &mut SendStream<Bytes>,
+    mut remaining: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    const MAX_CHUNK: usize = 64 * 1024;
+    if remaining.is_empty() {
+        stream.send_data(Bytes::new(), true).map_err(h2_to_io)?;
+        return Ok(());
+    }
+    while !remaining.is_empty() {
+        let want = remaining.len().min(MAX_CHUNK);
+        stream.reserve_capacity(want);
+        let mut cap = stream.capacity();
+        if cap == 0 {
+            let waited = tokio::time::timeout(timeout, poll_fn(|cx| stream.poll_capacity(cx)))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "h2 flow-control window timed out",
+                    )
+                })?;
+            let Some(waited) = waited else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "h2 stream closed while waiting for capacity",
+                ));
+            };
+            cap = waited.map_err(h2_to_io)?;
+            if cap == 0 {
+                continue;
+            }
+        }
+        let take = cap.min(want);
+        let (head, tail) = remaining.split_at(take);
+        remaining = tail;
+        let eos = remaining.is_empty();
+        stream
+            .send_data(Bytes::copy_from_slice(head), eos)
+            .map_err(h2_to_io)?;
+    }
+    Ok(())
 }
 
 async fn send_bytes_with_backpressure(
@@ -911,5 +964,23 @@ mod tests {
         assert!(resp.headers().get("transfer-encoding").is_none());
         assert_eq!(resp.headers().get("content-length").unwrap(), "42");
         assert_eq!(resp.headers().get_all("set-cookie").iter().count(), 2);
+    }
+
+    #[test]
+    fn omits_content_length_on_204_and_preserves_optional_304_length() {
+        let resp_204 = build_response(204, b"content-length: 0\r\n", Some(0)).unwrap();
+        assert_eq!(resp_204.status(), StatusCode::NO_CONTENT);
+        assert!(resp_204.headers().get("content-length").is_none());
+
+        let resp_304_empty = build_response(304, b"etag: \"abc\"\r\n", None).unwrap();
+        assert_eq!(resp_304_empty.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_304_empty.headers().get("content-length").is_none());
+
+        let resp_304_rep =
+            build_response(304, b"etag: \"abc\"\r\ncontent-length: 1234\r\n", None).unwrap();
+        assert_eq!(
+            resp_304_rep.headers().get("content-length").unwrap(),
+            "1234"
+        );
     }
 }
