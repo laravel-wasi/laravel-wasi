@@ -1,6 +1,6 @@
 [package]
 name = "laravel-wasi-bench-compare-mailbox"
-description = "Mailbox v2 Wasm core module entrypoint for laravel-wasi ultra custom host."
+description = "Mailbox v2 Wasm core module entrypoint for laravel-wasi-server."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"

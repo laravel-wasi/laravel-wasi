@@ -62,8 +62,8 @@ pub(crate) fn from_paths(cert: Option<&Path>, key: Option<&Path>) -> Result<Opti
     match (cert, key) {
         (None, None) => Ok(None),
         (Some(cert), Some(key)) => load_acceptor(cert, key).map(Some),
-        (Some(_), None) => bail!("--tls-cert requires --tls-key (or LARAVEL_ULTRA_TLS_KEY)"),
-        (None, Some(_)) => bail!("--tls-key requires --tls-cert (or LARAVEL_ULTRA_TLS_CERT)"),
+        (Some(_), None) => bail!("--tls-cert requires --tls-key (or LARAVEL_WASI_TLS_KEY)"),
+        (None, Some(_)) => bail!("--tls-key requires --tls-cert (or LARAVEL_WASI_TLS_CERT)"),
     }
 }
 
