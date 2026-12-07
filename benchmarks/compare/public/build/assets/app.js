@@ -40,8 +40,11 @@ function escapeHtml(value) {
 
 export function bootInertia() {
   const el = document.getElementById("app");
-  if (!el || !el.dataset.page) return null;
-  const page = JSON.parse(el.dataset.page);
+  if (!el) return null;
+  const data = document.querySelector('script[data-page="app"][type="application/json"]');
+  const raw = data?.textContent || el.dataset.page;
+  if (!raw) return null;
+  const page = JSON.parse(raw);
   renderPage(el, page);
   return page;
 }
