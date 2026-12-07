@@ -79,8 +79,10 @@ def find_bin(preferred: str | None, fallback_path: Path, name: str) -> str:
 
 def servers(args):
     wasm = ROOT / "target/wasm32-wasip2/release/laravel-wasi-bench-compare.wasm"
+    mailbox_wasm = ROOT / "target/wasm32-wasip2/release/laravel_wasi_bench_compare_mailbox.wasm"
     upstream_bin = ROOT / "target/release/laravel-rust-bench-upstream"
     host_bin = ROOT / "target/release/laravel-wasi-host"
+    ultra_host_bin = ROOT / "target/release/laravel-wasi-ultra-host"
     wasmtime_bin = find_bin(args.wasmtime, ROOT / ".wasmtime/wasmtime", "wasmtime")
     spin_bin = find_bin(args.spin, ROOT / ".spin/spin", "spin")
 
@@ -96,6 +98,17 @@ def servers(args):
             "127.0.0.1",
             "--port",
             "{port}",
+        ],
+        "laravel-wasi-ultra": [
+            str(ultra_host_bin),
+            "--listen",
+            "{addr}",
+            "--threads",
+            str(cpu_count(args.server_cpus)),
+            "--assets-dir",
+            str(HERE / "public"),
+            *wasmtime_env_flags,
+            str(mailbox_wasm),
         ],
         "laravel-wasi": [
             str(host_bin),
@@ -122,33 +135,53 @@ def servers(args):
             "{addr}",
             str(wasm),
         ],
-        "spin": [
+        "spin-p3": [
             spin_bin,
             "up",
             "--from",
-            str(HERE / "spin.toml"),
+            str(HERE / "spin-p3/spin.toml"),
             "--listen",
             "{addr}",
+            "--max-instance-reuse-count",
+            "20000",
         ],
     }
 
     if args.include_workerd or (args.server and "workerd" in args.server):
-        wrangler = shutil.which("wrangler")
-        if wrangler:
-            cmd = [wrangler]
+        workerd_bin = shutil.which("workerd")
+        if not workerd_bin:
+            import glob
+            candidates = sorted(
+                glob.glob(
+                    os.path.expanduser(
+                        "~/.npm/_npx/*/node_modules/@cloudflare/workerd-*/bin/workerd"
+                    )
+                )
+            )
+            if candidates:
+                workerd_bin = candidates[0]
+        if workerd_bin and (HERE / "workers/workerd.capnp").is_file() and (HERE / "workers/build/index_bg.wasm").is_file():
+            stacks["workerd"] = [
+                workerd_bin,
+                "serve",
+                str(HERE / "workers/workerd.capnp"),
+                "--socket-addr",
+                "http={addr}",
+            ]
         else:
-            cmd = ["npx", "--yes", "wrangler"]
-        stacks["workerd"] = [
-            *cmd,
-            "dev",
-            "--config",
-            str(HERE / "workers/wrangler.toml"),
-            "--ip",
-            "127.0.0.1",
-            "--port",
-            "{port}",
-            "--no-live-reload",
-        ]
+            wrangler = shutil.which("wrangler")
+            cmd = [wrangler] if wrangler else ["npx", "--yes", "wrangler"]
+            stacks["workerd"] = [
+                *cmd,
+                "dev",
+                "--config",
+                str(HERE / "workers/wrangler.toml"),
+                "--ip",
+                "127.0.0.1",
+                "--port",
+                "{port}",
+                "--no-live-reload",
+            ]
 
     return stacks
 

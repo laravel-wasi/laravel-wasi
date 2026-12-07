@@ -15,6 +15,10 @@ use laravel::inertia;
 use laravel::routing::Router;
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static ALLOCATOR: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
 pub const INERTIA_VERSION: &str = "bench-v1";
 const COUNTER_JS: &str = include_str!("../public/pkg/counter.js");
 const APP_JS: &str = include_str!("../public/build/assets/app.js");

@@ -1,0 +1,248 @@
+//! Zero-host-call Mailbox v2 Wasm core module entrypoint for `laravel-wasi-ultra`.
+//!
+//! Layout (all little-endian u32 at `laravel_mailbox_ptr()`):
+//!   0:  version (= 2)
+//!   4:  method (0=GET, 1=HEAD, 2=POST, 3=PUT, 4=DELETE, 5=PATCH, 6=OPTIONS)
+//!   8:  target_len
+//!   12: target_cap (= 4096)
+//!   16: req_headers_len
+//!   20: req_headers_cap (= 16384)
+//!   24: req_body_len
+//!   28: req_body_cap (= 65536)
+//!   32: resp_status
+//!   36: resp_headers_ptr
+//!   40: resp_headers_len
+//!   44: resp_body_ptr
+//!   48: resp_body_len
+//!   64..: target[4096], req_headers[16384], req_body[65536]
+
+use std::cell::RefCell;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::OnceLock;
+use std::task::{Context, Poll, Waker};
+
+use axum::Router;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
+use http_body::Body as _;
+use http_body_util::BodyExt as _;
+use tokio::runtime::Runtime;
+use tower::ServiceExt as _;
+
+const TARGET_CAP: usize = 4096;
+const REQ_HEADERS_CAP: usize = 16384;
+const REQ_BODY_CAP: usize = 65536;
+
+#[repr(C, align(8))]
+struct Mailbox {
+    version: u32,
+    method: u32,
+    target_len: u32,
+    target_cap: u32,
+    req_headers_len: u32,
+    req_headers_cap: u32,
+    req_body_len: u32,
+    req_body_cap: u32,
+    resp_status: u32,
+    resp_headers_ptr: u32,
+    resp_headers_len: u32,
+    resp_body_ptr: u32,
+    resp_body_len: u32,
+    _pad: [u32; 3],
+    target: [u8; TARGET_CAP],
+    req_headers: [u8; REQ_HEADERS_CAP],
+    req_body: [u8; REQ_BODY_CAP],
+}
+
+static mut MAILBOX: Mailbox = Mailbox {
+    version: 2,
+    method: 0,
+    target_len: 0,
+    target_cap: TARGET_CAP as u32,
+    req_headers_len: 0,
+    req_headers_cap: REQ_HEADERS_CAP as u32,
+    req_body_len: 0,
+    req_body_cap: REQ_BODY_CAP as u32,
+    resp_status: 200,
+    resp_headers_ptr: 0,
+    resp_headers_len: 0,
+    resp_body_ptr: 0,
+    resp_body_len: 0,
+    _pad: [0; 3],
+    target: [0; TARGET_CAP],
+    req_headers: [0; REQ_HEADERS_CAP],
+    req_body: [0; REQ_BODY_CAP],
+};
+
+struct RespBuffers {
+    headers: Vec<u8>,
+    body: Bytes,
+    body_vec: Vec<u8>,
+}
+
+thread_local! {
+    static RESP: RefCell<RespBuffers> = RefCell::new(RespBuffers {
+        headers: Vec::with_capacity(512),
+        body: Bytes::new(),
+        body_vec: Vec::new(),
+    });
+}
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static ROUTER: OnceLock<Result<Router, String>> = OnceLock::new();
+
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("current-thread tokio runtime")
+    })
+}
+
+fn router() -> Result<&'static Router, &'static str> {
+    ROUTER
+        .get_or_init(|| {
+            runtime()
+                .block_on(laravel::__wasi::router(compare_app::configure()))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn laravel_mailbox_ptr() -> u32 {
+    // Warm up router + runtime once during instance initialization if desired.
+    let _ = router();
+    core::ptr::addr_of!(MAILBOX) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn laravel_mailbox_handle() -> u32 {
+    // SAFETY: Wasm core module is single-threaded; host does not touch MAILBOX during call.
+    let mb = unsafe { &mut *core::ptr::addr_of_mut!(MAILBOX) };
+
+    let Ok(router) = router() else {
+        mb.resp_status = 500;
+        mb.resp_headers_ptr = 0;
+        mb.resp_headers_len = 0;
+        mb.resp_body_ptr = 0;
+        mb.resp_body_len = 0;
+        return 1;
+    };
+
+    let method = match mb.method {
+        0 => Method::GET,
+        1 => Method::HEAD,
+        2 => Method::POST,
+        3 => Method::PUT,
+        4 => Method::DELETE,
+        5 => Method::PATCH,
+        6 => Method::OPTIONS,
+        _ => Method::GET,
+    };
+    let is_head = method == Method::HEAD;
+
+    let target_len = (mb.target_len as usize).min(TARGET_CAP);
+    let target_bytes = &mb.target[..target_len];
+    let uri = match Uri::try_from(target_bytes) {
+        Ok(u) => u,
+        Err(_) => {
+            mb.resp_status = 400;
+            mb.resp_headers_ptr = 0;
+            mb.resp_headers_len = 0;
+            mb.resp_body_ptr = 0;
+            mb.resp_body_len = 0;
+            return 0;
+        }
+    };
+
+    let req_headers_len = (mb.req_headers_len as usize).min(REQ_HEADERS_CAP);
+    let mut headers = HeaderMap::with_capacity(8);
+    if req_headers_len > 0 {
+        let mut iter = mb.req_headers[..req_headers_len].split(|&b| b == 0);
+        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+            if k.is_empty() {
+                break;
+            }
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k), HeaderValue::from_bytes(v)) {
+                headers.append(name, val);
+            }
+        }
+    }
+
+    let req_body_len = (mb.req_body_len as usize).min(REQ_BODY_CAP);
+    let body = if req_body_len == 0 {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(Bytes::copy_from_slice(&mb.req_body[..req_body_len]))
+    };
+
+    let mut req = Request::new(body);
+    *req.method_mut() = method;
+    *req.uri_mut() = uri;
+    *req.headers_mut() = headers;
+
+    // Fast path: poll the router future synchronously with Waker::noop() first to avoid
+    // entering Tokio's block_on for synchronous handlers (Inertia, JSON, static).
+    let mut fut = router.clone().oneshot(req);
+    let mut cx = Context::from_waker(Waker::noop());
+    let response = match Pin::new(&mut fut).poll(&mut cx) {
+        Poll::Ready(Ok(resp)) => resp,
+        Poll::Ready(Err(never)) => match never {},
+        Poll::Pending => runtime()
+            .block_on(async move { fut.await.unwrap_or_else(|never: Infallible| match never {}) }),
+    };
+
+    let (parts, mut body) = response.into_parts();
+    mb.resp_status = parts.status.as_u16() as u32;
+
+    RESP.with(|cell| {
+        let mut bufs = cell.borrow_mut();
+        bufs.headers.clear();
+        for (name, value) in &parts.headers {
+            if name == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            bufs.headers.extend_from_slice(name.as_str().as_bytes());
+            bufs.headers.extend_from_slice(b": ");
+            bufs.headers.extend_from_slice(value.as_bytes());
+            bufs.headers.extend_from_slice(b"\r\n");
+        }
+        mb.resp_headers_ptr = bufs.headers.as_ptr() as u32;
+        mb.resp_headers_len = bufs.headers.len() as u32;
+
+        if is_head || body.is_end_stream() {
+            mb.resp_body_ptr = 0;
+            mb.resp_body_len = 0;
+            return;
+        }
+
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut body).poll_frame(&mut cx)
+            && body.is_end_stream()
+            && let Ok(bytes) = frame.into_data()
+        {
+            mb.resp_body_ptr = bytes.as_ptr() as u32;
+            mb.resp_body_len = bytes.len() as u32;
+            bufs.body = bytes;
+            return;
+        }
+
+        bufs.body_vec.clear();
+        let collected = runtime().block_on(body.collect());
+        if let Ok(collected) = collected {
+            let bytes = collected.to_bytes();
+            mb.resp_body_ptr = bytes.as_ptr() as u32;
+            mb.resp_body_len = bytes.len() as u32;
+            bufs.body = bytes;
+        } else {
+            mb.resp_body_ptr = 0;
+            mb.resp_body_len = 0;
+        }
+    });
+
+    0
+}

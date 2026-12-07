@@ -1,0 +1,14 @@
+spin_manifest_version = 2
+
+[application]
+name = "laravel-wasi-bench-compare-spin-p3"
+version = "0.1.0"
+description = "Laravel-WASI compare benchmark running on Spin 4.3 WASIp3 with instance reuse"
+
+[[trigger.http]]
+route = "/..."
+component = "compare-spin-p3"
+
+[component.compare-spin-p3]
+source = "../../../target/wasm32-wasip2/release/laravel_wasi_bench_compare_spin_p3.wasm"
+environment = { APP_NAME = "Laravel-WASI Compare", APP_ENV = "local", APP_DEBUG = "false", APP_URL = "http://127.0.0.1:18198", APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }

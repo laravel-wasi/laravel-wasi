@@ -1,0 +1,734 @@
+//! Ultra-low-overhead custom host for `laravel-wasi` inspired by `leptos_wasi/host`:
+//! - Per-CPU `SO_REUSEPORT` threads, each running a `current_thread` Tokio runtime
+//!   with its own dedicated Wasmtime `Store` + `Instance` (zero cross-thread locks!).
+//! - Zero-host-call Mailbox v2 shared-memory ABI (`laravel_mailbox_ptr` / `laravel_mailbox_handle`).
+//! - Pre-loaded in-memory static assets (`--assets-dir`) served straight from RAM with zero Wasm calls.
+//! - AOT `.cwasm` deserialization (or compile-once & reuse across threads).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use wasmtime::error::Context as _;
+use wasmtime::{
+    Caller, Config, Engine, Instance, Linker, Memory, Module, OptLevel, Result, Store, TypedFunc,
+    bail,
+};
+
+const OFF_METHOD: usize = 4;
+const OFF_TARGET_LEN: usize = 8;
+const OFF_TARGET_CAP: usize = 12;
+const OFF_REQ_HEADERS_LEN: usize = 16;
+const OFF_REQ_HEADERS_CAP: usize = 20;
+const OFF_REQ_BODY_LEN: usize = 24;
+const OFF_REQ_BODY_CAP: usize = 28;
+const OFF_RESP_STATUS: usize = 32;
+const OFF_RESP_HEADERS_PTR: usize = 36;
+const OFF_RESP_HEADERS_LEN: usize = 40;
+const OFF_RESP_BODY_PTR: usize = 44;
+const OFF_RESP_BODY_LEN: usize = 48;
+const OFF_DATA: usize = 64;
+
+struct StaticAsset {
+    response: Bytes,
+}
+
+fn load_assets(dir: &Path) -> Result<HashMap<String, StaticAsset>> {
+    let mut map = HashMap::new();
+    fn walk(base: &Path, dir: &Path, out: &mut HashMap<String, StaticAsset>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out)?;
+            } else if path.is_file() {
+                let rel = path.strip_prefix(base)?;
+                let url = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+                let body = std::fs::read(&path)?;
+                let ct = match path.extension().and_then(|e| e.to_str()) {
+                    Some("js" | "mjs") => "text/javascript; charset=utf-8",
+                    Some("css") => "text/css; charset=utf-8",
+                    Some("json") => "application/json; charset=utf-8",
+                    Some("html") => "text/html; charset=utf-8",
+                    Some("svg") => "image/svg+xml",
+                    Some("wasm") => "application/wasm",
+                    _ => "application/octet-stream",
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncache-control: public, max-age=31536000, immutable\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let mut raw = Vec::with_capacity(head.len() + body.len());
+                raw.extend_from_slice(head.as_bytes());
+                raw.extend_from_slice(&body);
+                out.insert(
+                    url,
+                    StaticAsset {
+                        response: Bytes::from(raw),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+    if dir.is_dir() {
+        walk(dir, dir, &mut map)?;
+    }
+    Ok(map)
+}
+
+struct GuestState {
+    envs: Vec<(String, String)>,
+    started: Instant,
+    rng: u64,
+}
+
+impl GuestState {
+    fn next_u64(&mut self) -> u64 {
+        // SplitMix64 for fast deterministic-free pseudo-random seeding on WASI guest boot.
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+fn get_mem(cx: &mut Caller<'_, GuestState>) -> Result<Memory> {
+    cx.get_export("memory")
+        .and_then(|e| e.into_memory())
+        .context("guest missing exported memory")
+}
+
+fn cabi_realloc(cx: &mut Caller<'_, GuestState>, size: u32, align: u32) -> Result<u32> {
+    let f = cx
+        .get_export("cabi_realloc")
+        .and_then(|e| e.into_func())
+        .context("guest missing cabi_realloc")?
+        .typed::<(u32, u32, u32, u32), u32>(&mut *cx)?;
+    f.call(&mut *cx, (0, 0, align, size))
+}
+
+fn w32(cx: &mut Caller<'_, GuestState>, addr: u32, val: u32) -> Result<()> {
+    let mem = get_mem(cx)?;
+    let off = addr as usize;
+    mem.data_mut(cx)[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+fn w64(cx: &mut Caller<'_, GuestState>, addr: u32, val: u64) -> Result<()> {
+    let mem = get_mem(cx)?;
+    let off = addr as usize;
+    mem.data_mut(cx)[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+fn register_wasi_shims(linker: &mut Linker<GuestState>) -> Result<()> {
+    // Environment variables (both 0.2.0 and 0.2.12).
+    for iface in ["wasi:cli/environment@0.2.0", "wasi:cli/environment@0.2.12"] {
+        linker.func_wrap(
+            iface,
+            "get-environment",
+            |mut cx: Caller<'_, GuestState>, ret: u32| -> Result<()> {
+                let envs = cx.data().envs.clone();
+                if envs.is_empty() {
+                    w32(&mut cx, ret, 4)?;
+                    w32(&mut cx, ret + 4, 0)?;
+                    return Ok(());
+                }
+                let list_size = (envs.len() * 16) as u32;
+                let list_ptr = cabi_realloc(&mut cx, list_size, 4)?;
+                for (i, (k, v)) in envs.iter().enumerate() {
+                    let k_ptr = if k.is_empty() {
+                        0
+                    } else {
+                        let p = cabi_realloc(&mut cx, k.len() as u32, 1)?;
+                        let mem = get_mem(&mut cx)?;
+                        mem.data_mut(&mut cx)[p as usize..p as usize + k.len()]
+                            .copy_from_slice(k.as_bytes());
+                        p
+                    };
+                    let v_ptr = if v.is_empty() {
+                        0
+                    } else {
+                        let p = cabi_realloc(&mut cx, v.len() as u32, 1)?;
+                        let mem = get_mem(&mut cx)?;
+                        mem.data_mut(&mut cx)[p as usize..p as usize + v.len()]
+                            .copy_from_slice(v.as_bytes());
+                        p
+                    };
+                    let entry = list_ptr + (i as u32) * 16;
+                    w32(&mut cx, entry, k_ptr)?;
+                    w32(&mut cx, entry + 4, k.len() as u32)?;
+                    w32(&mut cx, entry + 8, v_ptr)?;
+                    w32(&mut cx, entry + 12, v.len() as u32)?;
+                }
+                w32(&mut cx, ret, list_ptr)?;
+                w32(&mut cx, ret + 4, envs.len() as u32)?;
+                Ok(())
+            },
+        )?;
+    }
+
+    // Randomness.
+    for iface in [
+        "wasi:random/insecure-seed@0.2.0",
+        "wasi:random/insecure-seed@0.2.12",
+    ] {
+        linker.func_wrap(
+            iface,
+            "insecure-seed",
+            |mut cx: Caller<'_, GuestState>, ret: u32| -> Result<()> {
+                let a = cx.data_mut().next_u64();
+                let b = cx.data_mut().next_u64();
+                w64(&mut cx, ret, a)?;
+                w64(&mut cx, ret + 8, b)
+            },
+        )?;
+    }
+    for iface in ["wasi:random/random@0.2.0", "wasi:random/random@0.2.12"] {
+        linker.func_wrap(
+            iface,
+            "get-random-u64",
+            |mut cx: Caller<'_, GuestState>| -> u64 { cx.data_mut().next_u64() },
+        )?;
+        linker.func_wrap(
+            iface,
+            "get-random-bytes",
+            |mut cx: Caller<'_, GuestState>, len: u64, ret: u32| -> Result<()> {
+                let len32 = len as u32;
+                let ptr = if len32 == 0 {
+                    0
+                } else {
+                    let p = cabi_realloc(&mut cx, len32, 1)?;
+                    let mut buf = vec![0u8; len32 as usize];
+                    for chunk in buf.chunks_mut(8) {
+                        let v = cx.data_mut().next_u64().to_le_bytes();
+                        chunk.copy_from_slice(&v[..chunk.len()]);
+                    }
+                    let mem = get_mem(&mut cx)?;
+                    mem.data_mut(&mut cx)[p as usize..p as usize + buf.len()].copy_from_slice(&buf);
+                    p
+                };
+                w32(&mut cx, ret, ptr)?;
+                w32(&mut cx, ret + 4, len32)
+            },
+        )?;
+    }
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "random_get",
+        |mut cx: Caller<'_, GuestState>, buf_ptr: u32, buf_len: u32| -> Result<u32> {
+            let mut tmp = vec![0u8; buf_len as usize];
+            for chunk in tmp.chunks_mut(8) {
+                let v = cx.data_mut().next_u64().to_le_bytes();
+                chunk.copy_from_slice(&v[..chunk.len()]);
+            }
+            let mem = get_mem(&mut cx)?;
+            mem.data_mut(&mut cx)[buf_ptr as usize..buf_ptr as usize + tmp.len()]
+                .copy_from_slice(&tmp);
+            Ok(0)
+        },
+    )?;
+
+    // Clocks.
+    for iface in [
+        "wasi:clocks/monotonic-clock@0.2.0",
+        "wasi:clocks/monotonic-clock@0.2.12",
+    ] {
+        linker.func_wrap(iface, "now", |cx: Caller<'_, GuestState>| -> u64 {
+            cx.data().started.elapsed().as_nanos() as u64
+        })?;
+    }
+    for iface in [
+        "wasi:clocks/wall-clock@0.2.0",
+        "wasi:clocks/wall-clock@0.2.12",
+    ] {
+        linker.func_wrap(
+            iface,
+            "now",
+            |mut cx: Caller<'_, GuestState>, ret: u32| -> Result<()> {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                w64(&mut cx, ret, now.as_secs())?;
+                w32(&mut cx, ret + 8, now.subsec_nanos())
+            },
+        )?;
+    }
+
+    // Preopens (empty list).
+    for iface in [
+        "wasi:filesystem/preopens@0.2.0",
+        "wasi:filesystem/preopens@0.2.12",
+    ] {
+        linker.func_wrap(
+            iface,
+            "get-directories",
+            |mut cx: Caller<'_, GuestState>, ret: u32| -> Result<()> {
+                w32(&mut cx, ret, 4)?;
+                w32(&mut cx, ret + 4, 0)
+            },
+        )?;
+    }
+
+    // Stderr/stdout stream stubs so tracing/panic writes don't trap.
+    for iface in ["wasi:cli/stderr@0.2.0", "wasi:cli/stderr@0.2.12"] {
+        linker.func_wrap(iface, "get-stderr", |_: Caller<'_, GuestState>| -> u32 {
+            2
+        })?;
+    }
+    for iface in ["wasi:cli/stdout@0.2.0", "wasi:cli/stdout@0.2.12"] {
+        linker.func_wrap(iface, "get-stdout", |_: Caller<'_, GuestState>| -> u32 {
+            1
+        })?;
+    }
+    for (iface, func) in [
+        ("wasi:cli/terminal-stdin@0.2.0", "get-terminal-stdin"),
+        ("wasi:cli/terminal-stdin@0.2.12", "get-terminal-stdin"),
+        ("wasi:cli/terminal-stdout@0.2.0", "get-terminal-stdout"),
+        ("wasi:cli/terminal-stdout@0.2.12", "get-terminal-stdout"),
+        ("wasi:cli/terminal-stderr@0.2.0", "get-terminal-stderr"),
+        ("wasi:cli/terminal-stderr@0.2.12", "get-terminal-stderr"),
+    ] {
+        linker.func_wrap(
+            iface,
+            func,
+            |mut cx: Caller<'_, GuestState>, ret: u32| -> Result<()> {
+                // Option<terminal-*>::None => discriminant byte 0.
+                let mem = get_mem(&mut cx)?;
+                mem.data_mut(&mut cx)[ret as usize] = 0;
+                Ok(())
+            },
+        )?;
+    }
+    for iface in ["wasi:io/streams@0.2.0", "wasi:io/streams@0.2.12"] {
+        linker.func_wrap(
+            iface,
+            "[method]output-stream.check-write",
+            |mut cx: Caller<'_, GuestState>, _this: u32, ret: u32| -> Result<()> {
+                let mem = get_mem(&mut cx)?;
+                mem.data_mut(&mut cx)[ret as usize] = 0;
+                w64(&mut cx, ret + 8, 65536)
+            },
+        )?;
+        linker.func_wrap(
+            iface,
+            "[method]output-stream.write",
+            |mut cx: Caller<'_, GuestState>,
+             _this: u32,
+             _ptr: u32,
+             _len: u32,
+             ret: u32|
+             -> Result<()> {
+                let mem = get_mem(&mut cx)?;
+                mem.data_mut(&mut cx)[ret as usize] = 0;
+                Ok(())
+            },
+        )?;
+        linker.func_wrap(
+            iface,
+            "[method]output-stream.blocking-flush",
+            |mut cx: Caller<'_, GuestState>, _this: u32, ret: u32| -> Result<()> {
+                let mem = get_mem(&mut cx)?;
+                mem.data_mut(&mut cx)[ret as usize] = 0;
+                Ok(())
+            },
+        )?;
+        linker.func_wrap(
+            iface,
+            "[resource-drop]output-stream",
+            |_: Caller<'_, GuestState>, _this: u32| {},
+        )?;
+    }
+
+    Ok(())
+}
+
+struct WorkerGuest {
+    store: Store<GuestState>,
+    memory: Memory,
+    handle: TypedFunc<(), u32>,
+    base: usize,
+    target_cap: usize,
+    req_headers_cap: usize,
+    req_body_cap: usize,
+}
+
+impl WorkerGuest {
+    fn new(engine: &Engine, module: &Module, envs: &[(String, String)], seed: u64) -> Result<Self> {
+        let state = GuestState {
+            envs: envs.to_vec(),
+            started: Instant::now(),
+            rng: seed
+                ^ SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64),
+        };
+        let mut store = Store::new(engine, state);
+        let mut linker: Linker<GuestState> = Linker::new(engine);
+        register_wasi_shims(&mut linker)?;
+        linker.define_unknown_imports_as_traps(module)?;
+        let instance: Instance = linker.instantiate(&mut store, module)?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .context("guest missing exported memory")?;
+        let ptr_fn = instance.get_typed_func::<(), u32>(&mut store, "laravel_mailbox_ptr")?;
+        let handle = instance.get_typed_func::<(), u32>(&mut store, "laravel_mailbox_handle")?;
+        let base = ptr_fn.call(&mut store, ())? as usize;
+
+        let data = memory.data(&store);
+        let read_u32 = |off: usize| -> usize {
+            u32::from_le_bytes(data[base + off..base + off + 4].try_into().unwrap()) as usize
+        };
+        let target_cap = read_u32(OFF_TARGET_CAP);
+        let req_headers_cap = read_u32(OFF_REQ_HEADERS_CAP);
+        let req_body_cap = read_u32(OFF_REQ_BODY_CAP);
+
+        Ok(Self {
+            store,
+            memory,
+            handle,
+            base,
+            target_cap,
+            req_headers_cap,
+            req_body_cap,
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        method: u32,
+        target: &[u8],
+        headers: &[(&str, &[u8])],
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let base = self.base;
+        let t_off = base + OFF_DATA;
+        let h_off = t_off + self.target_cap;
+        let b_off = h_off + self.req_headers_cap;
+
+        let data = self.memory.data_mut(&mut self.store);
+        let t_len = target.len().min(self.target_cap);
+        data[t_off..t_off + t_len].copy_from_slice(&target[..t_len]);
+
+        let mut h_pos = 0usize;
+        for &(k, v) in headers {
+            let need = k.len() + 1 + v.len() + 1;
+            if h_pos + need > self.req_headers_cap {
+                break;
+            }
+            for &b in k.as_bytes() {
+                data[h_off + h_pos] = b.to_ascii_lowercase();
+                h_pos += 1;
+            }
+            data[h_off + h_pos] = 0;
+            h_pos += 1;
+            data[h_off + h_pos..h_off + h_pos + v.len()].copy_from_slice(v);
+            h_pos += v.len();
+            data[h_off + h_pos] = 0;
+            h_pos += 1;
+        }
+
+        let b_len = body.len().min(self.req_body_cap);
+        if b_len > 0 {
+            data[b_off..b_off + b_len].copy_from_slice(&body[..b_len]);
+        }
+
+        data[base + OFF_METHOD..base + OFF_METHOD + 4].copy_from_slice(&method.to_le_bytes());
+        data[base + OFF_TARGET_LEN..base + OFF_TARGET_LEN + 4]
+            .copy_from_slice(&(t_len as u32).to_le_bytes());
+        data[base + OFF_REQ_HEADERS_LEN..base + OFF_REQ_HEADERS_LEN + 4]
+            .copy_from_slice(&(h_pos as u32).to_le_bytes());
+        data[base + OFF_REQ_BODY_LEN..base + OFF_REQ_BODY_LEN + 4]
+            .copy_from_slice(&(b_len as u32).to_le_bytes());
+
+        let _ = self.handle.call(&mut self.store, ())?;
+
+        let data = self.memory.data(&self.store);
+        let read_u32 = |off: usize| -> usize {
+            u32::from_le_bytes(data[base + off..base + off + 4].try_into().unwrap()) as usize
+        };
+        let status = read_u32(OFF_RESP_STATUS);
+        let rh_ptr = read_u32(OFF_RESP_HEADERS_PTR);
+        let rh_len = read_u32(OFF_RESP_HEADERS_LEN);
+        let rb_ptr = read_u32(OFF_RESP_BODY_PTR);
+        let rb_len = read_u32(OFF_RESP_BODY_LEN);
+
+        out.clear();
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            302 => "Found",
+            304 => "Not Modified",
+            400 => "Bad Request",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "OK",
+        };
+        use std::io::Write as _;
+        let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
+        if rh_len > 0 {
+            out.extend_from_slice(&data[rh_ptr..rh_ptr + rh_len]);
+        }
+        let _ = write!(out, "content-length: {rb_len}\r\n\r\n");
+        if rb_len > 0 {
+            out.extend_from_slice(&data[rb_ptr..rb_ptr + rb_len]);
+        }
+        Ok(())
+    }
+}
+
+fn bind_reuseport(addr: SocketAddr) -> Result<TcpListener> {
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    Ok(TcpListener::from_std(std_listener)?)
+}
+
+async fn handle_conn(
+    mut stream: TcpStream,
+    guest: std::rc::Rc<std::cell::RefCell<WorkerGuest>>,
+    assets: Arc<HashMap<String, StaticAsset>>,
+) {
+    let _ = stream.set_nodelay(true);
+    let mut read_buf = Vec::with_capacity(8192);
+    let mut write_buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        let (header_len, method_code, path_range, headers_vec, content_len, keep_alive) = loop {
+            if !read_buf.is_empty() {
+                let mut hdrs = [httparse::EMPTY_HEADER; 32];
+                let mut req = httparse::Request::new(&mut hdrs);
+                match req.parse(&read_buf) {
+                    Ok(httparse::Status::Complete(hlen)) => {
+                        let method_code = match req.method.unwrap_or("GET") {
+                            "GET" => 0,
+                            "HEAD" => 1,
+                            "POST" => 2,
+                            "PUT" => 3,
+                            "DELETE" => 4,
+                            "PATCH" => 5,
+                            "OPTIONS" => 6,
+                            _ => 0,
+                        };
+                        let path = req.path.unwrap_or("/");
+                        let p_start = path.as_ptr() as usize - read_buf.as_ptr() as usize;
+                        let p_end = p_start + path.len();
+                        let mut clen = 0usize;
+                        let mut keep = req.version.unwrap_or(1) == 1;
+                        let mut hlist = Vec::with_capacity(req.headers.len());
+                        for h in req.headers.iter() {
+                            if h.name.eq_ignore_ascii_case("content-length") {
+                                if let Ok(s) = std::str::from_utf8(h.value) {
+                                    clen = s.trim().parse().unwrap_or(0);
+                                }
+                            } else if h.name.eq_ignore_ascii_case("connection") {
+                                if h.value.eq_ignore_ascii_case(b"close") {
+                                    keep = false;
+                                } else if h.value.eq_ignore_ascii_case(b"keep-alive") {
+                                    keep = true;
+                                }
+                            }
+                            let k_start = h.name.as_ptr() as usize - read_buf.as_ptr() as usize;
+                            let v_start = h.value.as_ptr() as usize - read_buf.as_ptr() as usize;
+                            hlist.push((
+                                k_start..k_start + h.name.len(),
+                                v_start..v_start + h.value.len(),
+                            ));
+                        }
+                        break (hlen, method_code, p_start..p_end, hlist, clen, keep);
+                    }
+                    Ok(httparse::Status::Partial) => {}
+                    Err(_) => return,
+                }
+            }
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+
+        let total_len = header_len + content_len;
+        while read_buf.len() < total_len {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+
+        let target = &read_buf[path_range.clone()];
+        let served_static = if method_code == 0 {
+            if let Ok(path_str) = std::str::from_utf8(target) {
+                let path_only = path_str.split('?').next().unwrap_or(path_str);
+                if let Some(asset) = assets.get(path_only) {
+                    if stream.write_all(&asset.response).await.is_err() {
+                        return;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !served_static {
+            let hdr_slices: Vec<(&str, &[u8])> = headers_vec
+                .iter()
+                .filter_map(|(kr, vr)| {
+                    std::str::from_utf8(&read_buf[kr.clone()])
+                        .ok()
+                        .map(|k| (k, &read_buf[vr.clone()]))
+                })
+                .collect();
+            let body = &read_buf[header_len..total_len];
+            {
+                let mut g = guest.borrow_mut();
+                if g.dispatch(method_code, target, &hdr_slices, body, &mut write_buf)
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if stream.write_all(&write_buf).await.is_err() {
+                return;
+            }
+        }
+
+        read_buf.drain(..total_len);
+        if !keep_alive {
+            return;
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut listen: SocketAddr = "127.0.0.1:18180".parse()?;
+    let mut threads: usize = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
+    let mut assets_dir: Option<PathBuf> = None;
+    let mut wasm_path: Option<PathBuf> = None;
+    let mut envs: Vec<(String, String)> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--listen" => listen = args.next().context("--listen")?.parse()?,
+            "--threads" => threads = args.next().context("--threads")?.parse()?,
+            "--assets-dir" => {
+                assets_dir = Some(PathBuf::from(args.next().context("--assets-dir")?))
+            }
+            "--env" => {
+                let kv = args.next().context("--env")?;
+                if let Some((k, v)) = kv.split_once('=') {
+                    envs.push((k.to_owned(), v.to_owned()));
+                }
+            }
+            other if !other.starts_with('-') => wasm_path = Some(PathBuf::from(other)),
+            other => bail!("unknown arg: {other}"),
+        }
+    }
+    let wasm_path =
+        wasm_path.context("usage: laravel-wasi-ultra-host [options] <module.wasm|.cwasm>")?;
+
+    let mut config = Config::new();
+    config.cranelift_opt_level(OptLevel::Speed);
+    config.wasm_simd(true);
+    config.wasm_relaxed_simd(true);
+    if let Ok(cache) = wasmtime::Cache::from_file(None) {
+        config.cache(Some(cache));
+    }
+    let engine = Engine::new(&config)?;
+    let module = if wasm_path.extension().and_then(|e| e.to_str()) == Some("cwasm") {
+        // SAFETY: user-supplied precompiled AOT artifact for this exact Wasmtime version.
+        unsafe { Module::deserialize_file(&engine, &wasm_path)? }
+    } else {
+        let raw = std::fs::read(&wasm_path)?;
+        if raw.starts_with(b"\0asm\x0d\0\x01\0") {
+            let mut core_bytes: Option<&[u8]> = None;
+            for payload in wasmparser::Parser::new(0).parse_all(&raw) {
+                if let Ok(wasmparser::Payload::ModuleSection {
+                    unchecked_range, ..
+                }) = payload
+                {
+                    core_bytes = Some(&raw[unchecked_range]);
+                    break;
+                }
+            }
+            let core = core_bytes.context("component contained no core module")?;
+            Module::new(&engine, core)?
+        } else {
+            Module::new(&engine, &raw)?
+        }
+    };
+    let assets = Arc::new(match assets_dir {
+        Some(dir) => load_assets(&dir)?,
+        None => HashMap::new(),
+    });
+
+    let mut handles = Vec::with_capacity(threads);
+    for idx in 0..threads {
+        let engine = engine.clone();
+        let module = module.clone();
+        let envs = envs.clone();
+        let assets = Arc::clone(&assets);
+        let handle = std::thread::Builder::new()
+            .name(format!("ultra-{idx}"))
+            .spawn(move || -> Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let local = tokio::task::LocalSet::new();
+                rt.block_on(local.run_until(async move {
+                    let guest = std::rc::Rc::new(std::cell::RefCell::new(WorkerGuest::new(
+                        &engine,
+                        &module,
+                        &envs,
+                        (idx as u64).wrapping_add(1),
+                    )?));
+                    let listener = bind_reuseport(listen)?;
+                    loop {
+                        let (stream, _) = listener.accept().await?;
+                        let guest = std::rc::Rc::clone(&guest);
+                        let assets = Arc::clone(&assets);
+                        tokio::task::spawn_local(handle_conn(stream, guest, assets));
+                    }
+                }))
+            })?;
+        handles.push(handle);
+    }
+
+    for h in handles {
+        h.join()
+            .map_err(|_| wasmtime::format_err!("worker panicked"))??;
+    }
+    Ok(())
+}

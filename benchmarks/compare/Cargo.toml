@@ -24,9 +24,11 @@ laravel = { package = "laravel-rust", path = "../../framework", features = ["ine
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "inertia", "minijinja"] }
+talc = "5"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers", "inertia", "minijinja"] }
+talc = "5"
 
 [workspace]
 

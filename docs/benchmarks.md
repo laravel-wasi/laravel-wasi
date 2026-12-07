@@ -83,3 +83,44 @@ Peak RSS (1 CPU): `laravel-rust` 20.6 MiB, `laravel-wasi` 85.1 MiB, `wasmtime` 8
 - **`workerd` (`wrangler dev`)**: 263–337 req/s on 1 CPU with 1.8 GiB peak RSS because `laravel_workers_entry::handle` rebuilds `laravel::__workers::router(...)` per request.
 
 Raw CSVs and runner scripts live in `benchmarks/compare/` (`benchmarks/compare/README.md`, `benchmarks/compare/results/4cpu/measurements.csv`, `benchmarks/compare/results/1cpu/measurements.csv`).
+
+## Ultra Optimizations (`laravel-wasi-ultra`, Lean Adapters, Spin WASIp3, Direct `workerd`)
+
+Adopting the key optimizations from [`leptos_wasi` (`ultra`)](https://github.com/codeitlikemiley/leptos_wasi/tree/ultra):
+
+- **`laravel-wasi-ultra`**: zero-host-call Mailbox v2 shared-memory ABI (`benchmarks/compare/mailbox/`) running inside a per-CPU `SO_REUSEPORT` Wasmtime custom host (`benchmarks/compare/ultra-host/`) with in-memory static assets, `+simd128`, and `talc` v5 Wasm allocator.
+- **`laravel-wasi` & `wasmtime`**: direct `wasip2::http::types` fast path in `framework/crates/wasi` (skips body streams on `GET`/`HEAD`, single-frame `HttpBody::poll_frame` probe, `blocking_write_and_flush` 4096-byte chunks, cached Tokio runtime + Axum router), `+simd128`, and `talc`.
+- **`spin-p3`**: Spin 4.3.0 WASIp3 (`wasi:http/handler@0.3.2`, `benchmarks/compare/spin-p3/`) enabling instance reuse (`--max-instance-reuse-count 20000`).
+- **`workerd`**: cached Axum router per isolate, single-call JS `Headers` flattening, direct `Uint8Array::view` ready responses (skipping JS `ReadableStream`), idle `wait_until` skip, and direct `workerd serve`.
+
+Measured with `oha 1.17.0` (1 s warmup + 5 s measurement, median of 3 rotated rounds, `taskset` CPU pinning, zero errors/non-200):
+
+### Ultra — 4 server CPUs (`0-3`), 64 connections — req/s (p99)
+
+| Endpoint | `laravel-rust` | `laravel-wasi-ultra` | `laravel-wasi` | `wasmtime` | `spin-p3` |
+|---|---:|---:|---:|---:|---:|
+| `counter page` (`GET /`) | 19,433 (6.25 ms) | 17,023 (7.04 ms) | 10,900 (11.65 ms) | 11,276 (11.88 ms) | 7,672 (16.99 ms) |
+| `about page` (`GET /about`) | 20,161 (6.11 ms) | 17,778 (6.90 ms) | 10,570 (12.40 ms) | 11,578 (11.67 ms) | 7,783 (16.89 ms) |
+| `inertia nav` (`GET /about`, `X-Inertia: true`) | 28,533 (4.36 ms) | 22,584 (5.31 ms) | 12,783 (10.14 ms) | 13,696 (9.71 ms) | 8,469 (15.48 ms) |
+| `get_count` (`POST /api/get_count`) | 113,466 (1.11 ms) | **129,060 (1.05 ms)** | 27,909 (4.85 ms) | 31,403 (4.28 ms) | 14,183 (9.21 ms) |
+| `increment_count` (`POST /api/increment_count`) | 85,320 (1.65 ms) | 76,884 (1.50 ms) | 24,650 (4.82 ms) | 25,815 (5.15 ms) | 12,068 (10.73 ms) |
+| `hello (GET json)` (`GET /api/hello`) | 138,580 (0.92 ms) | **153,903 (0.84 ms)** | 32,440 (4.14 ms) | 43,255 (3.13 ms) | 16,137 (8.12 ms) |
+| `static counter.js` (`GET /pkg/counter.js`) | 34,122 (3.65 ms) | **300,411 (3.17 ms)** | 13,497 (9.80 ms) | 15,882 (8.38 ms) | 8,926 (14.99 ms) |
+
+Peak RSS (4 CPUs): `laravel-rust` 23.8 MiB, `laravel-wasi-ultra` 64.1 MiB, `laravel-wasi` 133.9 MiB, `wasmtime` 137.6 MiB, `spin-p3` 192.3 MiB.
+
+### Ultra — 1 server CPU (`0`), 16 connections — req/s (p99)
+
+| Endpoint | `laravel-rust` | `laravel-wasi-ultra` | `laravel-wasi` | `wasmtime` | `spin-p3` | `workerd` |
+|---|---:|---:|---:|---:|---:|---:|
+| `counter page` (`GET /`) | 5,530 (3.74 ms) | 4,613 (3.99 ms) | 2,816 (9.12 ms) | 3,211 (7.56 ms) | 1,962 (14.88 ms) | 1,911 (26.15 ms) |
+| `about page` (`GET /about`) | 5,712 (3.85 ms) | 4,606 (4.20 ms) | 2,878 (8.60 ms) | 3,274 (8.62 ms) | 1,959 (14.73 ms) | 2,303 (25.51 ms) |
+| `inertia nav` (`GET /about`, `X-Inertia: true`) | 8,539 (2.46 ms) | 6,260 (3.13 ms) | 3,408 (7.93 ms) | 3,845 (7.69 ms) | 2,268 (12.78 ms) | 2,589 (12.23 ms) |
+| `get_count` (`POST /api/get_count`) | 38,450 (0.63 ms) | 38,064 (0.62 ms) | 8,742 (3.27 ms) | 9,027 (3.20 ms) | 3,619 (6.81 ms) | 5,885 (3.63 ms) |
+| `increment_count` (`POST /api/increment_count`) | 26,637 (0.88 ms) | 23,682 (0.98 ms) | 7,300 (3.69 ms) | 7,371 (3.89 ms) | 3,346 (7.05 ms) | 4,620 (4.87 ms) |
+| `hello (GET json)` (`GET /api/hello`) | 46,093 (0.53 ms) | 43,289 (0.53 ms) | 9,012 (2.98 ms) | 11,665 (2.51 ms) | 4,250 (5.41 ms) | 6,216 (3.19 ms) |
+| `static counter.js` (`GET /pkg/counter.js`) | 10,717 (2.07 ms) | **115,912 (0.21 ms)** | 3,710 (7.81 ms) | 4,315 (6.47 ms) | 2,300 (7.90 ms) | 2,980 (6.05 ms) |
+
+Peak RSS (1 CPU): `laravel-rust` 20.8 MiB, `laravel-wasi-ultra` 58.0 MiB, `laravel-wasi` 81.3 MiB, `wasmtime` 77.8 MiB, `spin-p3` 162.2 MiB, `workerd` 403.9 MiB.
+
+Ultra raw CSVs live in `benchmarks/compare/results/ultra-4cpu/measurements.csv` and `benchmarks/compare/results/ultra-1cpu/measurements.csv`.
