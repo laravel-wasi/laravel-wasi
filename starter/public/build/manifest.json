@@ -1,7 +1,11 @@
 {
   "resources/js/app.tsx": {
-    "file": "assets/app.js",
+    "file": "assets/app-DOHyyXOH.js",
+    "name": "app",
     "src": "resources/js/app.tsx",
-    "isEntry": true
+    "isEntry": true,
+    "css": [
+      "assets/app-6auzIykG.css"
+    ]
   }
 }

@@ -29,7 +29,7 @@ if ! worker-build --version 2>/dev/null | grep -q '^0\.9\.0'; then
     cargo install worker-build --version 0.9.0 --locked --force
 fi
 
-(cd starter && npm install --no-package-lock)
+(cd starter && npm install)
 
 if ! command -v sqlite3 >/dev/null; then
     if command -v apt-get >/dev/null && command -v sudo >/dev/null; then
