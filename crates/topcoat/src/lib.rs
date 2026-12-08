@@ -209,6 +209,41 @@ pub fn hosted_assets(
     Ok(AssetConfig::hosted_at(base_url, manifest))
 }
 
+/// Returns the [`ManifestEntry`] for Topcoat's bundled browser runtime module
+/// (including the Laravel `X-XSRF-TOKEN` same-origin fetch forwarder).
+#[must_use]
+pub fn runtime_manifest_entry() -> ManifestEntry {
+    ManifestEntry {
+        id: topcoat::runtime::SCRIPT.id(),
+        file: RUNTIME_SCRIPT_FILE.to_owned(),
+        hash: RUNTIME_SCRIPT_SHA256.to_owned(),
+        content_type: "text/javascript; charset=utf-8".to_owned(),
+    }
+}
+
+/// Parses an embedded Topcoat asset manifest and merges in [`runtime_manifest_entry`],
+/// so user-defined static assets (CSS, JS, images) and Topcoat's CSRF-aware browser
+/// runtime work together under `base_url` without guest filesystem I/O.
+///
+/// Any existing `topcoat::runtime::SCRIPT` entry in `manifest_toml` is replaced with
+/// [`runtime_manifest_entry`] so plain HTTP LAN CSRF forwarding and content-hashed
+/// immutable caching remain active.
+///
+/// # Errors
+///
+/// Returns an error if `manifest_toml` is not a valid Topcoat asset manifest.
+pub fn hosted_assets_with_runtime(
+    base_url: impl Into<String>,
+    manifest_toml: &str,
+) -> Result<AssetConfig, String> {
+    let mut manifest = Manifest::parse(manifest_toml)
+        .map_err(|e| format!("invalid Topcoat asset manifest: {e}"))?;
+    let runtime_entry = runtime_manifest_entry();
+    manifest.assets.retain(|entry| entry.id != runtime_entry.id);
+    manifest.assets.push(runtime_entry);
+    Ok(AssetConfig::hosted_at(base_url, manifest))
+}
+
 /// Builds a Wasm-safe [`AssetConfig`] with Topcoat's browser runtime registered
 /// under `base_url` (e.g. [`DEFAULT_ASSET_BASE_URL`]), so layouts can emit
 /// `<script type="module" src=(topcoat::runtime::SCRIPT)></script>` without
@@ -221,12 +256,7 @@ pub fn hosted_assets(
 pub fn runtime_assets(base_url: impl Into<String>) -> AssetConfig {
     let manifest = Manifest {
         version: MANIFEST_VERSION,
-        assets: vec![ManifestEntry {
-            id: topcoat::runtime::SCRIPT.id(),
-            file: RUNTIME_SCRIPT_FILE.to_owned(),
-            hash: RUNTIME_SCRIPT_SHA256.to_owned(),
-            content_type: "text/javascript; charset=utf-8".to_owned(),
-        }],
+        assets: vec![runtime_manifest_entry()],
     };
     AssetConfig::hosted_at(base_url, manifest)
 }
@@ -333,5 +363,61 @@ mod tests {
             RUNTIME_SCRIPT_PATH,
             format!("{DEFAULT_ASSET_BASE_URL}/{RUNTIME_SCRIPT_FILE}")
         );
+    }
+
+    #[tokio::test]
+    async fn hosted_assets_with_runtime_preserves_custom_assets_and_injects_runtime() {
+        let runtime_id = topcoat::runtime::SCRIPT.id().as_u64();
+        let manifest_toml = format!(
+            r#"
+version = 1
+
+[[assets]]
+id = 42
+file = "app-a1b2c3d4.css"
+hash = "0000000000000000000000000000000000000000000000000000000000000000"
+content_type = "text/css; charset=utf-8"
+
+[[assets]]
+id = {runtime_id}
+file = "stale-topcoat-1.js"
+hash = "1111111111111111111111111111111111111111111111111111111111111111"
+content_type = "text/javascript; charset=utf-8"
+
+[[assets]]
+id = {runtime_id}
+file = "stale-topcoat-2.js"
+hash = "2222222222222222222222222222222222222222222222222222222222222222"
+content_type = "text/javascript; charset=utf-8"
+"#
+        );
+        let cfg = hosted_assets_with_runtime(DEFAULT_ASSET_BASE_URL, &manifest_toml).unwrap();
+        assert_eq!(cfg.base_url(), DEFAULT_ASSET_BASE_URL);
+
+        // Verify the runtime script resolves to our content-hashed CSRF-shimmed URL,
+        // NOT either stale runtime entry, and invalid manifests are rejected.
+        let router = module_router!()
+            .discover()
+            .assets(cfg)
+            .layer(RuntimeLayer::new())
+            .build();
+        let bridge = TopcoatBridge::new(router);
+        let req = axum::http::Request::builder()
+            .uri("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = bridge.dispatch_http(req).await;
+        assert_eq!(res.status(), http::StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            html.contains(RUNTIME_SCRIPT_PATH),
+            "expected {RUNTIME_SCRIPT_PATH} in HTML: {html}"
+        );
+        assert!(
+            !html.contains("stale-topcoat-1.js") && !html.contains("stale-topcoat-2.js"),
+            "stale runtime entries should have been replaced: {html}"
+        );
+        assert!(hosted_assets_with_runtime(DEFAULT_ASSET_BASE_URL, "bad = [").is_err());
     }
 }

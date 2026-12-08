@@ -484,11 +484,11 @@ fn engine() -> wasmtime::Result<Engine> {
     Engine::new(&config)
 }
 
-/// Answers a `GET` or `HEAD` for a file under `assets_dir` at `/build/...`, or `None` for the guest
-/// to answer it. A file named with a content hash, as Vite names its output, may be cached for good;
-/// any other is revalidated against its `ETag`. Precompressed `.br` and `.gz` siblings are
-/// negotiated via `Accept-Encoding` with `Vary: Accept-Encoding` and per-encoding ETags.
-/// The file is read off the async workers.
+/// Answers a `GET` or `HEAD` for a file under `assets_dir` at `/build/...` or
+/// `/_topcoat/assets/...`, or `None` for the guest to answer it. A file named with a content
+/// hash, as Vite and Topcoat name their output, may be cached for good; any other is revalidated
+/// against its `ETag`. Precompressed `.br` and `.gz` siblings are negotiated via `Accept-Encoding`
+/// with `Vary: Accept-Encoding` and per-encoding ETags. The file is read off the async workers.
 async fn try_serve_asset(
     assets_dir: &Path,
     method: &http::Method,
@@ -499,11 +499,20 @@ async fn try_serve_asset(
     if *method != http::Method::GET && *method != http::Method::HEAD {
         return None;
     }
-    let rel = uri_path.strip_prefix("/build/")?;
+    let (raw_rel, is_topcoat) = if let Some(rel) = uri_path.strip_prefix("/build/") {
+        (rel, false)
+    } else {
+        (uri_path.strip_prefix("/_topcoat/assets/")?, true)
+    };
+    let rel = if is_topcoat {
+        decode_topcoat_rel_path(raw_rel)?
+    } else {
+        raw_rel.to_owned()
+    };
     if rel.is_empty() || rel.contains('\0') {
         return None;
     }
-    if Path::new(rel).components().any(|c| {
+    if Path::new(&rel).components().any(|c| {
         matches!(
             c,
             PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
@@ -511,11 +520,17 @@ async fn try_serve_asset(
     }) {
         return None;
     }
-    let immutable = Path::new(rel)
+    let immutable = Path::new(&rel)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(fingerprinted);
-    let (root, rel) = (assets_dir.to_path_buf(), rel.to_owned());
+        .is_some_and(|name| {
+            if is_topcoat {
+                topcoat_fingerprinted(name)
+            } else {
+                fingerprinted(name)
+            }
+        });
+    let root = assets_dir.to_path_buf();
     let head = *method == http::Method::HEAD;
     let if_none_match = if_none_match.map(ToOwned::to_owned);
     let accept_encoding = accept_encoding.map(ToOwned::to_owned);
@@ -523,6 +538,7 @@ async fn try_serve_asset(
         read_asset(
             &root,
             &rel,
+            is_topcoat,
             head,
             if_none_match.as_deref(),
             accept_encoding.as_deref(),
@@ -577,7 +593,8 @@ async fn try_serve_asset(
     }
     headers.insert(
         http::header::CONTENT_TYPE,
-        HeaderValue::from_static(asset.content_type),
+        HeaderValue::from_str(&asset.content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
     if let Some(enc) = asset.content_encoding {
         headers.insert(
@@ -599,7 +616,7 @@ struct Asset {
     not_acceptable: bool,
     vary_accept_encoding: bool,
     content_encoding: Option<&'static str>,
-    content_type: &'static str,
+    content_type: std::borrow::Cow<'static, str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,6 +747,7 @@ fn parse_qvalue<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
 fn read_asset(
     root: &Path,
     rel: &str,
+    is_topcoat: bool,
     head: bool,
     if_none_match: Option<&str>,
     accept_encoding: Option<&str>,
@@ -761,7 +779,7 @@ fn read_asset(
             not_acceptable: true,
             vary_accept_encoding: true,
             content_encoding: None,
-            content_type: "text/plain; charset=utf-8",
+            content_type: std::borrow::Cow::Borrowed("text/plain; charset=utf-8"),
         });
     };
     let (candidate, content_encoding, etag_suffix) = match encoding {
@@ -782,14 +800,40 @@ fn read_asset(
     if !metadata.is_file() {
         return None;
     }
+    let content_type: std::borrow::Cow<'static, str> = is_topcoat
+        .then(|| topcoat_manifest_content_type(&canonical_root, rel))
+        .flatten()
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or_else(|| {
+            std::borrow::Cow::Borrowed(match base_candidate.extension().and_then(|e| e.to_str()) {
+                Some("js" | "mjs") => "application/javascript; charset=utf-8",
+                Some("css") => "text/css; charset=utf-8",
+                Some("json") => "application/json; charset=utf-8",
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                Some("ico") => "image/x-icon",
+                Some("woff2") => "font/woff2",
+                Some("woff") => "font/woff",
+                Some("map") => "application/json; charset=utf-8",
+                _ => "application/octet-stream",
+            })
+        });
+    let mut ct_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in content_type.as_bytes() {
+        ct_hash ^= u64::from(*byte);
+        ct_hash = ct_hash.wrapping_mul(0x0100_0000_01b3);
+    }
     // Weak: equal size and modification time don't guarantee equal bytes.
+    // Includes the effective MIME type hash so MIME-only manifest updates invalidate cached ETags.
     let etag = metadata
         .modified()
         .ok()
         .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|age| {
             format!(
-                "W/\"{:x}-{:x}{etag_suffix}\"",
+                "W/\"{:x}-{:x}-{ct_hash:x}{etag_suffix}\"",
                 metadata.len(),
                 age.as_nanos()
             )
@@ -807,20 +851,6 @@ fn read_asset(
         metadata.len()
     } else {
         body.len() as u64
-    };
-    let content_type = match base_candidate.extension().and_then(|e| e.to_str()) {
-        Some("js" | "mjs") => "application/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("ico") => "image/x-icon",
-        Some("woff2") => "font/woff2",
-        Some("woff") => "font/woff",
-        Some("map") => "application/json; charset=utf-8",
-        _ => "application/octet-stream",
     };
     Some(Asset {
         body,
@@ -853,6 +883,106 @@ fn fingerprinted(file_name: &str) -> bool {
             .chars()
             .enumerate()
             .any(|(index, c)| c.is_ascii_digit() || (index > 0 && c.is_ascii_uppercase()))
+}
+
+/// Whether a Topcoat bundled filename carries a content hash: either the 8-character runtime
+/// digest (`topcoat-6769e191.js`) or Topcoat 0.12's 16-hex-character asset bundler suffix
+/// (`app-0123456789abcdef.css`).
+fn topcoat_fingerprinted(file_name: &str) -> bool {
+    if fingerprinted(file_name) {
+        return true;
+    }
+    let Some((stem, _extensions)) = file_name.split_once('.') else {
+        return false;
+    };
+    let Some((name, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Percent-decodes each `/`-separated segment of a `/_topcoat/assets/...` path while rejecting
+/// encoded path separators (`%2f`, `%5c`), NUL bytes (`%00`), empty segments, and invalid UTF-8.
+fn decode_topcoat_rel_path(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for (idx, segment) in raw.split('/').enumerate() {
+        if segment.is_empty() {
+            return None;
+        }
+        let decoded = percent_decode_segment(segment)?;
+        if decoded.contains('/') || decoded.contains('\\') || decoded.contains('\0') {
+            return None;
+        }
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(&decoded);
+    }
+    Some(out)
+}
+
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+#[derive(serde::Deserialize)]
+struct TopcoatAssetManifest {
+    version: u32,
+    #[serde(default)]
+    assets: Vec<TopcoatAssetManifestEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct TopcoatAssetManifestEntry {
+    file: String,
+    content_type: String,
+}
+
+/// Looks up a validated `content_type` override from `<root>/manifest.toml` for Topcoat assets
+/// (so custom extensions such as `.bundle` with `content_type = "text/javascript; charset=utf-8"`
+/// are served with their declared media type instead of `application/octet-stream`).
+fn topcoat_manifest_content_type(canonical_root: &Path, rel: &str) -> Option<String> {
+    let manifest_path =
+        canonical_confined_file(canonical_root, canonical_root.join("manifest.toml"))?;
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let manifest: TopcoatAssetManifest = toml::from_str(&raw).ok()?;
+    if manifest.version != 1 {
+        return None;
+    }
+    let mut matched = None;
+    for entry in manifest.assets {
+        if entry.file == rel {
+            let trimmed = entry.content_type.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains('\r')
+                && !trimmed.contains('\n')
+                && HeaderValue::from_str(trimmed).is_ok()
+            {
+                matched = Some(trimmed.to_owned());
+            }
+        }
+    }
+    matched
 }
 
 /// Whether an `If-None-Match` value matches `etag`, compared weakly.
@@ -1143,6 +1273,76 @@ mod tests {
             header(&resp, http::header::CONTENT_LENGTH).as_deref(),
             Some("18")
         );
+
+        // Topcoat static assets under `/_topcoat/assets/...` are served from the same `assets_dir`
+        // with identical fingerprinting, ETag, and path-traversal rules, plus Topcoat's 16-hex-char
+        // content hashes, percent-encoded filenames, and manifest `content_type` overrides.
+        std::fs::write(
+            dir.join("app-0123456789abcdef.css"),
+            b"h1 { font-weight: 700; }",
+        )
+        .unwrap();
+        std::fs::write(dir.join("brand logo-0123456789abcdef.svg"), b"<svg></svg>").unwrap();
+        std::fs::write(
+            dir.join("mod-0123456789abcdef.bundle"),
+            b"export const ok = 1;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("manifest.toml"),
+            r#"
+version = 1
+
+[[assets]]
+id = 10432197580274207506
+file = "mod-0123456789abcdef.bundle"
+hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+content_type = "text/javascript; charset=utf-8"
+"#,
+        )
+        .unwrap();
+
+        let topcoat_resp = get("/_topcoat/assets/assets/app.js", None).await.unwrap();
+        assert_eq!(topcoat_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&topcoat_resp, http::header::CONTENT_TYPE).as_deref(),
+            Some("application/javascript; charset=utf-8")
+        );
+        let topcoat_hashed = get("/_topcoat/assets/app-0123456789abcdef.css", None)
+            .await
+            .unwrap();
+        assert_eq!(topcoat_hashed.status(), StatusCode::OK);
+        assert_eq!(
+            header(&topcoat_hashed, http::header::CACHE_CONTROL).as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        let topcoat_escaped = get("/_topcoat/assets/brand%20logo-0123456789abcdef.svg", None)
+            .await
+            .unwrap();
+        assert_eq!(topcoat_escaped.status(), StatusCode::OK);
+        assert_eq!(
+            header(&topcoat_escaped, http::header::CONTENT_TYPE).as_deref(),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            header(&topcoat_escaped, http::header::CACHE_CONTROL).as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        let topcoat_custom_ct = get("/_topcoat/assets/mod-0123456789abcdef.bundle", None)
+            .await
+            .unwrap();
+        assert_eq!(topcoat_custom_ct.status(), StatusCode::OK);
+        assert_eq!(
+            header(&topcoat_custom_ct, http::header::CONTENT_TYPE).as_deref(),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert!(get("/_topcoat/assets/../secret.txt", None).await.is_none());
+        assert!(
+            get("/_topcoat/assets/%2e%2e/secret.txt", None)
+                .await
+                .is_none()
+        );
+        assert!(get("/_topcoat/assets/a%2fb.js", None).await.is_none());
         // An unversioned name may change content under the same URL: it is revalidated.
         assert_eq!(
             header(&resp, http::header::CACHE_CONTROL).as_deref(),

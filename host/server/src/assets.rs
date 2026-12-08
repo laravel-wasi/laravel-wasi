@@ -140,6 +140,12 @@ impl AssetStore {
             }
             let mount_via_symlink = path_contains_symlink(&mount.dir);
             let root = std::fs::canonicalize(&mount.dir)?;
+            let is_topcoat = is_topcoat_prefix(&mount.prefix);
+            let manifest_types = if is_topcoat {
+                load_topcoat_manifest_types(&root)
+            } else {
+                HashMap::new()
+            };
             let mut ancestors = HashSet::new();
             let mut raw_files = HashMap::new();
             walk(
@@ -147,11 +153,12 @@ impl AssetStore {
                 &root,
                 Path::new(""),
                 &mount.prefix,
+                is_topcoat,
                 mount_via_symlink,
                 &mut ancestors,
                 &mut raw_files,
             )?;
-            pair_compressed_into(raw_files, cache_control, &mut files);
+            pair_compressed_into(raw_files, &manifest_types, cache_control, &mut files);
         }
         Ok(Self { files })
     }
@@ -185,6 +192,7 @@ fn is_compressed_ext(url: &str) -> bool {
 
 fn pair_compressed_into(
     mut raw: HashMap<String, RawFile>,
+    manifest_types: &HashMap<String, String>,
     cache_control_override: Option<&str>,
     out: &mut HashMap<String, StaticAsset>,
 ) {
@@ -208,7 +216,11 @@ fn pair_compressed_into(
     }
 
     for (url, base) in raw {
-        let ct = content_type_for(&base.rel_path);
+        let rel_key = base.rel_path.to_string_lossy().replace('\\', "/");
+        let ct = manifest_types
+            .get(&rel_key)
+            .map(String::as_str)
+            .unwrap_or_else(|| content_type_for(&base.rel_path));
         let br_raw = br_siblings.remove(&url);
         let gz_raw = gz_siblings.remove(&url);
 
@@ -262,7 +274,7 @@ fn build_variant(
 ) -> AssetVariant {
     use std::fmt::Write as _;
 
-    let etag = etag_of(body, encoding.etag_suffix());
+    let etag = etag_of(body, content_type, encoding.etag_suffix());
 
     let mut head = String::with_capacity(256);
     let _ = write!(
@@ -300,8 +312,14 @@ fn build_variant(
     }
 }
 
-fn etag_of(bytes: &[u8], suffix: &str) -> String {
+fn etag_of(bytes: &[u8], content_type: &str, suffix: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in content_type.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -473,6 +491,7 @@ fn walk(
     dir: &Path,
     rel_dir: &Path,
     prefix: &str,
+    is_topcoat: bool,
     via_symlink: bool,
     ancestors: &mut HashSet<PathBuf>,
     out: &mut HashMap<String, RawFile>,
@@ -504,6 +523,7 @@ fn walk(
                 &path,
                 &rel_path,
                 prefix,
+                is_topcoat,
                 entry_via_symlink,
                 ancestors,
                 out,
@@ -513,7 +533,11 @@ fn walk(
                 Ok(p) if p.starts_with(root) => p,
                 _ => continue,
             };
-            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+            let rel_str = if is_topcoat {
+                encode_topcoat_rel_path(&rel_path)
+            } else {
+                rel_path.to_string_lossy().replace('\\', "/")
+            };
             let url = if prefix == "/" {
                 format!("/{rel_str}")
             } else {
@@ -532,6 +556,96 @@ fn walk(
     }
     ancestors.remove(&canon_dir);
     Ok(())
+}
+
+fn is_topcoat_prefix(prefix: &str) -> bool {
+    prefix == "/_topcoat/assets" || prefix.starts_with("/_topcoat/assets/")
+}
+
+/// Encodes each path segment using Topcoat's `AssetCatalog` `FILENAME` percent-encoding set
+/// so filenames with spaces or non-ASCII bytes match the exact URLs emitted in rendered HTML.
+fn encode_topcoat_rel_path(rel_path: &Path) -> String {
+    let raw = rel_path.to_string_lossy().replace('\\', "/");
+    raw.split('/')
+        .map(encode_topcoat_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn encode_topcoat_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        let needs_encode = b <= 0x1F
+            || b >= 0x7F
+            || matches!(
+                b,
+                b' ' | b'"'
+                    | b'#'
+                    | b'%'
+                    | b'('
+                    | b')'
+                    | b'/'
+                    | b'<'
+                    | b'>'
+                    | b'?'
+                    | b'`'
+                    | b'{'
+                    | b'}'
+                    | b'\\'
+            );
+        if needs_encode {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+#[derive(serde::Deserialize)]
+struct TopcoatAssetManifest {
+    version: u32,
+    #[serde(default)]
+    assets: Vec<TopcoatAssetManifestEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct TopcoatAssetManifestEntry {
+    file: String,
+    content_type: String,
+}
+
+fn load_topcoat_manifest_types(root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(manifest_path) = std::fs::canonicalize(root.join("manifest.toml")) else {
+        return map;
+    };
+    if !manifest_path.starts_with(root) {
+        return map;
+    }
+    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+        return map;
+    };
+    let Ok(manifest) = toml::from_str::<TopcoatAssetManifest>(&raw) else {
+        return map;
+    };
+    if manifest.version != 1 {
+        return map;
+    }
+    for entry in manifest.assets {
+        let trimmed = entry.content_type.trim();
+        if !trimmed.is_empty()
+            && !trimmed.contains('\r')
+            && !trimmed.contains('\n')
+            && http::HeaderValue::from_str(trimmed).is_ok()
+        {
+            map.insert(entry.file, trimmed.to_owned());
+        }
+    }
+    map
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -798,6 +912,86 @@ mod tests {
         )
         .unwrap();
         assert!(mounted_hdr.contains(SYMLINK_CACHE_CONTROL));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn topcoat_mount_handles_u64_ids_escaped_names_and_mime_etag_invalidation() {
+        let base = std::env::temp_dir().join(format!(
+            "laravel-wasi-topcoat-assets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("brand logo-0123456789abcdef.svg"), b"<svg/>").unwrap();
+        std::fs::write(
+            base.join("mod-0123456789abcdef.bundle"),
+            b"export const x = 1;",
+        )
+        .unwrap();
+
+        // First deployment: no manifest override -> application/octet-stream
+        let store_before = AssetStore::load(
+            &[AssetMount {
+                prefix: "/_topcoat/assets".into(),
+                dir: base.clone(),
+            }],
+            Some("no-cache"),
+        )
+        .unwrap();
+        assert!(
+            store_before
+                .get("/_topcoat/assets/brand%20logo-0123456789abcdef.svg")
+                .is_some()
+        );
+        let old_asset = store_before
+            .get("/_topcoat/assets/mod-0123456789abcdef.bundle")
+            .unwrap();
+        let old_etag = old_asset.identity.etag.clone();
+
+        // Second deployment: manifest with u64 ID > i64::MAX overrides MIME type for the same bytes
+        std::fs::write(
+            base.join("manifest.toml"),
+            r#"
+version = 1
+
+[[assets]]
+id = 10432197580274207506
+file = "mod-0123456789abcdef.bundle"
+hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+content_type = "text/javascript; charset=utf-8"
+"#,
+        )
+        .unwrap();
+        let store_after = AssetStore::load(
+            &[AssetMount {
+                prefix: "/_topcoat/assets".into(),
+                dir: base.clone(),
+            }],
+            Some("no-cache"),
+        )
+        .unwrap();
+        let new_asset = store_after
+            .get("/_topcoat/assets/mod-0123456789abcdef.bundle")
+            .unwrap();
+        let new_hdr =
+            std::str::from_utf8(&new_asset.identity.ok_response[..new_asset.identity.ok_head_len])
+                .unwrap();
+        assert!(
+            new_hdr.contains("content-type: text/javascript; charset=utf-8"),
+            "manifest MIME override missing: {new_hdr}"
+        );
+        assert_ne!(
+            old_etag, new_asset.identity.etag,
+            "MIME-only change must produce a new ETag"
+        );
+        let reval =
+            new_asset.select_response(false, [(b"if-none-match".as_slice(), old_etag.as_bytes())]);
+        assert!(
+            reval.starts_with(b"HTTP/1.1 200 OK"),
+            "old ETag must not produce 304 after MIME change"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

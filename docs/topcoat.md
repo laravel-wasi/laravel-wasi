@@ -102,13 +102,16 @@ Use `try_auth::<User>(cx)` if a handler may be invoked in unit tests or without 
 
 Do **not** call `topcoat::asset::AssetBundle::load()` on Wasm targets — it looks up files next to `std::env::current_exe()`, which does not exist in WASI or Cloudflare Workers guests.
 
-Instead, embed the generated Topcoat manifest at compile time and let the host serve static files from `assets_dir` (configured in `laravel.toml` or `laravel-wasi-server --assets-dir`):
+Instead, embed the generated Topcoat manifest at compile time with `hosted_assets_with_runtime(...)` (which merges in Topcoat's CSRF-aware, content-hashed runtime module) and let the host serve static files from `assets_dir`:
+
+- **`laravel-wasi-host` / `laravel-wasi serve` / OCI / Cloud Run / Lambda / EC2 / Azure:** set `assets_dir = "public/_topcoat/assets"` in `laravel.toml` — `laravel-wasi-host` automatically serves `/_topcoat/assets/...` with ETag revalidation, immutable caching on fingerprinted filenames, and `.br`/`.gz` negotiation.
+- **`laravel-wasi-server`:** pass `--assets /_topcoat/assets=public/_topcoat/assets` to serve files directly from host RAM.
 
 ```rust
-use laravel_wasi_topcoat::{DEFAULT_ASSET_BASE_URL, hosted_assets};
+use laravel_wasi_topcoat::{DEFAULT_ASSET_BASE_URL, hosted_assets_with_runtime};
 
 pub fn router() -> topcoat::router::Router {
-    let assets = hosted_assets(
+    let assets = hosted_assets_with_runtime(
         DEFAULT_ASSET_BASE_URL, // "/_topcoat/assets"
         include_str!("../../public/_topcoat/assets/manifest.toml"),
     )
