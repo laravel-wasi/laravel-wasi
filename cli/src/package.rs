@@ -1411,7 +1411,10 @@ pub fn render_wasip3_host_toml(
     }
 
     for (name, disk) in &mut packaged.storage.disks {
-        if disk.driver == laravel_wasi_manifest::DiskDriver::Local {
+        if matches!(
+            disk.driver,
+            laravel_wasi_manifest::DiskDriver::Local | laravel_wasi_manifest::DiskDriver::Blob
+        ) {
             let source_root = disk
                 .root
                 .clone()
@@ -1420,11 +1423,14 @@ pub fn render_wasip3_host_toml(
         }
     }
 
-    for spec in packaged.variables.values_mut() {
+    for (key, spec) in &mut packaged.variables {
         if let VariableSpec::Detailed(binding) = spec
             && binding.secret
         {
             binding.default = None;
+            if binding.env.is_none() {
+                binding.env = Some(key.clone());
+            }
         }
     }
 
@@ -1870,6 +1876,9 @@ driver = "sqlite"
 driver = "sqlite"
 path = "storage/app.sqlite"
 
+[storage.disks.uploads]
+driver = "blob"
+
 [queue]
 driver = "database"
 poll_interval_ms = 2500
@@ -1880,6 +1889,7 @@ enabled = true
 [variables]
 APP_ENV = { env = "APP_ENV", default = "production" }
 APP_KEY = { env = "APP_KEY", default = "base64:TOPSECRETDEFAULTVALUE==", secret = true }
+DEFAULT_ONLY_SECRET = { default = "ONLYINDEFAULT", secret = true }
 "#,
         )
         .unwrap();
@@ -1897,8 +1907,8 @@ APP_KEY = { env = "APP_KEY", default = "base64:TOPSECRETDEFAULTVALUE==", secret 
 
         let host_toml = fs::read_to_string(out_dir.join("laravel.toml")).unwrap();
         assert!(
-            !host_toml.contains("TOPSECRETDEFAULTVALUE"),
-            "secret default must never be copied into deployment artifacts:\n{host_toml}"
+            !host_toml.contains("TOPSECRETDEFAULTVALUE") && !host_toml.contains("ONLYINDEFAULT"),
+            "secret defaults must never be copied into deployment artifacts:\n{host_toml}"
         );
 
         let parsed = Manifest::from_toml_str(&host_toml)
@@ -1915,6 +1925,18 @@ APP_KEY = { env = "APP_KEY", default = "base64:TOPSECRETDEFAULTVALUE==", secret 
             parsed.database["local_custom"].path.as_deref(),
             Some("../../storage/app.sqlite")
         );
+        assert_eq!(
+            parsed.storage.disks["uploads"].root.as_deref(),
+            Some("../../.laravel/storage/uploads")
+        );
+        match &parsed.variables["DEFAULT_ONLY_SECRET"] {
+            VariableSpec::Detailed(b) => {
+                assert!(b.secret);
+                assert_eq!(b.env.as_deref(), Some("DEFAULT_ONLY_SECRET"));
+                assert_eq!(b.default, None);
+            }
+            other => panic!("expected detailed secret binding, got {other:?}"),
+        }
         assert!(parsed.queue.is_some());
         assert_eq!(parsed.queue.as_ref().unwrap().poll_interval_ms, 2500);
         assert!(parsed.schedule.as_ref().is_some_and(|s| s.enabled));

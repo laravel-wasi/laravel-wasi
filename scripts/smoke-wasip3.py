@@ -207,7 +207,14 @@ CACHE_STORE = "memory"
             status, headers, body = http_req(f"{base}{vite_js_url}")
             assert status == 200, (vite_js_url, status)
             assert "javascript" in headers.get("content-type", ""), headers
+            assert "immutable" in headers.get("cache-control", ""), headers
             assert len(body) > 0, vite_js_url
+
+            # 4c. Unversioned Vite manifest served by guest must NOT be marked immutable.
+            status, headers, body = http_req(f"{base}/build/manifest.json")
+            assert status == 200, status
+            assert "no-cache" in headers.get("cache-control", ""), headers
+            assert "immutable" not in headers.get("cache-control", ""), headers
 
             # 5. Cross-site POST rejected by Laravel CSRF middleware (419).
             status, _, _ = http_req(

@@ -8,6 +8,23 @@ mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/embedded_build_assets.rs"));
 }
 
+/// Returns `true` when the filename carries a Vite 8-character content hash right before its
+/// extension (e.g. `assets/app-DOHyyXOH.js`). Unversioned files like `manifest.json` return
+/// `false` so browsers revalidate them after deployments.
+fn is_fingerprinted(path: &str) -> bool {
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem, _ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    hash.len() == 8
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 async fn serve_build_asset(
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> axum::response::Response {
@@ -15,18 +32,22 @@ async fn serve_build_asset(
 
     let clean = path.trim_start_matches('/');
     match embedded_assets::lookup(clean) {
-        Some((mime, bytes)) => (
-            http::StatusCode::OK,
-            [
-                (http::header::CONTENT_TYPE, mime),
-                (
-                    http::header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable",
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Some((mime, bytes)) => {
+            let cache_control = if is_fingerprinted(clean) {
+                "public, max-age=31536000, immutable"
+            } else {
+                "public, no-cache"
+            };
+            (
+                http::StatusCode::OK,
+                [
+                    (http::header::CONTENT_TYPE, mime),
+                    (http::header::CACHE_CONTROL, cache_control),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         None => http::StatusCode::NOT_FOUND.into_response(),
     }
 }
