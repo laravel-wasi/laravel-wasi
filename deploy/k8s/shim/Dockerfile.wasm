@@ -18,4 +18,5 @@
 
 FROM scratch
 COPY app/ /
+COPY app/core.wasm /core.wasm
 ENTRYPOINT ["/core.wasm"]

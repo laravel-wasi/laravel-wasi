@@ -46,9 +46,9 @@ spec:
                   END { exit(found ? 0 : 1) }
                 '
               }
-              has_laravel_table() {
-                awk '
-                  /^[[:space:]]*\[plugins\.[\047\042]?(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))[\047\042]?\.containerd\.runtimes\.laravel\][[:space:]]*$/ { found=1 }
+              has_laravel_table_for() {
+                awk -v plugin="$1" '
+                  $0 ~ "^[[:space:]]*\\[plugins\\.[\047\042]?" plugin "[\047\042]?\\.containerd\\.runtimes\\.laravel\\][[:space:]]*$" { found=1 }
                   END { exit(found ? 0 : 1) }
                 '
               }
@@ -57,10 +57,6 @@ spec:
                 CFG=/host/etc/containerd/config.toml
                 if [ -L "$CFG" ]; then
                   echo "$CFG is a managed symlink; configure runtimes.laravel in its source template" >&2
-                  exit 1
-                fi
-                if [ -e "$CFG" ] && has_laravel_table < "$CFG"; then
-                  echo "$CFG already defines runtimes.laravel with a different runtime_type; update or remove it before running the installer" >&2
                   exit 1
                 fi
                 TMP=/host/etc/containerd/config.toml.laravel.tmp
@@ -78,6 +74,11 @@ spec:
                   PLUGIN='io.containerd.cri.v1.runtime'
                 else
                   PLUGIN='io.containerd.grpc.v1.cri'
+                fi
+                PLUGIN_RE=$(printf '%s' "$PLUGIN" | sed 's/\./\\./g')
+                if has_laravel_table_for "$PLUGIN_RE" < "$TMP"; then
+                  echo "$CFG already defines $PLUGIN runtimes.laravel with a different runtime_type; update or remove it before running the installer" >&2
+                  exit 1
                 fi
                 printf '\n[plugins."%s".containerd.runtimes.laravel]\n  runtime_type = "io.containerd.laravel.v1"\n' "$PLUGIN" >> "$TMP"
                 STAGED_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd --config /etc/containerd/config.toml.laravel.tmp config dump')
