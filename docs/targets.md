@@ -23,7 +23,13 @@
 
 - **Mailbox v2 ABI + `host-crypto`:** Runs a core Wasm guest module (`-C link-arg=--skip-wit-component` with the framework's `host-crypto` feature) inside share-nothing per-CPU `SO_REUSEPORT` Wasmtime worker pools.
 - **Native-beating throughput:** Beats native `laravel-rust` v0.2.0 on all 7/7 benchmarked endpoints (up to 1.27× API, 1.14× session/cookie HTML, 10.08× in-RAM static assets) via per-guest OS-seeded ChaCha20 CSPRNG and native AES-NI / SHA-NI host crypto imports (see [Benchmarks & Budgets](benchmarks.md)).
-- **Limits & asset serving:** Supports `--assets-dir <dir>` / `--assets /prefix=dir` in-RAM serving (with `must-revalidate` default on symlinked paths/mounts), per-route `--epoch-path` deadlines, `--read-timeout-ms`, `--max-memory-mib`, and `--max-instance-reuse-count`.
+- **Direct TLS 1.2/1.3 + HTTP/2 & K8s readiness:** Supports `--tls-cert` / `--tls-key` (`rustls` + `ring`, ALPN `h2`/`http/1.1`), AOT `--precompile` `.cwasm`, `--admin-addr` (`/healthz`, `/readyz`, `/metrics`), `--log-format json`, `--tenant` multi-tenant `Host` routing, and graceful `SIGTERM` drain.
+- **Limits & asset serving:** Supports `--assets-dir <dir>` / `--assets /prefix=dir` in-RAM serving (with precompressed `.br`/`.gz` negotiation and `must-revalidate` default on symlinked paths/mounts), per-route `--epoch-path` deadlines, `--read-timeout-ms`, `--max-memory-mib`, and `--max-instance-reuse-count`.
+
+### Kubernetes `containerd-shim-laravel-v1` (`FROM scratch` Wasm OCI)
+
+- **Zero Linux rootfs:** `containerd-shim-laravel-v1` (`io.containerd.laravel.v1`) runs `FROM scratch` OCI images containing only `/core.wasm` (and optional static assets) directly on containerd / Kubernetes via `RuntimeClass: laravel` (see [`deploy/k8s/shim/`](../deploy/k8s/shim/README.md)).
+- **Node-side AOT cache:** Implements `containerd-shim-wasm`'s `Compiler` trait so nodes AOT-compile raw `application/wasm` layers once into containerd's content store while rejecting untrusted rootfs `.cwasm` files.
 
 ### `laravel-wasi-host` (Wasmtime)
 
@@ -46,12 +52,13 @@
 - **CPU & bundle limits:** Release builds are size-optimized (`opt-level = "s"`, `lto = "thin"`) and gated against `ci/budgets.json` (see [Benchmarks & Budgets](benchmarks.md)).
 - **Background work:** No persistent background threads; use Workers Cron Triggers or Queues invoking the signed internal bridges.
 
-### Cloud packagers (OCI, EC2, Azure Functions, GCP Cloud Run)
+### Cloud packagers (OCI, EC2, AWS Lambda, Azure Functions, GCP Cloud Run)
 
 - **OCI / GCP Cloud Run:** Packages `laravel-wasi-host` with the compiled `.wasm` component and `laravel.toml`, binding `$PORT` on Cloud Run.
+- **AWS Lambda:** `laravel-wasi package lambda` emits a Lambda Web Adapter `Dockerfile` (`public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1`, `AWS_LWA_READINESS_CHECK_PATH=/up`) and AWS SAM `template.yaml` (smoke-tested in CI via `scripts/smoke-g3.sh`). Production deployments must configure a durable external database (e.g. Postgres via RDS/Aurora/Neon); packaging manifests that select SQLite is refused unless `--allow-ephemeral-sqlite` is passed explicitly for dev/testing (since Lambda `/tmp` is ephemeral per instance). For sub-millisecond cold start with AOT `.cwasm`, use [`deploy/lambda/`](../deploy/lambda/Dockerfile) with `laravel-wasi-server`.
 - **EC2:** Emits a `systemd` unit running `laravel-wasi-host` against the deployed `laravel.toml` (component upgrades require only updating `app.component` and restarting the unit unless `--component` was pinned).
 - **Azure Functions:** Emits a custom handler (`host.json` + `http/function.json`) launching `laravel-wasi-host` directly with `127.0.0.1:%FUNCTIONS_CUSTOMHANDLER_PORT%`.
 
-### Out of scope for v1
+### Blocked upstream
 
-- **Wasmer / WASIX:** Explicitly deferred outside v1 (`G-W` in `PLAN.md`).
+- **Wasmer / WASIX:** Empirically audited and blocked upstream on `wasix-org/rust` MSRV (< 1.99), `getrandom`, and `tokio::net`; see [Wasmer / WASIX Assessment](wasmer-wasix.md) for the exact blockers and revisit criteria.

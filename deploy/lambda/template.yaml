@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: High-throughput laravel-wasi-server (AOT .cwasm) on AWS Lambda via Lambda Web Adapter
+
+Resources:
+  LaravelWasiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures:
+        - x86_64
+      MemorySize: 1024
+      Timeout: 30
+      FunctionUrlConfig:
+        AuthType: NONE
+        InvokeMode: BUFFERED
+      Environment:
+        Variables:
+          APP_ENV: production
+          LARAVEL_WASI_THREADS: auto
+          LARAVEL_WASI_LOG_FORMAT: json
+          # Inject APP_KEY / DATABASE_URL via AWS Secrets Manager or SSM Parameter Store.
+    Metadata:
+      Dockerfile: deploy/lambda/Dockerfile
+      DockerContext: ../..
+      DockerTag: latest
+
+Outputs:
+  FunctionUrl:
+    Description: Public HTTPS Lambda Function URL
+    Value: !GetAtt LaravelWasiFunctionUrl.FunctionUrl

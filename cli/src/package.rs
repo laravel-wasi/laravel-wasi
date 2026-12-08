@@ -5,6 +5,7 @@
 //! - `workers` — Cloudflare Workers `wrangler.toml` (+ D1 `migrations/` directory)
 //! - `oci`     — OCI/Docker `Dockerfile` + `.dockerignore`
 //! - `ec2`     — Linux systemd unit (`<app>.service`) + `<app>.env.example`
+//! - `lambda`  — AWS Lambda container (`Dockerfile` with Lambda Web Adapter + SAM `template.yaml`)
 //! - `azure`   — Azure Functions Custom Handler (`host.json` + `http/function.json`)
 //! - `gcp`     — Google Cloud Run `Dockerfile` + Knative `service.yaml`
 
@@ -26,15 +27,17 @@ Targets:
   workers   Generate a Cloudflare Workers config (wrangler.toml + D1 migrations/)
   oci       Generate a container image definition (Dockerfile + .dockerignore)
   ec2       Generate a systemd service unit (<app>.service) + env template
+  lambda    Generate an AWS Lambda Web Adapter container (Dockerfile + SAM template.yaml)
   azure     Generate an Azure Functions custom handler (host.json + http/function.json)
   gcp       Generate a Google Cloud Run container + Knative service.yaml
 
 Options:
-  --manifest <path>   Path to laravel.toml (defaults to ./laravel.toml)
-  --out <dir>         Output directory (defaults to <project>/dist/<target>)
-  --component <path>  Override the .wasm component path written into manifests
-  --force             Overwrite existing generated files
-  -h, --help          Show this help";
+  --manifest <path>         Path to laravel.toml (defaults to ./laravel.toml)
+  --out <dir>               Output directory (defaults to <project>/dist/<target>)
+  --component <path>        Override the .wasm component path written into manifests
+  --force                   Overwrite existing generated files
+  --allow-ephemeral-sqlite  Allow packaging SQLite databases for AWS Lambda (ephemeral /tmp storage; dev/testing only)
+  -h, --help                Show this help";
 
 /// Supported deployment packaging targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,8 @@ pub enum PackageTarget {
     Oci,
     /// AWS EC2 / Linux systemd unit (`<app>.service` + `<app>.env.example`).
     Ec2,
+    /// AWS Lambda container image with AWS Lambda Web Adapter (`Dockerfile` + SAM `template.yaml`).
+    Lambda,
     /// Azure Functions custom handler (`host.json` + `http/function.json`).
     Azure,
     /// Google Cloud Run (`Dockerfile` + `service.yaml`).
@@ -61,10 +66,11 @@ impl PackageTarget {
             "workers" | "cloudflare" | "cf" => Ok(Self::Workers),
             "oci" | "docker" | "container" => Ok(Self::Oci),
             "ec2" | "systemd" => Ok(Self::Ec2),
+            "lambda" | "aws-lambda" => Ok(Self::Lambda),
             "azure" | "azure-functions" => Ok(Self::Azure),
             "gcp" | "cloud-run" | "cloudrun" => Ok(Self::Gcp),
             other => Err(format!(
-                "unknown package target `{other}`; expected one of: spin, workers, oci, ec2, azure, gcp"
+                "unknown package target `{other}`; expected one of: spin, workers, oci, ec2, lambda, azure, gcp"
             )),
         }
     }
@@ -77,6 +83,7 @@ impl PackageTarget {
             Self::Workers => "workers",
             Self::Oci => "oci",
             Self::Ec2 => "ec2",
+            Self::Lambda => "lambda",
             Self::Azure => "azure",
             Self::Gcp => "gcp",
         }
@@ -96,6 +103,8 @@ pub struct PackageOptions {
     pub component_override: Option<String>,
     /// Overwrite existing files if present.
     pub force: bool,
+    /// Explicitly allow ephemeral `/tmp` SQLite databases when packaging for AWS Lambda.
+    pub allow_ephemeral_sqlite: bool,
 }
 
 /// CLI entry point for `laravel-wasi package`.
@@ -125,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut component_override: Option<String> = None;
     let mut force = false;
+    let mut allow_ephemeral_sqlite = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -152,6 +162,7 @@ fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
                 component_override = Some(value.clone());
             }
             "--force" => force = true,
+            "--allow-ephemeral-sqlite" => allow_ephemeral_sqlite = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option `{flag}` for `package`\n\n{USAGE}"));
             }
@@ -174,6 +185,7 @@ fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
         out_dir,
         component_override,
         force,
+        allow_ephemeral_sqlite,
     }))
 }
 
@@ -187,6 +199,35 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
     let manifest = Manifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
+
+    if opts.target == PackageTarget::Lambda {
+        let mut sqlite_dbs: Vec<&str> = manifest
+            .database
+            .iter()
+            .filter(|(_, spec)| spec.driver == DatabaseDriver::Sqlite)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        sqlite_dbs.sort_unstable();
+        if !sqlite_dbs.is_empty() {
+            if !opts.allow_ephemeral_sqlite {
+                return Err(format!(
+                    "refusing to package `{}` for AWS Lambda with SQLite database connection(s) [{}]: \
+                     AWS Lambda mounts `/app` read-only and `/tmp` is private and ephemeral per execution environment, \
+                     so migrations and writes will not survive instance replacement. \
+                     Configure a durable database (e.g. `driver = \"postgres\"` with RDS/Aurora/Neon) \
+                     or re-run with `--allow-ephemeral-sqlite` for development/testing.",
+                    manifest.app.name,
+                    sqlite_dbs.join(", ")
+                ));
+            }
+            eprintln!(
+                "warning: packaging `{}` for AWS Lambda with ephemeral SQLite connection(s) [{}] under `/tmp/.laravel`; \
+                 migrations and writes will not survive Lambda execution-environment replacement.",
+                manifest.app.name,
+                sqlite_dbs.join(", ")
+            );
+        }
+    }
 
     let out_dir = opts
         .out_dir
@@ -302,6 +343,32 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
             written.push(write_file(
                 &out_dir.join(format!("{}.env.example", manifest.app.name)),
                 &env_example,
+                opts.force,
+            )?);
+        }
+        PackageTarget::Lambda => {
+            let dockerfile = render_lambda_dockerfile(&manifest, &component);
+            let dockerignore = render_dockerignore();
+            let docker_context =
+                relative_dir(&out_dir, &project_dir).unwrap_or_else(|| ".".to_owned());
+            let dockerfile_rel = relative_dir(&project_dir, &out_dir)
+                .map(|dir| format!("{dir}/Dockerfile"))
+                .unwrap_or_else(|| "Dockerfile".to_owned());
+            let template_yaml =
+                render_lambda_sam_template(&manifest, &docker_context, &dockerfile_rel);
+            written.push(write_file(
+                &out_dir.join("Dockerfile"),
+                &dockerfile,
+                opts.force,
+            )?);
+            written.push(write_file(
+                &out_dir.join(".dockerignore"),
+                &dockerignore,
+                opts.force,
+            )?);
+            written.push(write_file(
+                &out_dir.join("template.yaml"),
+                &template_yaml,
                 opts.force,
             )?);
         }
@@ -982,6 +1049,114 @@ pub fn render_gcp_service_yaml(manifest: &Manifest) -> String {
     out
 }
 
+/// Renders an AWS Lambda container `Dockerfile` using AWS Lambda Web Adapter.
+#[must_use]
+pub fn render_lambda_dockerfile(manifest: &Manifest, component: &str) -> String {
+    let oci = manifest.deploy.oci.as_ref();
+    let base_image = oci
+        .and_then(|o| o.base_image.as_deref())
+        .unwrap_or("debian:bookworm-slim");
+    let port = oci.and_then(|o| o.port).unwrap_or(8080);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Generated by `laravel-wasi package lambda` for {}",
+        manifest.app.name
+    );
+    let _ = writeln!(out, "FROM {base_image}");
+    let _ = writeln!(
+        out,
+        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*"
+    );
+    let _ = writeln!(
+        out,
+        "COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter"
+    );
+    let _ = writeln!(out, "WORKDIR /app");
+    let _ = writeln!(
+        out,
+        "COPY laravel-wasi-host /usr/local/bin/laravel-wasi-host"
+    );
+    let _ = writeln!(out, "COPY laravel.toml /app/laravel.toml");
+    let _ = writeln!(out, "COPY {component} /app/app.wasm");
+    if let Some(assets) = &manifest.app.assets_dir {
+        let _ = writeln!(out, "COPY {assets} /app/{assets}");
+    }
+    // AWS Lambda mounts `/app` read-only and `/tmp` read-write; symlink `.laravel` so default
+    // manifest-relative SQLite/KV/storage paths resolve inside `/tmp/.laravel`.
+    let _ = writeln!(out, "RUN ln -s /tmp/.laravel /app/.laravel");
+    let _ = writeln!(out, "ENV PORT={port}");
+    let _ = writeln!(out, "ENV AWS_LWA_READINESS_CHECK_PATH=/up");
+    let _ = writeln!(out, "EXPOSE {port}");
+    let _ = writeln!(
+        out,
+        "ENTRYPOINT [\"sh\", \"-c\", \"mkdir -p /tmp/.laravel && exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${{AWS_LWA_PORT:-${{PORT:-{port}}}}} /app/app.wasm\"]"
+    );
+    out
+}
+
+/// Renders an AWS SAM `template.yaml` for deploying the Lambda Web Adapter container.
+#[must_use]
+pub fn render_lambda_sam_template(
+    manifest: &Manifest,
+    docker_context: &str,
+    dockerfile: &str,
+) -> String {
+    let app = component_id(&manifest.app.name);
+    let timeout_secs = (manifest.limits.request_timeout_ms / 1000).clamp(1, 900);
+    let mem_mb = manifest
+        .limits
+        .max_memory_mb
+        .saturating_mul(2)
+        .clamp(128, 10_240);
+    let (plain, secrets) = split_variables(manifest);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "AWSTemplateFormatVersion: '2010-09-09'");
+    let _ = writeln!(out, "Transform: AWS::Serverless-2016-10-31");
+    let _ = writeln!(
+        out,
+        "Description: {} (laravel-wasi on AWS Lambda via Lambda Web Adapter)",
+        manifest.app.name
+    );
+    let _ = writeln!(out, "Resources:");
+    let _ = writeln!(out, "  LaravelAppFunction:");
+    let _ = writeln!(out, "    Type: AWS::Serverless::Function");
+    let _ = writeln!(out, "    Properties:");
+    let _ = writeln!(out, "      FunctionName: {app}");
+    let _ = writeln!(out, "      PackageType: Image");
+    let _ = writeln!(out, "      Architectures:");
+    let _ = writeln!(out, "        - x86_64");
+    let _ = writeln!(out, "      MemorySize: {mem_mb}");
+    let _ = writeln!(out, "      Timeout: {timeout_secs}");
+    let _ = writeln!(out, "      FunctionUrlConfig:");
+    let _ = writeln!(out, "        AuthType: NONE");
+    let _ = writeln!(out, "        InvokeMode: BUFFERED");
+    if !plain.is_empty() || !secrets.is_empty() {
+        let _ = writeln!(out, "      Environment:");
+        let _ = writeln!(out, "        Variables:");
+        for (k, v) in &plain {
+            let _ = writeln!(out, "          {k}: {}", json_string(v));
+        }
+        for key in &secrets {
+            let _ = writeln!(
+                out,
+                "          # Secret `{key}`: inject via AWS Secrets Manager / SSM Parameter Store"
+            );
+        }
+    }
+    let _ = writeln!(out, "    Metadata:");
+    let _ = writeln!(out, "      Dockerfile: {dockerfile}");
+    let _ = writeln!(out, "      DockerContext: {docker_context}");
+    let _ = writeln!(out, "      DockerTag: latest");
+    let _ = writeln!(out, "Outputs:");
+    let _ = writeln!(out, "  FunctionUrl:");
+    let _ = writeln!(out, "    Description: Public HTTPS Function URL");
+    let _ = writeln!(out, "    Value: !GetAtt LaravelAppFunctionUrl.FunctionUrl");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,5 +1288,112 @@ route_prefix = "api"
         assert!(gcp.contains("memory: 512Mi"));
         assert!(gcp.contains("containerPort: 9000"));
         assert!(gcp.contains("# Secret `APP_KEY`"));
+
+        assert_eq!(
+            PackageTarget::parse("lambda").unwrap(),
+            PackageTarget::Lambda
+        );
+        assert_eq!(
+            PackageTarget::parse("aws-lambda").unwrap(),
+            PackageTarget::Lambda
+        );
+        let lambda_df = render_lambda_dockerfile(&manifest, "build/custom.wasm");
+        assert!(lambda_df.contains("public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1"));
+        assert!(lambda_df.contains("/opt/extensions/lambda-adapter"));
+        assert!(lambda_df.contains("RUN ln -s /tmp/.laravel /app/.laravel"));
+        assert!(lambda_df.contains(
+            "ENTRYPOINT [\"sh\", \"-c\", \"mkdir -p /tmp/.laravel && exec laravel-wasi-host"
+        ));
+        assert!(lambda_df.contains("ENV PORT=9000"));
+        assert!(lambda_df.contains("ENV AWS_LWA_READINESS_CHECK_PATH=/up"));
+        assert!(lambda_df.contains("COPY build/custom.wasm /app/app.wasm"));
+
+        let lambda_sam = render_lambda_sam_template(&manifest, "../..", "dist/lambda/Dockerfile");
+        assert!(lambda_sam.contains("Type: AWS::Serverless::Function"));
+        assert!(lambda_sam.contains("PackageType: Image"));
+        assert!(lambda_sam.contains("MemorySize: 512"));
+        assert!(lambda_sam.contains("Timeout: 45"));
+        assert!(lambda_sam.contains("Dockerfile: dist/lambda/Dockerfile"));
+        assert!(lambda_sam.contains("DockerContext: ../.."));
+        assert!(lambda_sam.contains("# Secret `APP_KEY`"));
+    }
+
+    #[test]
+    fn lambda_packaging_requires_opt_in_for_sqlite_databases() {
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-lambda-sqlite-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("laravel.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[app]
+name = "sqlite-lambda"
+component = "target/wasm32-wasip2/release/sqlite-lambda.wasm"
+
+[database.default]
+driver = "sqlite"
+"#,
+        )
+        .unwrap();
+
+        let out_dir = dir.join("dist").join("lambda");
+        let base_opts = PackageOptions {
+            target: PackageTarget::Lambda,
+            manifest: Some(manifest_path.clone()),
+            out_dir: Some(out_dir.clone()),
+            component_override: None,
+            force: true,
+            allow_ephemeral_sqlite: false,
+        };
+
+        let err = package_manifest(&base_opts).unwrap_err();
+        assert!(err.contains("--allow-ephemeral-sqlite"), "{err}");
+        assert!(err.contains("default"), "{err}");
+        assert!(
+            !out_dir.exists(),
+            "refused Lambda packaging should not create output directory"
+        );
+
+        let opt_in_opts = PackageOptions {
+            allow_ephemeral_sqlite: true,
+            ..base_opts
+        };
+        let written = package_manifest(&opt_in_opts).unwrap();
+        assert_eq!(written.len(), 3);
+        assert!(out_dir.join("Dockerfile").is_file());
+        assert!(out_dir.join("template.yaml").is_file());
+
+        // Switching to a durable database succeeds without `--allow-ephemeral-sqlite`.
+        fs::write(
+            &manifest_path,
+            r#"
+[app]
+name = "pg-lambda"
+component = "target/wasm32-wasip2/release/pg-lambda.wasm"
+
+[database.default]
+driver = "postgres"
+url_env = "DATABASE_URL"
+"#,
+        )
+        .unwrap();
+        let pg_out = dir.join("dist").join("lambda-pg");
+        let pg_written = package_manifest(&PackageOptions {
+            target: PackageTarget::Lambda,
+            manifest: Some(manifest_path),
+            out_dir: Some(pg_out.clone()),
+            component_override: None,
+            force: true,
+            allow_ephemeral_sqlite: false,
+        })
+        .unwrap();
+        assert_eq!(pg_written.len(), 3);
+        assert!(pg_out.join("Dockerfile").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

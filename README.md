@@ -2,7 +2,7 @@
 
 **Keep your `laravel-rust` app as-is. Run faster than native `laravel-rust`, and deploy anywhere.**
 
-`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.2.0`) paired with a high-throughput Wasmtime server (`host/server`), a manifest-driven WASI 0.2 host (`host/core`), and a single CLI (`laravel-wasi`). Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, Cloudflare Workers, Fermyon Spin, Wasmtime, or native Linux** without rewriting your application.
+`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.2.0`) paired with a high-throughput Wasmtime server (`host/server` with direct TLS 1.2/1.3 + HTTP/2 and AOT `.cwasm`), a `containerd` Wasm shim (`containerd-shim-laravel-v1`), a manifest-driven WASI 0.2 host (`host/core`), and a single CLI (`laravel-wasi`). Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, AWS Lambda, Cloudflare Workers, Fermyon Spin / SpinKube, Wasmtime, Cloud Run, Azure Functions, or native Linux** without rewriting your application.
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **Drop-in `laravel-rust` compatibility** — Same `laravel::` API, directory layout, `StartSession`, `EncryptCookies`, Inertia SSR, ORM, and migrations. Zero framework rewrite.
 - **Faster than native `laravel-rust`** — `laravel-wasi` beats native `laravel-rust` v0.2.0 on **all 7/7 benchmarked endpoints** (up to **1.27×** on API routes, **1.14×** on full session + encrypted-cookie HTML routes, and **10.08×** on static assets) with lower p99 latency across the board.
-- **Deploy anywhere from one codebase** — Target **Cloudflare Workers** (D1 / KV / R2), **Fermyon Spin**, **Wasmtime**, **EC2 / bare-metal Linux**, **Kubernetes**, **Cloud Run**, **Azure Functions**, or a plain native binary from a single repo.
+- **Deploy anywhere from one codebase** — Target **EC2 / bare-metal Linux**, **Kubernetes** (distroless AOT `.cwasm` or `FROM scratch` Wasm OCI via `containerd-shim-laravel-v1`), **AWS Lambda** (Lambda Web Adapter), **Cloudflare Workers** (D1 / KV / R2), **Fermyon Spin / SpinKube**, **Wasmtime**, **Google Cloud Run**, **Azure Functions**, or a plain native binary from a single repo.
 - **Sandboxed by default** — WebAssembly linear-memory isolation, manifest-enforced memory/timeout limits, and explicit outbound-host allow-lists.
 
 ---
@@ -42,15 +42,18 @@ See [docs/benchmarks.md](docs/benchmarks.md) and [`benchmarks/compare/`](benchma
 
 Write one `laravel-rust` codebase and pick the deployment target at build/package time:
 
-| Target | Artifact / Runtime | Command | Status |
+| Target | Artifact / Runtime | Command / Manifest | Status |
 |---|---|---|---|
-| **EC2 / Bare-Metal Linux** | `laravel-wasi-server` or `laravel-wasi-host` (`systemd` unit) or native binary | `laravel-wasi package ec2` | Supported |
-| **Kubernetes** | OCI container running `laravel-wasi-host` / `laravel-wasi-server` (AOT `.cwasm` & `containerd` shim planned) | `laravel-wasi package oci` | Supported |
+| **EC2 / Bare-Metal Linux** | `laravel-wasi-server` (direct TLS 1.2/1.3 + HTTP/2, AOT `.cwasm`) or `laravel-wasi-host` (`systemd` unit) | `laravel-wasi package ec2` | Supported |
+| **Kubernetes (Distroless AOT)** | Distroless container running `laravel-wasi-server` + precompiled `.cwasm`, `/readyz` + `/metrics`, graceful drain | `laravel-wasi package oci` / [`deploy/k8s/`](deploy/k8s/) | Supported |
+| **Kubernetes (`FROM scratch` Wasm OCI)** | `containerd-shim-laravel-v1` (`io.containerd.laravel.v1`) + node-side AOT content-store cache, zero Linux rootfs | [`deploy/k8s/shim/`](deploy/k8s/shim/) | Supported |
+| **AWS Lambda** | Container image with **AWS Lambda Web Adapter** wrapping `laravel-wasi-host` or AOT `laravel-wasi-server` (CI smoke-tested) | `laravel-wasi package lambda` / [`deploy/lambda/`](deploy/lambda/) | Supported |
 | **Wasmtime** | Standard `wasm32-wasip2` component (`wasmtime serve`, `laravel-wasi-host`, `laravel-wasi-server`) | `laravel-wasi build --target wasi --release` | Supported |
-| **Fermyon Spin** | Same `wasm32-wasip2` component + `spin.toml` | `laravel-wasi package spin` | Supported |
-| **Cloudflare Workers** | `wasm32-unknown-unknown` bundle (`workerd`, D1, KV, R2, Cron/Queues) | `laravel-wasi package workers` | Supported |
-| **Cloud Run & Azure Functions** | Container / custom handler wrapping `laravel-wasi-host` | `laravel-wasi package gcp` / `azure` | Supported |
-| **Wasmer / WASIX** | WASIX backend (planned in optimization roadmap) | — | Planned |
+| **Fermyon Spin / SpinKube** | Same `wasm32-wasip2` component + `spin.toml` (WASIp2 & Spin 4 / WASIp3) | `laravel-wasi package spin` | Supported |
+| **Cloudflare Workers** | `wasm32-unknown-unknown` bundle (`workerd`, D1, KV, R2, Cron/Queues, incremental streaming) | `laravel-wasi package workers` | Supported |
+| **Google Cloud Run** | Container + Knative `service.yaml` wrapping `laravel-wasi-host` (CI smoke-tested) | `laravel-wasi package gcp` | Supported |
+| **Azure Functions** | Custom Handler (`host.json` + `http/function.json`) wrapping `laravel-wasi-host` (CI smoke-tested) | `laravel-wasi package azure` | Supported |
+| **Wasmer / WASIX** | Blocked upstream (`wasix-org/rust` MSRV < 1.99, `getrandom`, `tokio::net`); see [assessment](docs/wasmer-wasix.md) | — | Blocked upstream |
 
 See [docs/targets.md](docs/targets.md) for per-target capabilities (SQLite/D1, Postgres over WASI sockets, KV, R2/S3, queues, and scheduler).
 
@@ -110,7 +113,10 @@ laravel-wasi package spin      # -> dist/spin/spin.toml (deploy with `spin up` /
 laravel-wasi package workers   # -> dist/workers/wrangler.toml + migrations/ (deploy with `npx wrangler deploy`)
 
 # Kubernetes / Docker / OCI
-laravel-wasi package oci       # -> dist/oci/Dockerfile + .dockerignore
+laravel-wasi package oci       # -> dist/oci/Dockerfile + .dockerignore (or deploy/k8s/ & deploy/k8s/shim/)
+
+# AWS Lambda (Lambda Web Adapter + SAM template)
+laravel-wasi package lambda    # -> dist/lambda/Dockerfile + .dockerignore + template.yaml (or deploy/lambda/)
 
 # AWS EC2 / Linux server (systemd)
 laravel-wasi package ec2       # -> dist/ec2/<app>.service + <app>.env.example

@@ -126,7 +126,9 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
         proc.wait(timeout=5)
 
 
-def run_cli_package(cli_bin: Path, target: str, out_dir: Path) -> None:
+def run_cli_package(
+    cli_bin: Path, target: str, out_dir: Path, extra_args: list[str] | None = None
+) -> None:
     cmd = [
         str(cli_bin),
         "package",
@@ -137,6 +139,8 @@ def run_cli_package(cli_bin: Path, target: str, out_dir: Path) -> None:
         str(out_dir),
         "--force",
     ]
+    if extra_args:
+        cmd.extend(extra_args)
     res = subprocess.run(cmd, cwd=STARTER, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"`laravel-wasi package {target}` failed:\n{res.stdout}\n{res.stderr}")
@@ -299,11 +303,42 @@ def smoke_cloudrun(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
 
 
 def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
-    out = tmp / "oci"
-    run_cli_package(cli_bin, "oci", out)
+    out = tmp / "lambda"
+    # Starter uses SQLite; packaging for Lambda without the explicit opt-in must be refused.
+    refused = subprocess.run(
+        [
+            str(cli_bin),
+            "package",
+            "lambda",
+            "--manifest",
+            str(STARTER / "laravel.toml"),
+            "--out",
+            str(out),
+            "--force",
+        ],
+        cwd=STARTER,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if refused.returncode == 0 or "--allow-ephemeral-sqlite" not in refused.stderr:
+        raise RuntimeError(
+            "expected `laravel-wasi package lambda` to refuse SQLite without --allow-ephemeral-sqlite"
+        )
+    run_cli_package(cli_bin, "lambda", out, extra_args=["--allow-ephemeral-sqlite"])
     dockerfile = (out / "Dockerfile").read_text(encoding="utf-8")
-    if "laravel-wasi-host" not in dockerfile or "EXPOSE 8080" not in dockerfile:
-        raise RuntimeError("generated OCI package missing laravel-wasi-host or EXPOSE 8080")
+    template = (out / "template.yaml").read_text(encoding="utf-8")
+    if (
+        "aws-lambda-adapter" not in dockerfile
+        or "AWS_LWA_READINESS_CHECK_PATH=/up" not in dockerfile
+        or "laravel-wasi-host" not in dockerfile
+        or "EXPOSE 8080" not in dockerfile
+    ):
+        raise RuntimeError(
+            "generated Lambda Dockerfile missing aws-lambda-adapter, /up readiness check, or laravel-wasi-host"
+        )
+    if "AWS::Serverless::Function" not in template or "PackageType: Image" not in template:
+        raise RuntimeError("generated Lambda template.yaml missing Serverless Function image config")
 
     staged_manifest = out / "laravel.toml"
     shutil.copy2(STARTER / "laravel.toml", staged_manifest)
@@ -333,7 +368,7 @@ def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         wait_ready(f"{base}/up", timeout=30.0, proc=proc)
         run_migrate(base)
         exercise_starter(base)
-        return "packaged OCI Dockerfile + host Lambda Web Adapter /up contract verified"
+        return "packaged Lambda Web Adapter Dockerfile + SAM template.yaml + host /up contract verified"
     finally:
         stop_proc(proc)
 

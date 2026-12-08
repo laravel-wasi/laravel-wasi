@@ -56,7 +56,7 @@ python3 scripts/generate-support-matrix.py --input target/conformance-matrix.jso
 | `spin` | PASS | packaged spin.toml served starter on spin up |
 | `workerd` | PASS | packaged wrangler.toml + D1 migrations served starter on workerd |
 | `cloudrun` | PASS | packaged GCP Dockerfile + service.yaml verified host $PORT contract |
-| `lambda` | PASS | packaged OCI Dockerfile + host Lambda Web Adapter /up contract verified |
+| `lambda` | PASS | packaged Lambda Web Adapter Dockerfile + SAM template.yaml + host /up contract verified |
 | `azure` | PASS | packaged Azure host.json (%FUNCTIONS_CUSTOMHANDLER_PORT%) + function.json host contract verified |
 
 See [Targets & Per-Target Limits](targets.md) for runtime caveats and [Benchmarks & Budgets](benchmarks.md) for latency and binary-size gates.

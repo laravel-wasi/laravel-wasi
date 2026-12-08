@@ -329,7 +329,7 @@ async fn help_and_version_succeed() {
 }
 
 #[tokio::test]
-async fn package_generates_all_six_targets_and_guards_overwrites() {
+async fn package_generates_all_seven_targets_and_guards_overwrites() {
     let dir = temp_dir("package-all");
     let manifest_path = dir.join("laravel.toml");
     fs::write(
@@ -370,7 +370,7 @@ APP_KEY = { env = "APP_KEY", secret = true }
     .unwrap();
 
     let manifest_arg = manifest_path.to_string_lossy().into_owned();
-    for target in ["spin", "workers", "oci", "ec2", "azure", "gcp"] {
+    for target in ["spin", "workers", "oci", "ec2", "lambda", "azure", "gcp"] {
         let out = dir.join("out").join(target);
         let code = laravel_wasi_cli::run(&[
             "package".into(),
@@ -405,6 +405,15 @@ APP_KEY = { env = "APP_KEY", secret = true }
     assert!(dir.join("out/oci/.dockerignore").is_file());
     assert!(dir.join("out/ec2/packaged-app.service").is_file());
     assert!(dir.join("out/ec2/packaged-app.env.example").is_file());
+    assert!(dir.join("out/lambda/Dockerfile").is_file());
+    assert!(dir.join("out/lambda/.dockerignore").is_file());
+    assert!(dir.join("out/lambda/template.yaml").is_file());
+    let lambda_sam = fs::read_to_string(dir.join("out/lambda/template.yaml")).unwrap();
+    assert!(
+        lambda_sam.contains("DockerContext: ../..")
+            && lambda_sam.contains("Dockerfile: out/lambda/Dockerfile"),
+        "unexpected lambda template.yaml:\n{lambda_sam}"
+    );
     assert!(dir.join("out/azure/host.json").is_file());
     assert!(dir.join("out/azure/http/function.json").is_file());
     assert!(dir.join("out/gcp/Dockerfile").is_file());
