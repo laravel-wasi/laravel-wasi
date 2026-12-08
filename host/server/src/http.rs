@@ -11,7 +11,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
 use crate::assets::AssetStore;
-use crate::k8s::{AccessLogger, RuntimeState, extract_traceparent, format_json_access_log};
+use crate::compress;
+use crate::k8s::{
+    AccessLogger, RequestProtocol, RuntimeState, extract_traceparent, format_json_access_log,
+};
 use crate::pool::{DispatchError, WorkerPool};
 use crate::tenant::extract_host;
 
@@ -40,6 +43,8 @@ pub(crate) struct HttpTimeouts {
     pub(crate) read: Duration,
     pub(crate) idle: Duration,
     pub(crate) max_body_bytes: usize,
+    pub(crate) compress: bool,
+    pub(crate) alt_svc_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,10 +739,15 @@ async fn handle_conn_io<S: ConnStream>(
             _ => b"UNKNOWN",
         };
         let target = &read_buf[path_range.clone()];
+        let protocol = if stream.is_tls() {
+            RequestProtocol::Https1
+        } else {
+            RequestProtocol::Http1
+        };
         let record_and_log = |status: u16, tenant: Option<&str>| {
             if observe {
                 let elapsed = req_start.map(|s| s.elapsed());
-                state.record_completed(status, elapsed);
+                state.record_completed_protocol(status, elapsed, protocol);
                 if let Some(logger) = access_log.as_ref() {
                     let tp = extract_traceparent(&read_buf[..header_len]);
                     logger.try_log(format_json_access_log(
@@ -767,7 +777,10 @@ async fn handle_conn_io<S: ConnStream>(
                         return;
                     }
                 };
-                if let Some(slot) = tenants.get(&host) {
+                if let Some(slot) = tenants
+                    .get(&host)
+                    .or_else(|| host.strip_suffix('.').and_then(|h| tenants.get(h)))
+                {
                     (&slot.pool, &slot.assets, Some(host))
                 } else if let Some(slot) = default.as_ref() {
                     (&slot.pool, &slot.assets, Some(host))
@@ -794,15 +807,48 @@ async fn handle_conn_io<S: ConnStream>(
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(200);
                 }
-                if !write_all_with_timeout(
-                    &mut stream,
-                    slice,
-                    timeouts.read,
-                    &mut timer,
-                    &mut sleep_deadline_ms,
-                )
-                .await
+                let ok = if stream.is_tls()
+                    && let Some(port) = timeouts.alt_svc_port
+                    && let Some(sep) = slice.windows(4).position(|w| w == b"\r\n\r\n")
                 {
+                    // Stream the static header block + injected Alt-Svc + shared RAM body slice
+                    // without copying the file body into the per-connection `write_buf`.
+                    let alt = format!("\r\nalt-svc: h3=\":{port}\"; ma=86400\r\n\r\n");
+                    write_all_with_timeout(
+                        &mut stream,
+                        &slice[..sep],
+                        timeouts.read,
+                        &mut timer,
+                        &mut sleep_deadline_ms,
+                    )
+                    .await
+                        && write_all_with_timeout(
+                            &mut stream,
+                            alt.as_bytes(),
+                            timeouts.read,
+                            &mut timer,
+                            &mut sleep_deadline_ms,
+                        )
+                        .await
+                        && write_all_with_timeout(
+                            &mut stream,
+                            &slice[sep + 4..],
+                            timeouts.read,
+                            &mut timer,
+                            &mut sleep_deadline_ms,
+                        )
+                        .await
+                } else {
+                    write_all_with_timeout(
+                        &mut stream,
+                        slice,
+                        timeouts.read,
+                        &mut timer,
+                        &mut sleep_deadline_ms,
+                    )
+                    .await
+                };
+                if !ok {
                     return;
                 }
                 true
@@ -843,6 +889,20 @@ async fn handle_conn_io<S: ConnStream>(
             match dispatch_res {
                 Ok(status) => {
                     response_status = status;
+                    if timeouts.compress
+                        && let Some(enc) = compress::maybe_compress_http1_buffer(
+                            method_bytes,
+                            &read_buf[..header_len],
+                            &mut write_buf,
+                        )
+                    {
+                        state.record_compressed(enc);
+                    }
+                    if stream.is_tls()
+                        && let Some(port) = timeouts.alt_svc_port
+                    {
+                        inject_http1_alt_svc(&mut write_buf, port);
+                    }
                     if !write_all_with_timeout(
                         &mut stream,
                         &write_buf,
@@ -897,6 +957,15 @@ async fn handle_conn_io<S: ConnStream>(
         {
             read_buf.shrink_to(READ_BUF_RETAIN_CAP);
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn inject_http1_alt_svc(buf: &mut Vec<u8>, port: u16) {
+    if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let hdr = format!("\r\nalt-svc: h3=\":{port}\"; ma=86400");
+        buf.splice(sep..sep, hdr.bytes());
     }
 }
 

@@ -938,7 +938,7 @@ fn matches_epoch_path_list(epoch_paths: &[String], target: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1026,6 +1026,56 @@ mod tests {
         drop(engines);
         let _ = std::fs::remove_file(&wasm_path);
         let _ = std::fs::remove_file(&path);
+    }
+
+    pub(crate) fn minimal_test_mailbox_wasm() -> Vec<u8> {
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(&2u32.to_le_bytes()); // version = 2
+        hdr[12..16].copy_from_slice(&4096u32.to_le_bytes()); // target_cap
+        hdr[20..24].copy_from_slice(&256u32.to_le_bytes()); // req_headers_cap
+        hdr[28..32].copy_from_slice(&256u32.to_le_bytes()); // req_body_cap
+        hdr[52..56].copy_from_slice(&FLAG_TLS_SCHEME.to_le_bytes()); // flags
+
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(b"\0asm\x01\0\0\0");
+        wasm.extend_from_slice(&[1, 5, 1, 0x60, 0, 1, 0x7f]);
+        wasm.extend_from_slice(&[3, 3, 2, 0, 0]);
+        wasm.extend_from_slice(&[5, 3, 1, 0, 1]);
+        let mut exp = Vec::new();
+        exp.push(3);
+        for (name, kind, idx) in [
+            ("memory", 2u8, 0u8),
+            ("laravel_mailbox_ptr", 0u8, 0u8),
+            ("laravel_mailbox_handle", 0u8, 1u8),
+        ] {
+            exp.push(name.len() as u8);
+            exp.extend_from_slice(name.as_bytes());
+            exp.push(kind);
+            exp.push(idx);
+        }
+        wasm.push(7);
+        wasm.push(exp.len() as u8);
+        wasm.extend_from_slice(&exp);
+        let f0: &[u8] = &[0, 0x41, 0x00, 0x0b];
+        let f1: &[u8] = &[0, 0x41, 32, 0x41, 0xc8, 0x01, 0x36, 2, 0, 0x41, 0, 0x0b];
+        let code_payload_len = 1 + (1 + f0.len()) + (1 + f1.len());
+        wasm.push(10);
+        wasm.push(code_payload_len as u8);
+        wasm.push(2);
+        wasm.push(f0.len() as u8);
+        wasm.extend_from_slice(f0);
+        wasm.push(f1.len() as u8);
+        wasm.extend_from_slice(f1);
+        let mut data_sec = Vec::new();
+        data_sec.push(1);
+        data_sec.push(0);
+        data_sec.extend_from_slice(&[0x41, 0, 0x0b]);
+        data_sec.push(hdr.len() as u8);
+        data_sec.extend_from_slice(&hdr);
+        wasm.push(11);
+        wasm.push(data_sec.len() as u8);
+        wasm.extend_from_slice(&data_sec);
+        wasm
     }
 
     #[test]

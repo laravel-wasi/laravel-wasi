@@ -27,8 +27,9 @@ use tokio::sync::Notify;
 use tokio_rustls::server::TlsStream;
 
 use crate::assets::AssetStore;
+use crate::compress;
 use crate::http::{HttpTimeouts, WorkerRouter};
-use crate::k8s::{AccessLogger, RuntimeState, format_json_access_log};
+use crate::k8s::{AccessLogger, RequestProtocol, RuntimeState, format_json_access_log};
 use crate::pool::{DispatchError, WorkerPool};
 use crate::tenant::normalize_host;
 
@@ -344,7 +345,10 @@ async fn serve_stream(
                 );
                 return;
             };
-            if let Some(slot) = tenants.get(&norm_host) {
+            if let Some(slot) = tenants
+                .get(&norm_host)
+                .or_else(|| norm_host.strip_suffix('.').and_then(|h| tenants.get(h)))
+            {
                 (&slot.pool, &slot.assets, Some(norm_host))
             } else if let Some(slot) = default.as_ref() {
                 (&slot.pool, &slot.assets, Some(norm_host))
@@ -376,7 +380,15 @@ async fn serve_stream(
             .iter()
             .map(|(k, v)| (k.as_bytes(), v.as_slice()));
         let raw_h1 = asset.select_response(is_head, header_iter);
-        let status = match send_http1_as_h2(&mut respond, raw_h1, is_head, write_timeout).await {
+        let status = match send_http1_as_h2(
+            &mut respond,
+            raw_h1,
+            is_head,
+            timeouts.alt_svc_port,
+            write_timeout,
+        )
+        .await
+        {
             Ok(s) => s,
             Err(_) => return,
         };
@@ -437,14 +449,27 @@ async fn serve_stream(
     };
 
     match dispatch_res {
-        Ok(raw) => {
+        Ok(mut raw) => {
             let status = raw.status;
+            if timeouts.compress {
+                let accepted = compress::negotiate_header_map(&parts.headers);
+                if let Some(enc) = compress::maybe_compress_raw_headers(
+                    method_str.as_bytes(),
+                    accepted,
+                    raw.status,
+                    &mut raw.headers_raw,
+                    &mut raw.body,
+                ) {
+                    state.record_compressed(enc);
+                }
+            }
             if send_buffered_h2(
                 &mut respond,
                 raw.status,
                 &raw.headers_raw,
                 raw.body,
                 is_head,
+                timeouts.alt_svc_port,
                 write_timeout,
             )
             .await
@@ -500,11 +525,38 @@ fn record_and_log(
     traceparent: Option<&str>,
     tenant: Option<&str>,
 ) {
+    record_and_log_protocol(
+        observe,
+        state,
+        access_log,
+        req_start,
+        method,
+        target,
+        status,
+        traceparent,
+        tenant,
+        RequestProtocol::H2,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_and_log_protocol(
+    observe: bool,
+    state: &RuntimeState,
+    access_log: Option<&AccessLogger>,
+    req_start: Option<Instant>,
+    method: &[u8],
+    target: &[u8],
+    status: u16,
+    traceparent: Option<&str>,
+    tenant: Option<&str>,
+    protocol: RequestProtocol,
+) {
     if !observe {
         return;
     }
     let elapsed = req_start.map(|s| s.elapsed());
-    state.record_completed(status, elapsed);
+    state.record_completed_protocol(status, elapsed, protocol);
     if let Some(logger) = access_log {
         logger.try_log(format_json_access_log(
             method,
@@ -517,11 +569,12 @@ fn record_and_log(
     }
 }
 
-struct ConvertedHeaders {
-    headers: Vec<(String, Vec<u8>)>,
-    host: Option<String>,
-    traceparent: Option<String>,
-    expect_continue: bool,
+pub(crate) struct ConvertedHeaders {
+    pub(crate) headers: Vec<(String, Vec<u8>)>,
+    pub(crate) host: Option<String>,
+    pub(crate) traceparent: Option<String>,
+    pub(crate) expect_continue: bool,
+    pub(crate) content_length: Option<usize>,
 }
 
 /// Constructs an authenticated `https://<authority><path>` guest target for direct TLS requests
@@ -554,7 +607,7 @@ pub(crate) fn build_https_guest_target<'a>(
     target
 }
 
-fn convert_headers(
+pub(crate) fn convert_headers(
     parts: &http::request::Parts,
     max_body: usize,
 ) -> std::result::Result<ConvertedHeaders, u16> {
@@ -657,6 +710,7 @@ fn convert_headers(
         host: resolved_host,
         traceparent,
         expect_continue,
+        content_length,
     })
 }
 
@@ -699,6 +753,7 @@ async fn send_buffered_h2(
     headers_raw: &[u8],
     body: Bytes,
     is_head: bool,
+    alt_svc_port: Option<u16>,
     write_timeout: Duration,
 ) -> std::io::Result<()> {
     let no_body = is_head || status == 204 || status == 304 || (100..200).contains(&status);
@@ -707,7 +762,7 @@ async fn send_buffered_h2(
     } else {
         u64::try_from(body.len()).ok()
     };
-    let response = build_response(status, headers_raw, extra_len)?;
+    let response = build_response(status, headers_raw, extra_len, alt_svc_port)?;
     let end_of_stream = no_body || body.is_empty();
     let mut stream = respond
         .send_response(response, end_of_stream)
@@ -722,10 +777,11 @@ async fn send_http1_as_h2(
     respond: &mut SendResponse<Bytes>,
     raw: &[u8],
     is_head: bool,
+    alt_svc_port: Option<u16>,
     write_timeout: Duration,
 ) -> std::io::Result<u16> {
     let (status, headers_raw, body) = parse_http1_response(raw)?;
-    let response = build_response(status, headers_raw, None)?;
+    let response = build_response(status, headers_raw, None, alt_svc_port)?;
     let no_body = is_head || status == 204 || status == 304 || (100..200).contains(&status);
     let end_of_stream = no_body || body.is_empty();
     let mut stream = respond
@@ -743,14 +799,23 @@ async fn send_simple_h2(
     is_head: bool,
     write_timeout: Duration,
 ) {
-    let _ = send_buffered_h2(respond, status, b"", Bytes::new(), is_head, write_timeout).await;
+    let _ = send_buffered_h2(
+        respond,
+        status,
+        b"",
+        Bytes::new(),
+        is_head,
+        None,
+        write_timeout,
+    )
+    .await;
 }
 
 fn h2_to_io(error: h2::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, error)
 }
 
-fn parse_http1_response(raw: &[u8]) -> std::io::Result<(u16, &[u8], &[u8])> {
+pub(crate) fn parse_http1_response(raw: &[u8]) -> std::io::Result<(u16, &[u8], &[u8])> {
     let head_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -801,10 +866,11 @@ fn is_h2_forbidden_response_header(name: &[u8], value: &[u8]) -> bool {
         || (name.eq_ignore_ascii_case(b"te") && !value.eq_ignore_ascii_case(b"trailers"))
 }
 
-fn build_response(
+pub(crate) fn build_response(
     status: u16,
     headers_raw: &[u8],
     extra_content_length: Option<u64>,
+    alt_svc_port: Option<u16>,
 ) -> std::io::Result<Response<()>> {
     let status_code = StatusCode::from_u16(status).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP status code")
@@ -846,6 +912,11 @@ fn build_response(
             && let Ok(value) = HeaderValue::from_str(&len.to_string())
         {
             headers.insert(http::header::CONTENT_LENGTH, value);
+        }
+        if let Some(port) = alt_svc_port
+            && let Ok(value) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
+        {
+            headers.append(HeaderName::from_static("alt-svc"), value);
         }
     }
     builder
@@ -1009,27 +1080,37 @@ mod tests {
             200,
             b"content-type: text/html\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\nset-cookie: a=1\r\nset-cookie: b=2\r\n",
             Some(42),
+            Some(8443),
         )
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get("connection").is_none());
         assert!(resp.headers().get("transfer-encoding").is_none());
         assert_eq!(resp.headers().get("content-length").unwrap(), "42");
+        assert_eq!(
+            resp.headers().get("alt-svc").unwrap(),
+            "h3=\":8443\"; ma=86400"
+        );
         assert_eq!(resp.headers().get_all("set-cookie").iter().count(), 2);
     }
 
     #[test]
     fn omits_content_length_on_204_and_preserves_optional_304_length() {
-        let resp_204 = build_response(204, b"content-length: 0\r\n", Some(0)).unwrap();
+        let resp_204 = build_response(204, b"content-length: 0\r\n", Some(0), None).unwrap();
         assert_eq!(resp_204.status(), StatusCode::NO_CONTENT);
         assert!(resp_204.headers().get("content-length").is_none());
 
-        let resp_304_empty = build_response(304, b"etag: \"abc\"\r\n", None).unwrap();
+        let resp_304_empty = build_response(304, b"etag: \"abc\"\r\n", None, None).unwrap();
         assert_eq!(resp_304_empty.status(), StatusCode::NOT_MODIFIED);
         assert!(resp_304_empty.headers().get("content-length").is_none());
 
-        let resp_304_rep =
-            build_response(304, b"etag: \"abc\"\r\ncontent-length: 1234\r\n", None).unwrap();
+        let resp_304_rep = build_response(
+            304,
+            b"etag: \"abc\"\r\ncontent-length: 1234\r\n",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             resp_304_rep.headers().get("content-length").unwrap(),
             "1234"
@@ -1104,6 +1185,7 @@ mod tests {
                     b"content-type: text/plain\r\n",
                     Bytes::from_static(b"ok"),
                     false,
+                    None,
                     Duration::from_secs(2),
                 )
                 .await
