@@ -82,6 +82,18 @@ pub struct ServerConfig {
     pub tls_cert: Option<PathBuf>,
     /// Optional PEM private key for direct TLS 1.2/1.3 + HTTP/2 (`--tls-key`).
     pub tls_key: Option<PathBuf>,
+    /// Optional interval in seconds to poll TLS cert/key files for atomic hot-reload
+    /// (`--tls-reload-secs` / `LARAVEL_WASI_TLS_RELOAD_SECS`). `SIGHUP` also triggers immediate
+    /// reload on Unix whenever TLS is enabled.
+    pub tls_reload_secs: Option<u64>,
+    /// Opt-in dynamic `br`/`gzip` compression for buffered responses >= 1 KiB
+    /// (`--compress` / `LARAVEL_WASI_COMPRESS`).
+    pub compress: bool,
+    /// Opt-in HTTP/3 over QUIC transport (`--http3` / `LARAVEL_WASI_HTTP3`; requires TLS).
+    pub http3: bool,
+    /// Optional public UDP port advertised in `Alt-Svc: h3=":<port>"` when `--http3` is enabled
+    /// (`--http3-alt-svc-port` / `LARAVEL_WASI_HTTP3_ALT_SVC_PORT`; defaults to `listen.port()`).
+    pub http3_alt_svc_port: Option<u16>,
 }
 
 impl ServerConfig {
@@ -205,6 +217,22 @@ impl ServerConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let mut tenants: Vec<TenantConfig> = Vec::new();
+        if let Some(raw_tenants) = get_env("LARAVEL_WASI_TENANTS") {
+            for spec in raw_tenants
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let tenant = parse_tenant_spec(spec)?;
+                if tenants.iter().any(|existing| existing.host == tenant.host) {
+                    bail!(
+                        "duplicate tenant host `{}` in LARAVEL_WASI_TENANTS",
+                        tenant.host
+                    );
+                }
+                tenants.push(tenant);
+            }
+        }
         let mut precompile: Option<PathBuf> = None;
         let mut target: Option<String> = None;
         let mut tls_cert: Option<PathBuf> = get_env("LARAVEL_WASI_TLS_CERT")
@@ -213,6 +241,11 @@ impl ServerConfig {
         let mut tls_key: Option<PathBuf> = get_env("LARAVEL_WASI_TLS_KEY")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let mut tls_reload_secs: Option<u64> = env_parse(&get_env, "LARAVEL_WASI_TLS_RELOAD_SECS")?;
+        let mut compress: bool = env_bool(&get_env, "LARAVEL_WASI_COMPRESS")?;
+        let mut http3: bool = env_bool(&get_env, "LARAVEL_WASI_HTTP3")?;
+        let mut http3_alt_svc_port: Option<u16> =
+            env_parse(&get_env, "LARAVEL_WASI_HTTP3_ALT_SVC_PORT")?;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -322,6 +355,15 @@ impl ServerConfig {
                 "--tls-key" => {
                     tls_key = Some(PathBuf::from(iter.next().context("--tls-key")?));
                 }
+                "--tls-reload-secs" => {
+                    tls_reload_secs = Some(iter.next().context("--tls-reload-secs")?.parse()?);
+                }
+                "--compress" => compress = true,
+                "--http3" => http3 = true,
+                "--http3-alt-svc-port" => {
+                    http3_alt_svc_port =
+                        Some(iter.next().context("--http3-alt-svc-port")?.parse()?);
+                }
                 other if !other.starts_with('-') => {
                     module_path = Some(PathBuf::from(other));
                 }
@@ -350,6 +392,28 @@ impl ServerConfig {
         }
         if tls_cert.is_some() != tls_key.is_some() {
             bail!("--tls-cert and --tls-key must both be specified");
+        }
+        let has_tls = tls_cert.is_some() || tenants.iter().any(|t| t.tls_cert.is_some());
+        if let Some(secs) = tls_reload_secs {
+            if secs == 0 {
+                bail!("--tls-reload-secs must be >= 1");
+            }
+            if !has_tls {
+                bail!(
+                    "--tls-reload-secs requires TLS (--tls-cert/--tls-key or per-tenant cert/key)"
+                );
+            }
+        }
+        if http3 && !has_tls {
+            bail!("--http3 requires TLS (--tls-cert/--tls-key or per-tenant cert/key)");
+        }
+        if let Some(port) = http3_alt_svc_port {
+            if port == 0 {
+                bail!("--http3-alt-svc-port must be >= 1");
+            }
+            if !http3 {
+                bail!("--http3-alt-svc-port requires --http3");
+            }
         }
         if !allow_missing_module && module_path.is_none() && tenants.is_empty() {
             bail!("usage: laravel-wasi-server [options] <module.wasm|.cwasm> (or --tenant ...)");
@@ -387,7 +451,20 @@ impl ServerConfig {
             target,
             tls_cert,
             tls_key,
+            tls_reload_secs,
+            compress,
+            http3,
+            http3_alt_svc_port,
         })
+    }
+}
+
+fn env_bool(get_env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<bool> {
+    match get_env(name) {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0" => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
+        Some(v) => bail!("invalid {name}=`{v}` (expected `true`/`false` or `1`/`0`)"),
     }
 }
 
@@ -549,5 +626,53 @@ mod tests {
         assert!(cfg.envs.contains(&("APP_ENV".into(), "production".into())));
         assert!(cfg.envs.contains(&("APP_DEBUG".into(), "false".into())));
         assert!(!cfg.envs.iter().any(|(k, _)| k.starts_with("LARAVEL_WASI_")));
+    }
+
+    #[test]
+    fn parses_tenants_env_compress_tls_reload_and_http3_options() {
+        let envs = vec![
+            "LARAVEL_WASI_TENANTS=a.example.com=/srv/a.wasm,cert=/tls/a.pem,key=/tls/a.key,max-memory-mib=64; b.example.com=/srv/b.wasm,instances=8".into(),
+            "LARAVEL_WASI_COMPRESS=true".into(),
+            "LARAVEL_WASI_TLS_RELOAD_SECS=30".into(),
+            "LARAVEL_WASI_HTTP3=true".into(),
+            "LARAVEL_WASI_HTTP3_ALT_SVC_PORT=443".into(),
+        ];
+        let cfg = ServerConfig::from_env_and_args(&envs, std::iter::empty::<String>(), false)
+            .expect("multi-tenant + compress + tls reload + http3 parses");
+        assert_eq!(cfg.tenants.len(), 2);
+        assert_eq!(cfg.tenants[0].host, "a.example.com");
+        assert_eq!(cfg.tenants[0].tls_cert, Some(PathBuf::from("/tls/a.pem")));
+        assert_eq!(cfg.tenants[0].tls_key, Some(PathBuf::from("/tls/a.key")));
+        assert_eq!(cfg.tenants[1].host, "b.example.com");
+        assert_eq!(cfg.tenants[1].instances_per_thread, Some(8));
+        assert!(cfg.compress);
+        assert_eq!(cfg.tls_reload_secs, Some(30));
+        assert!(cfg.http3);
+        assert_eq!(cfg.http3_alt_svc_port, Some(443));
+
+        // --http3 without TLS must fail.
+        assert!(ServerConfig::from_args(["--http3".into(), "app.wasm".into()]).is_err());
+        // --http3-alt-svc-port without --http3 must fail.
+        assert!(
+            ServerConfig::from_args([
+                "--http3-alt-svc-port".into(),
+                "443".into(),
+                "app.wasm".into()
+            ])
+            .is_err()
+        );
+        // --tls-reload-secs without TLS must fail.
+        assert!(
+            ServerConfig::from_args(["--tls-reload-secs".into(), "10".into(), "app.wasm".into()])
+                .is_err()
+        );
+        // Half-configured per-tenant cert without key must fail.
+        assert!(
+            ServerConfig::from_args([
+                "--tenant".into(),
+                "a.example.com=/srv/a.wasm,cert=/tls/a.pem".into(),
+            ])
+            .is_err()
+        );
     }
 }

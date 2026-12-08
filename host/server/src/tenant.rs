@@ -20,6 +20,10 @@ pub struct TenantConfig {
     pub max_memory_mib: Option<usize>,
     /// Optional per-tenant override for max concurrent instances per worker thread.
     pub instances_per_thread: Option<usize>,
+    /// Optional per-tenant PEM certificate chain for TLS SNI (`cert=<path>`).
+    pub tls_cert: Option<PathBuf>,
+    /// Optional per-tenant PEM private key for TLS SNI (`key=<path>`).
+    pub tls_key: Option<PathBuf>,
 }
 
 /// Errors returned when validating an incoming HTTP/1.1 `Host` header in multi-tenant mode.
@@ -34,7 +38,7 @@ pub(crate) enum HostError {
 }
 
 /// Parses one `--tenant` spec:
-/// `<host>=<module>[,assets=<prefix>=<dir>][,max-memory-mib=<N>][,instances=<N>]`.
+/// `<host>=<module>[,assets=<prefix>=<dir>][,max-memory-mib=<N>][,instances=<N>][,cert=<path>,key=<path>]`.
 pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
     let mut parts = raw.split(',');
     let first = parts
@@ -56,6 +60,8 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
         assets: Vec::new(),
         max_memory_mib: None,
         instances_per_thread: None,
+        tls_cert: None,
+        tls_key: None,
     };
     for opt in parts {
         let opt = opt.trim();
@@ -102,8 +108,28 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
                 }
                 config.instances_per_thread = Some(n);
             }
+            "cert" | "tls-cert" => {
+                let path = val.trim();
+                if path.is_empty() {
+                    bail!("tenant cert path must not be empty");
+                }
+                config.tls_cert = Some(PathBuf::from(path));
+            }
+            "key" | "tls-key" => {
+                let path = val.trim();
+                if path.is_empty() {
+                    bail!("tenant key path must not be empty");
+                }
+                config.tls_key = Some(PathBuf::from(path));
+            }
             other => bail!("unknown tenant option {other:?} in {raw:?}"),
         }
+    }
+    if config.tls_cert.is_some() != config.tls_key.is_some() {
+        bail!(
+            "tenant {:?} must specify both cert=<path> and key=<path> together",
+            config.host
+        );
     }
     Ok(config)
 }

@@ -44,6 +44,15 @@ pub enum MetricsMode {
     Enabled,
 }
 
+/// Wire transport protocol recorded in Prometheus `laravel_wasi_requests_by_protocol_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestProtocol {
+    Http1,
+    Https1,
+    H2,
+    H3,
+}
+
 /// Shared runtime health, graceful-shutdown state, and Prometheus metrics.
 #[derive(Debug)]
 pub struct RuntimeState {
@@ -52,6 +61,15 @@ pub struct RuntimeState {
     finished: AtomicBool,
     in_flight: AtomicUsize,
     requests_total: AtomicU64,
+    requests_http1: AtomicU64,
+    requests_https1: AtomicU64,
+    requests_h2: AtomicU64,
+    requests_h3: AtomicU64,
+    compressed_br: AtomicU64,
+    compressed_gzip: AtomicU64,
+    tls_reloads_ok: AtomicU64,
+    tls_reloads_err: AtomicU64,
+    tls_reload_ts_secs: AtomicU64,
     responses_4xx: AtomicU64,
     responses_5xx: AtomicU64,
     access_logs_dropped: AtomicU64,
@@ -75,6 +93,15 @@ impl RuntimeState {
             finished: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             requests_total: AtomicU64::new(0),
+            requests_http1: AtomicU64::new(0),
+            requests_https1: AtomicU64::new(0),
+            requests_h2: AtomicU64::new(0),
+            requests_h3: AtomicU64::new(0),
+            compressed_br: AtomicU64::new(0),
+            compressed_gzip: AtomicU64::new(0),
+            tls_reloads_ok: AtomicU64::new(0),
+            tls_reloads_err: AtomicU64::new(0),
+            tls_reload_ts_secs: AtomicU64::new(0),
             responses_4xx: AtomicU64::new(0),
             responses_5xx: AtomicU64::new(0),
             access_logs_dropped: AtomicU64::new(0),
@@ -197,12 +224,38 @@ impl RuntimeState {
     }
 
     /// Records one completed HTTP request, status class, and duration when metrics are enabled.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_completed(&self, status: u16, elapsed: Option<Duration>) {
+        self.record_completed_protocol(status, elapsed, RequestProtocol::Http1);
+    }
+
+    /// Records one completed HTTP request with its transport protocol when metrics are enabled.
+    #[inline]
+    pub(crate) fn record_completed_protocol(
+        &self,
+        status: u16,
+        elapsed: Option<Duration>,
+        protocol: RequestProtocol,
+    ) {
         if !self.track_metrics {
             return;
         }
         self.requests_total.fetch_add(1, Ordering::Relaxed);
+        match protocol {
+            RequestProtocol::Http1 => {
+                self.requests_http1.fetch_add(1, Ordering::Relaxed);
+            }
+            RequestProtocol::Https1 => {
+                self.requests_https1.fetch_add(1, Ordering::Relaxed);
+            }
+            RequestProtocol::H2 => {
+                self.requests_h2.fetch_add(1, Ordering::Relaxed);
+            }
+            RequestProtocol::H3 => {
+                self.requests_h3.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         match status {
             400..=499 => {
                 self.responses_4xx.fetch_add(1, Ordering::Relaxed);
@@ -224,6 +277,36 @@ impl RuntimeState {
         }
     }
 
+    /// Records one dynamically compressed response (`br` or `gzip`) when metrics are enabled.
+    #[inline]
+    pub(crate) fn record_compressed(&self, encoding: crate::compress::Encoding) {
+        if !self.track_metrics {
+            return;
+        }
+        match encoding {
+            crate::compress::Encoding::Brotli => {
+                self.compressed_br.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::compress::Encoding::Gzip => {
+                self.compressed_gzip.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records the outcome of a TLS certificate hot-reload attempt (`SIGHUP` or poll).
+    pub(crate) fn record_tls_reload(&self, ok: bool) {
+        if ok {
+            self.tls_reloads_ok.fetch_add(1, Ordering::Relaxed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.tls_reload_ts_secs.store(now, Ordering::Relaxed);
+        } else {
+            self.tls_reloads_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Records a dropped access-log line (when the bounded log queue is full).
     pub(crate) fn record_access_log_dropped(&self) {
         self.access_logs_dropped.fetch_add(1, Ordering::Relaxed);
@@ -235,10 +318,19 @@ impl RuntimeState {
         let draining = u8::from(self.is_draining());
         let in_flight = self.in_flight.load(Ordering::Relaxed);
         let requests = self.requests_total.load(Ordering::Relaxed);
+        let req_http1 = self.requests_http1.load(Ordering::Relaxed);
+        let req_https1 = self.requests_https1.load(Ordering::Relaxed);
+        let req_h2 = self.requests_h2.load(Ordering::Relaxed);
+        let req_h3 = self.requests_h3.load(Ordering::Relaxed);
+        let comp_br = self.compressed_br.load(Ordering::Relaxed);
+        let comp_gzip = self.compressed_gzip.load(Ordering::Relaxed);
+        let tls_ok = self.tls_reloads_ok.load(Ordering::Relaxed);
+        let tls_err = self.tls_reloads_err.load(Ordering::Relaxed);
+        let tls_ts = self.tls_reload_ts_secs.load(Ordering::Relaxed);
         let errors_4xx = self.responses_4xx.load(Ordering::Relaxed);
         let errors_5xx = self.responses_5xx.load(Ordering::Relaxed);
         let logs_dropped = self.access_logs_dropped.load(Ordering::Relaxed);
-        let mut out = String::with_capacity(1536);
+        let mut out = String::with_capacity(2048);
         let _ = writeln!(
             out,
             "# HELP laravel_wasi_ready Whether the server is ready to serve traffic (1 = ready, 0 = not ready).\n\
@@ -253,6 +345,23 @@ impl RuntimeState {
              # HELP laravel_wasi_requests_total Total HTTP requests handled since startup.\n\
              # TYPE laravel_wasi_requests_total counter\n\
              laravel_wasi_requests_total {requests}\n\
+             # HELP laravel_wasi_requests_by_protocol_total Total HTTP requests handled per transport protocol.\n\
+             # TYPE laravel_wasi_requests_by_protocol_total counter\n\
+             laravel_wasi_requests_by_protocol_total{{protocol=\"http1\"}} {req_http1}\n\
+             laravel_wasi_requests_by_protocol_total{{protocol=\"https1\"}} {req_https1}\n\
+             laravel_wasi_requests_by_protocol_total{{protocol=\"h2\"}} {req_h2}\n\
+             laravel_wasi_requests_by_protocol_total{{protocol=\"h3\"}} {req_h3}\n\
+             # HELP laravel_wasi_compressed_responses_total Total dynamic responses compressed on the fly.\n\
+             # TYPE laravel_wasi_compressed_responses_total counter\n\
+             laravel_wasi_compressed_responses_total{{encoding=\"br\"}} {comp_br}\n\
+             laravel_wasi_compressed_responses_total{{encoding=\"gzip\"}} {comp_gzip}\n\
+             # HELP laravel_wasi_tls_cert_reloads_total Total TLS certificate hot-reload attempts.\n\
+             # TYPE laravel_wasi_tls_cert_reloads_total counter\n\
+             laravel_wasi_tls_cert_reloads_total{{result=\"ok\"}} {tls_ok}\n\
+             laravel_wasi_tls_cert_reloads_total{{result=\"error\"}} {tls_err}\n\
+             # HELP laravel_wasi_tls_cert_reload_timestamp_seconds Unix timestamp of the last successful TLS certificate reload.\n\
+             # TYPE laravel_wasi_tls_cert_reload_timestamp_seconds gauge\n\
+             laravel_wasi_tls_cert_reload_timestamp_seconds {tls_ts}\n\
              # HELP laravel_wasi_responses_4xx_total Total 4xx responses returned by the server.\n\
              # TYPE laravel_wasi_responses_4xx_total counter\n\
              laravel_wasi_responses_4xx_total {errors_4xx}\n\

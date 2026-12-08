@@ -15,8 +15,10 @@
 //!   with W3C `traceparent`, and `--tenant` multi-tenant `Host` routing.
 
 mod assets;
+mod compress;
 mod config;
 mod h2;
+mod h3;
 mod http;
 mod imports;
 mod k8s;
@@ -184,10 +186,37 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
         read: config.read_timeout,
         idle: config.idle_timeout,
         max_body_bytes: config.max_body_bytes,
+        compress: config.compress,
+        alt_svc_port: config
+            .http3
+            .then(|| config.http3_alt_svc_port.unwrap_or(config.listen.port())),
     };
 
-    // Load optional TLS acceptor before spawning workers so invalid cert/key pairs fail fast.
-    let tls_acceptor = tls::from_paths(config.tls_cert.as_deref(), config.tls_key.as_deref())?;
+    // Load optional TLS bundle (global + per-tenant SNI certs) before spawning workers so invalid
+    // cert/key pairs or mismatched tenant SANs fail fast.
+    let tenant_certs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = config
+        .tenants
+        .iter()
+        .filter_map(|t| match (&t.tls_cert, &t.tls_key) {
+            (Some(c), Some(k)) => Some((t.host.clone(), c.clone(), k.clone())),
+            _ => None,
+        })
+        .collect();
+    let tls_bundle = tls::from_config(
+        config.tls_cert.as_deref(),
+        config.tls_key.as_deref(),
+        &tenant_certs,
+    )?;
+    let quic_server_config = if config.http3 {
+        let bundle = tls_bundle.as_ref().ok_or_else(|| {
+            wasmtime::format_err!(
+                "--http3 requires TLS (--tls-cert/--tls-key or per-tenant cert/key)"
+            )
+        })?;
+        Some(bundle.build_quic_server_config(config.threads, config.idle_timeout)?)
+    } else {
+        None
+    };
 
     // Bind the optional admin listener synchronously before spawning workers so port conflicts
     // fail fast instead of leaving HTTP workers running without probes.
@@ -199,8 +228,11 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
         None
     };
 
-    // Spawn control thread for SIGTERM/SIGINT graceful drain + optional Kubernetes admin server.
+    // Spawn control thread for SIGTERM/SIGINT graceful drain, SIGHUP/poll TLS hot-reload, and
+    // optional Kubernetes admin server.
     let control_state = Arc::clone(&state);
+    let control_reloader = tls_bundle.as_ref().map(|b| Arc::clone(&b.reloader));
+    let tls_reload_secs = config.tls_reload_secs;
     let control_thread = std::thread::Builder::new()
         .name("laravel-control".into())
         .spawn(move || -> Result<()> {
@@ -213,6 +245,12 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
                     wait_for_shutdown_signal().await;
                     sig_state.begin_drain();
                 });
+                if let Some(reloader) = control_reloader {
+                    let reload_state = Arc::clone(&control_state);
+                    tokio::spawn(async move {
+                        run_tls_reloader(reloader, reload_state, tls_reload_secs).await;
+                    });
+                }
                 if let Some(std_listener) = std_admin_listener {
                     let listener = TcpListener::from_std(std_listener)?;
                     serve_admin_listener(listener, Arc::clone(&control_state)).await?;
@@ -231,7 +269,8 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
         let tenant_bundles = tenant_bundles.clone();
         let state = Arc::clone(&state);
         let access_log = access_log.clone();
-        let tls_acceptor = tls_acceptor.clone();
+        let tls_acceptor = tls_bundle.as_ref().map(|b| b.acceptor.clone());
+        let quic_cfg = quic_server_config.clone();
         let tx = ready_tx.clone();
 
         let handle = std::thread::Builder::new()
@@ -308,6 +347,20 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
                             .as_ref()
                             .map(|_| Arc::new(Semaphore::new(tls::MAX_CONCURRENT_HANDSHAKES)));
                         let listener = bind_reuseport(cfg.listen)?;
+                        let h3_task = if let Some(quic_cfg) = quic_cfg {
+                            let endpoint = h3::bind_endpoint(cfg.listen, quic_cfg)?;
+                            Some(tokio::task::spawn_local(h3::serve_endpoint(
+                                endpoint,
+                                Rc::clone(&router),
+                                timeouts,
+                                Arc::clone(&state),
+                                access_log.clone(),
+                                cfg.shutdown_timeout,
+                                Rc::clone(&h2_tracker),
+                            )))
+                        } else {
+                            None
+                        };
                         let _ = tx.send(Ok(()));
 
                         loop {
@@ -380,12 +433,15 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
                             }
                         }
 
-                        // Drain in-flight requests and active HTTP/2 connections up to the shared
-                        // shutdown deadline.
+                        // Drain in-flight requests and active HTTP/2 + HTTP/3 connections up to
+                        // the shared shutdown deadline.
                         let _ = state.wait_drained(cfg.shutdown_timeout).await;
                         let h2_deadline = tokio::time::Instant::now()
                             + state.remaining_drain(cfg.shutdown_timeout);
                         h2_tracker.wait_closed(h2_deadline).await;
+                        if let Some(task) = h3_task {
+                            let _ = tokio::time::timeout_at(h2_deadline, task).await;
+                        }
                         Ok(())
                     }))
                 };
@@ -447,4 +503,86 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
         return Err(wasmtime::format_err!("{msg}"));
     }
     control_res
+}
+
+async fn run_tls_reloader(
+    reloader: Arc<tls::DynamicCertResolver>,
+    state: Arc<RuntimeState>,
+    poll_secs: Option<u64>,
+) {
+    let mut interval = poll_secs.map(|s| {
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(s));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        iv
+    });
+    if let Some(ref mut iv) = interval {
+        // Consume the immediate first tick so polling waits one full interval after startup.
+        iv.tick().await;
+    }
+
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+    loop {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                biased;
+                () = state.notified_shutdown() => break,
+                _ = async {
+                    match sighup.as_mut() {
+                        Some(sig) => { sig.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    match reloader.reload() {
+                        Ok(()) => state.record_tls_reload(true),
+                        Err(err) => {
+                            state.record_tls_reload(false);
+                            eprintln!("laravel-wasi-server: SIGHUP TLS reload failed (keeping previous certs): {err}");
+                        }
+                    }
+                }
+                _ = async {
+                    match interval.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some(res) = reloader.reload_if_changed() {
+                        match res {
+                            Ok(()) => state.record_tls_reload(true),
+                            Err(err) => {
+                                state.record_tls_reload(false);
+                                eprintln!("laravel-wasi-server: TLS poll reload failed (keeping previous certs): {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                biased;
+                () = state.notified_shutdown() => break,
+                _ = async {
+                    match interval.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some(res) = reloader.reload_if_changed() {
+                        match res {
+                            Ok(()) => state.record_tls_reload(true),
+                            Err(err) => {
+                                state.record_tls_reload(false);
+                                eprintln!("laravel-wasi-server: TLS poll reload failed (keeping previous certs): {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
