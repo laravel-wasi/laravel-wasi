@@ -484,11 +484,11 @@ fn engine() -> wasmtime::Result<Engine> {
     Engine::new(&config)
 }
 
-/// Answers a `GET` or `HEAD` for a file under `assets_dir` at `/build/...`, or `None` for the guest
-/// to answer it. A file named with a content hash, as Vite names its output, may be cached for good;
-/// any other is revalidated against its `ETag`. Precompressed `.br` and `.gz` siblings are
-/// negotiated via `Accept-Encoding` with `Vary: Accept-Encoding` and per-encoding ETags.
-/// The file is read off the async workers.
+/// Answers a `GET` or `HEAD` for a file under `assets_dir` at `/build/...` or
+/// `/_topcoat/assets/...`, or `None` for the guest to answer it. A file named with a content
+/// hash, as Vite and Topcoat name their output, may be cached for good; any other is revalidated
+/// against its `ETag`. Precompressed `.br` and `.gz` siblings are negotiated via `Accept-Encoding`
+/// with `Vary: Accept-Encoding` and per-encoding ETags. The file is read off the async workers.
 async fn try_serve_asset(
     assets_dir: &Path,
     method: &http::Method,
@@ -499,7 +499,9 @@ async fn try_serve_asset(
     if *method != http::Method::GET && *method != http::Method::HEAD {
         return None;
     }
-    let rel = uri_path.strip_prefix("/build/")?;
+    let rel = uri_path
+        .strip_prefix("/build/")
+        .or_else(|| uri_path.strip_prefix("/_topcoat/assets/"))?;
     if rel.is_empty() || rel.contains('\0') {
         return None;
     }
@@ -1143,6 +1145,24 @@ mod tests {
             header(&resp, http::header::CONTENT_LENGTH).as_deref(),
             Some("18")
         );
+
+        // Topcoat static assets under `/_topcoat/assets/...` are served from the same `assets_dir`
+        // with identical fingerprinting, ETag, and path-traversal rules.
+        let topcoat_resp = get("/_topcoat/assets/assets/app.js", None).await.unwrap();
+        assert_eq!(topcoat_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&topcoat_resp, http::header::CONTENT_TYPE).as_deref(),
+            Some("application/javascript; charset=utf-8")
+        );
+        let topcoat_hashed = get("/_topcoat/assets/assets/app-DiwrgTda.js", None)
+            .await
+            .unwrap();
+        assert_eq!(topcoat_hashed.status(), StatusCode::OK);
+        assert_eq!(
+            header(&topcoat_hashed, http::header::CACHE_CONTROL).as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert!(get("/_topcoat/assets/../secret.txt", None).await.is_none());
         // An unversioned name may change content under the same URL: it is revalidated.
         assert_eq!(
             header(&resp, http::header::CACHE_CONTROL).as_deref(),
