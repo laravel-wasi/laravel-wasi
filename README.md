@@ -88,7 +88,10 @@ cargo run -p laravel-wasi-cli -- doctor
 ### 2. Create and run a Laravel app
 
 ```sh
-cargo run -p laravel-wasi-cli -- new my-app
+cargo run -p laravel-wasi-cli -- new my-app                               # Inertia + React (default)
+cargo run -p laravel-wasi-cli -- new my-vue-app --frontend=inertia-vue    # Inertia + Vue
+cargo run -p laravel-wasi-cli -- new my-svelte-app --frontend=inertia-svelte # Inertia + Svelte
+cargo run -p laravel-wasi-cli -- new my-topcoat-app --frontend=topcoat    # Topcoat Rust SSR (zero Node SSR)
 cd my-app
 laravel-wasi serve
 ```
@@ -192,6 +195,7 @@ Hosts    laravel-wasi-server · laravel-wasi-host · Wasmtime · Spin · Cloudfl
 - [Contracts & Request Signing](docs/contracts.md)
 - [Database on WASI & Workers](docs/database-wasi.md)
 - [Authentication & Sessions](docs/auth.md)
+- [Topcoat Rust SSR Guide](docs/topcoat.md)
 - [Security Review (G2)](docs/security.md)
 
 ---

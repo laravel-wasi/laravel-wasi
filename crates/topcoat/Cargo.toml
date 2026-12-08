@@ -1,0 +1,22 @@
+[package]
+name = "laravel-wasi-topcoat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin Topcoat SSR + reactive bridge for laravel-wasi applications across native, WASI, and Workers."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false }
+topcoat = { version = "0.12.1", default-features = false, features = ["asset", "discover", "router", "runtime", "tower", "view"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }

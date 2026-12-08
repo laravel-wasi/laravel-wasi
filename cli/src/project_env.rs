@@ -223,6 +223,7 @@ mod tests {
             name: "fresh".into(),
             parent_dir: parent.clone(),
             framework_path: None,
+            frontend: crate::new::Frontend::default(),
             force: false,
         })
         .unwrap();

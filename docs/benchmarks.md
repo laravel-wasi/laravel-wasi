@@ -142,3 +142,19 @@ Peak RSS (4 CPUs): `laravel-rust` 23.8 MiB, `laravel-wasi` (`host/server`) 64.1 
 Peak RSS (1 CPU): `laravel-rust` 20.8 MiB, `laravel-wasi` (`host/server`) 58.0 MiB, `laravel-wasi (WASI 0.2)` 81.3 MiB, `wasmtime` 77.8 MiB, `spin-p3` 162.2 MiB, `workerd` 403.9 MiB.
 
 Raw CSVs live in `benchmarks/compare/results/ultra-4cpu/measurements.csv` and `benchmarks/compare/results/ultra-1cpu/measurements.csv`.
+
+## Frontend Comparison: Inertia vs Topcoat (Rust SSR)
+
+Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPUs `4-7`, `oha 1.12.1`, 64 connections, 2 s warmup + 5 s measurement, median of 3 rotated rounds) comparing `benchmarks/compare` (Inertia) vs `benchmarks/topcoat` (Topcoat Rust SSR via `laravel-wasi-topcoat`) on both native Linux and our custom `laravel-wasi-server` host (`--threads 4 --no-epoch --max-instance-reuse-count 0`):
+
+| Endpoint | Native Inertia | Native Topcoat | `laravel-wasi-server` + Inertia | `laravel-wasi-server` + Topcoat |
+|---|---:|---:|---:|---:|
+| `GET /` (page, `.web()`) | 39,847 (3.03 ms p99) | 24,913 (5.16 ms p99) | 54,383 (1.72 ms p99) | **65,749 (1.99 ms p99)** |
+| `GET /about` (page, `.web()`) | 43,863 (2.67 ms p99) | 26,717 (4.86 ms p99) | 56,720 (1.88 ms p99) | **75,555 (1.28 ms p99)** |
+| `POST increment` (`.web()`) | 54,465 (2.51 ms p99) | 49,491 (2.81 ms p99) | **74,707** (1.30 ms p99) | 71,333 (**1.29 ms p99**) |
+| `POST increment` (`.api()`) | 150,613 (0.84 ms p99) | 128,945 (1.02 ms p99) | 181,367 (0.58 ms p99) | **183,176 (0.46 ms p99)** |
+| `GET /api/hello` (`.api()`) | 224,346 (0.54 ms p99) | 203,495 (0.57 ms p99) | 276,114 (0.41 ms p99) | **292,421 (0.35 ms p99)** |
+| Median Peak RSS | 23.4 MiB | 26.7 MiB | 83.7 MiB | **76.2 MiB** |
+| Mailbox `.wasm` Size | — | — | 13.86 MiB | **12.56 MiB** |
+
+On `laravel-wasi-server`, both stacks outperform native on every endpoint. Under identical `.web()` middleware, Topcoat `#[procedure]` (`71,333 req/s`, `1.29 ms` p99) closely matches Inertia `POST /increment` (`74,707 req/s`, `1.30 ms` p99), and on full-page SSR Topcoat leads all four stacks (**2.64×–2.83×** native Topcoat, **1.65×–1.72×** native Inertia, and **1.21×–1.33×** `laravel-wasi-server` + Inertia) with smaller `.wasm` binaries and lower RSS. See `benchmarks/topcoat/README.md` for standard `laravel-wasi-host` reference numbers and reproduction commands.
