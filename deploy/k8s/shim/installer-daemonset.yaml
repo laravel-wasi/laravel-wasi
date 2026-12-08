@@ -54,6 +54,10 @@ spec:
               }
               LIVE_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump')
               if ! printf '%s\n' "$LIVE_DUMP" | has_laravel_handler; then
+                if printf '%s\n' "$LIVE_DUMP" | has_laravel_table_for '(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))'; then
+                  echo "containerd already has an active runtimes.laravel handler with a different runtime_type; update or remove it before running the installer" >&2
+                  exit 1
+                fi
                 CFG=/host/etc/containerd/config.toml
                 if [ -L "$CFG" ]; then
                   echo "$CFG is a managed symlink; configure runtimes.laravel in its source template" >&2
