@@ -306,7 +306,7 @@ def main() -> int:
             """version = 1
 
 [[assets]]
-id = 1
+id = 10432197580274207506
 file = "mod-0123456789abcdef.bundle"
 hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 content_type = "text/javascript; charset=utf-8"

@@ -800,32 +800,6 @@ fn read_asset(
     if !metadata.is_file() {
         return None;
     }
-    // Weak: equal size and modification time don't guarantee equal bytes.
-    let etag = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|age| {
-            format!(
-                "W/\"{:x}-{:x}{etag_suffix}\"",
-                metadata.len(),
-                age.as_nanos()
-            )
-        });
-    let not_modified = etag
-        .as_deref()
-        .zip(if_none_match)
-        .is_some_and(|(etag, given)| etag_matches(given, etag));
-    let body = if head || not_modified {
-        Vec::new()
-    } else {
-        std::fs::read(&candidate).ok()?
-    };
-    let len = if body.is_empty() {
-        metadata.len()
-    } else {
-        body.len() as u64
-    };
     let content_type: std::borrow::Cow<'static, str> = is_topcoat
         .then(|| topcoat_manifest_content_type(&canonical_root, rel))
         .flatten()
@@ -846,6 +820,38 @@ fn read_asset(
                 _ => "application/octet-stream",
             })
         });
+    let mut ct_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in content_type.as_bytes() {
+        ct_hash ^= u64::from(*byte);
+        ct_hash = ct_hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    // Weak: equal size and modification time don't guarantee equal bytes.
+    // Includes the effective MIME type hash so MIME-only manifest updates invalidate cached ETags.
+    let etag = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| {
+            format!(
+                "W/\"{:x}-{:x}-{ct_hash:x}{etag_suffix}\"",
+                metadata.len(),
+                age.as_nanos()
+            )
+        });
+    let not_modified = etag
+        .as_deref()
+        .zip(if_none_match)
+        .is_some_and(|(etag, given)| etag_matches(given, etag));
+    let body = if head || not_modified {
+        Vec::new()
+    } else {
+        std::fs::read(&candidate).ok()?
+    };
+    let len = if body.is_empty() {
+        metadata.len()
+    } else {
+        body.len() as u64
+    };
     Some(Asset {
         body,
         len,
@@ -1288,7 +1294,7 @@ mod tests {
 version = 1
 
 [[assets]]
-id = 1
+id = 10432197580274207506
 file = "mod-0123456789abcdef.bundle"
 hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 content_type = "text/javascript; charset=utf-8"

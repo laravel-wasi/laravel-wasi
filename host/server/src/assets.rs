@@ -274,7 +274,7 @@ fn build_variant(
 ) -> AssetVariant {
     use std::fmt::Write as _;
 
-    let etag = etag_of(body, encoding.etag_suffix());
+    let etag = etag_of(body, content_type, encoding.etag_suffix());
 
     let mut head = String::with_capacity(256);
     let _ = write!(
@@ -312,8 +312,14 @@ fn build_variant(
     }
 }
 
-fn etag_of(bytes: &[u8], suffix: &str) -> String {
+fn etag_of(bytes: &[u8], content_type: &str, suffix: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in content_type.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -906,6 +912,86 @@ mod tests {
         )
         .unwrap();
         assert!(mounted_hdr.contains(SYMLINK_CACHE_CONTROL));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn topcoat_mount_handles_u64_ids_escaped_names_and_mime_etag_invalidation() {
+        let base = std::env::temp_dir().join(format!(
+            "laravel-wasi-topcoat-assets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("brand logo-0123456789abcdef.svg"), b"<svg/>").unwrap();
+        std::fs::write(
+            base.join("mod-0123456789abcdef.bundle"),
+            b"export const x = 1;",
+        )
+        .unwrap();
+
+        // First deployment: no manifest override -> application/octet-stream
+        let store_before = AssetStore::load(
+            &[AssetMount {
+                prefix: "/_topcoat/assets".into(),
+                dir: base.clone(),
+            }],
+            Some("no-cache"),
+        )
+        .unwrap();
+        assert!(
+            store_before
+                .get("/_topcoat/assets/brand%20logo-0123456789abcdef.svg")
+                .is_some()
+        );
+        let old_asset = store_before
+            .get("/_topcoat/assets/mod-0123456789abcdef.bundle")
+            .unwrap();
+        let old_etag = old_asset.identity.etag.clone();
+
+        // Second deployment: manifest with u64 ID > i64::MAX overrides MIME type for the same bytes
+        std::fs::write(
+            base.join("manifest.toml"),
+            r#"
+version = 1
+
+[[assets]]
+id = 10432197580274207506
+file = "mod-0123456789abcdef.bundle"
+hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+content_type = "text/javascript; charset=utf-8"
+"#,
+        )
+        .unwrap();
+        let store_after = AssetStore::load(
+            &[AssetMount {
+                prefix: "/_topcoat/assets".into(),
+                dir: base.clone(),
+            }],
+            Some("no-cache"),
+        )
+        .unwrap();
+        let new_asset = store_after
+            .get("/_topcoat/assets/mod-0123456789abcdef.bundle")
+            .unwrap();
+        let new_hdr =
+            std::str::from_utf8(&new_asset.identity.ok_response[..new_asset.identity.ok_head_len])
+                .unwrap();
+        assert!(
+            new_hdr.contains("content-type: text/javascript; charset=utf-8"),
+            "manifest MIME override missing: {new_hdr}"
+        );
+        assert_ne!(
+            old_etag, new_asset.identity.etag,
+            "MIME-only change must produce a new ETag"
+        );
+        let reval =
+            new_asset.select_response(false, [(b"if-none-match".as_slice(), old_etag.as_bytes())]);
+        assert!(
+            reval.starts_with(b"HTTP/1.1 200 OK"),
+            "old ETag must not produce 304 after MIME change"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
