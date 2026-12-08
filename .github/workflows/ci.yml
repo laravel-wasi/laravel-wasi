@@ -512,3 +512,36 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
         run: ./scripts/smoke-topcoat.sh
+
+  wasip3-smoke:
+    name: WASI Preview 3 Smoke (laravel-wasi-host)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache wasi-sdk 25
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .wasi-sdk
+          key: ${{ runner.os }}-wasi-sdk-${{ hashFiles('scripts/install-wasi-sdk.sh') }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: wasip3-smoke
+          workspaces: |
+            . -> target
+            starter/wasip3 -> target
+
+      - name: Install wasi-sdk 25
+        run: ./scripts/install-wasi-sdk.sh
+
+      - name: WASI Preview 3 end-to-end smoke (laravel-wasi-host)
+        env:
+          WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
+        run: ./scripts/smoke-wasip3.sh

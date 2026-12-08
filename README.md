@@ -54,6 +54,7 @@ Write one `laravel-rust` codebase and pick the deployment target at build/packag
 | **Google Cloud Run** | Container + Knative `service.yaml` wrapping `laravel-wasi-host` (CI smoke-tested) | `laravel-wasi package gcp` | Supported |
 | **Azure Functions** | Custom Handler (`host.json` + `http/function.json`) wrapping `laravel-wasi-host` (CI smoke-tested) | `laravel-wasi package azure` | Supported |
 | **Wasmer / Wasmer Edge (WCGI)** | Stock `rustc` `wasm32-wasip1` WCGI binary (`laravel-wasi-wcgi`) + `wasmer.toml` + `app.yaml` (CI smoke-tested on Wasmer 7.6.0; native WASIX sockets still [blocked upstream](docs/wasmer-wasix.md)) | `laravel-wasi package wasmer` | Supported |
+| **WASI Preview 3 (`wasi:http/handler@0.3`)** | Native async WASI 0.3 component (`laravel-wasi-p3`) auto-detected by `laravel-wasi-host` (Wasmtime 51+) and Spin 4.3+ (CI smoke-tested) | `laravel-wasi package wasip3` | Supported |
 
 See [docs/targets.md](docs/targets.md) for per-target capabilities (SQLite/D1, Postgres over WASI sockets, KV, R2/S3, queues, and scheduler).
 
@@ -196,6 +197,7 @@ Hosts    laravel-wasi-server · laravel-wasi-host · Wasmtime · Spin · Cloudfl
 - [Database on WASI & Workers](docs/database-wasi.md)
 - [Authentication & Sessions](docs/auth.md)
 - [Topcoat Rust SSR Guide](docs/topcoat.md)
+- [WASI Preview 3 Guide](docs/wasip3.md)
 - [Security Review (G2)](docs/security.md)
 
 ---
