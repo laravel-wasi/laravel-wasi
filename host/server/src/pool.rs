@@ -463,6 +463,9 @@ impl WorkerGuest {
         }
 
         let instance: Instance = compiled.linker.instantiate(&mut store, &compiled.module)?;
+        if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
+            init.call(&mut store, ())?;
+        }
         let memory = instance
             .get_memory(&mut store, "memory")
             .context("guest missing exported memory")?;

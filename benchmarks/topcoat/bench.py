@@ -185,30 +185,35 @@ def main():
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    host_bin = ROOT / "target" / "release" / "laravel-wasi-host"
+    server_bin = ROOT / "target" / "release" / "laravel-wasi-server"
     native_inertia_bin = COMPARE / "target" / "release" / "laravel-wasi-bench-compare"
-    wasi_inertia_wasm = COMPARE / "target" / "wasm32-wasip2" / "release" / "laravel-wasi-bench-compare.wasm"
+    server_inertia_wasm = (
+        COMPARE / "mailbox" / "target" / "wasm32-wasip2" / "release" / "laravel_wasi_bench_compare_mailbox.wasm"
+    )
     native_topcoat_bin = HERE / "target" / "release" / "laravel-wasi-bench-topcoat"
-    wasi_topcoat_wasm = HERE / "target" / "wasm32-wasip2" / "release" / "laravel-wasi-bench-topcoat.wasm"
+    server_topcoat_wasm = (
+        HERE / "mailbox" / "target" / "wasm32-wasip2" / "release" / "laravel_wasi_bench_topcoat_mailbox.wasm"
+    )
 
-    for p in [host_bin, native_inertia_bin, wasi_inertia_wasm, native_topcoat_bin, wasi_topcoat_wasm]:
+    for p in [server_bin, native_inertia_bin, server_inertia_wasm, native_topcoat_bin, server_topcoat_wasm]:
         if not p.is_file():
             raise FileNotFoundError(f"missing built artifact: {p}")
 
+    threads = str(parse_cpu_count(args.server_cpus))
     server_specs = [
         ("native-inertia", "inertia", [str(native_inertia_bin), "serve", "--host", "127.0.0.1", "--port", "{PORT}"], COMPARE),
         (
-            "wasi-inertia",
+            "server-inertia",
             "inertia",
             [
-                str(host_bin),
-                str(wasi_inertia_wasm),
+                str(server_bin),
                 "--listen",
                 "127.0.0.1:{PORT}",
-                "--requests-per-instance",
-                "20000",
-                "--concurrent-requests",
-                str(max(args.concurrency, 64)),
+                "--threads",
+                threads,
+                "--no-epoch",
+                "--max-instance-reuse-count",
+                "0",
                 "--env",
                 "APP_NAME=Welcome to Laravel X WASI!",
                 "--env",
@@ -221,22 +226,23 @@ def main():
                 "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 "--env",
                 "SESSION_DRIVER=cookie",
+                str(server_inertia_wasm),
             ],
             COMPARE,
         ),
         ("native-topcoat", "topcoat", [str(native_topcoat_bin), "serve", "--host", "127.0.0.1", "--port", "{PORT}"], HERE),
         (
-            "wasi-topcoat",
+            "server-topcoat",
             "topcoat",
             [
-                str(host_bin),
-                str(wasi_topcoat_wasm),
+                str(server_bin),
                 "--listen",
                 "127.0.0.1:{PORT}",
-                "--requests-per-instance",
-                "20000",
-                "--concurrent-requests",
-                str(max(args.concurrency, 64)),
+                "--threads",
+                threads,
+                "--no-epoch",
+                "--max-instance-reuse-count",
+                "0",
                 "--env",
                 "APP_NAME=Welcome to Laravel X WASI!",
                 "--env",
@@ -249,6 +255,7 @@ def main():
                 "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 "--env",
                 "SESSION_DRIVER=cookie",
+                str(server_topcoat_wasm),
             ],
             HERE,
         ),
@@ -343,7 +350,7 @@ def main():
         writer.writerows(rows)
 
     print("\n=== MEDIAN SUMMARY (across rounds) ===")
-    servers_order = ["native-inertia", "native-topcoat", "wasi-inertia", "wasi-topcoat"]
+    servers_order = ["native-inertia", "native-topcoat", "server-inertia", "server-topcoat"]
     ep_order = ["GET / (page)", "GET /about (page)", "POST increment", "GET /api/hello"]
     for ep in ep_order:
         print(f"\nEndpoint: {ep}")
@@ -352,19 +359,19 @@ def main():
             med_rps = statistics.median(r["rps"] for r in matching)
             med_p50 = statistics.median(r["p50_ms"] for r in matching)
             med_p99 = statistics.median(r["p99_ms"] for r in matching)
-            max_rss = max(r["peak_rss_kib"] for r in matching) / 1024.0
+            med_rss = statistics.median(r["peak_rss_kib"] for r in matching) / 1024.0
             print(
-                f"  {srv:16s} {med_rps:10.1f} req/s | p50 {med_p50:6.2f} ms | p99 {med_p99:6.2f} ms | peak RSS {max_rss:5.1f} MiB"
+                f"  {srv:16s} {med_rps:10.1f} req/s | p50 {med_p50:6.2f} ms | p99 {med_p99:6.2f} ms | median peak RSS {med_rss:5.1f} MiB"
             )
 
     print("\n=== ARTIFACT SIZES ===")
     for label, path in [
         ("native-inertia", native_inertia_bin),
         ("native-topcoat", native_topcoat_bin),
-        ("wasi-inertia (.wasm)", wasi_inertia_wasm),
-        ("wasi-topcoat (.wasm)", wasi_topcoat_wasm),
+        ("server-inertia (.wasm)", server_inertia_wasm),
+        ("server-topcoat (.wasm)", server_topcoat_wasm),
     ]:
-        print(f"  {label:22s} {path.stat().st_size / (1024*1024):.2f} MiB")
+        print(f"  {label:24s} {path.stat().st_size / (1024*1024):.2f} MiB")
 
 
 if __name__ == "__main__":
