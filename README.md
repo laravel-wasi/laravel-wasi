@@ -195,6 +195,7 @@ Hosts    laravel-wasi-server · laravel-wasi-host · Wasmtime · Spin · Cloudfl
 - [Contracts & Request Signing](docs/contracts.md)
 - [Database on WASI & Workers](docs/database-wasi.md)
 - [Authentication & Sessions](docs/auth.md)
+- [Topcoat Rust SSR Guide](docs/topcoat.md)
 - [Security Review (G2)](docs/security.md)
 
 ---

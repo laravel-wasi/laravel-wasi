@@ -15,6 +15,7 @@
 - [Contracts & Request Signing](contracts.md) — reserved `/__laravel/*` routes, HMAC-SHA256 signing, and WIT world boundaries.
 - [Database on WASI & Workers](database-wasi.md) — SQLite (`wasi-sqlite://`), Postgres over WASI sockets, and Cloudflare D1 (`d1://`).
 - [Authentication & Sessions](auth.md) — password hashing, session drivers, CSRF protection, and guard behavior on Wasm.
+- [Topcoat Rust SSR](topcoat.md) — `laravel-wasi-topcoat` setup, `.web()` vs `.api()` middleware boundaries, `Auth<U>` bridging, Wasm hosted assets, and overhead pitfalls.
 - [Security Review (G2)](security.md) — audit of cookies, CSRF, reserved-route signing, outbound allow-lists, and host limits.
 - [Benchmarks & Budgets](benchmarks.md) — CI latency/size budgets and native `laravel-rust` vs `laravel-wasi` / `wasmtime` / `spin-p3` / `workerd` throughput results.
 - [Wasmer / WASIX Assessment (G-W)](wasmer-wasix.md) — empirical evaluation and blocking crate list for `wasm32-wasmer-wasi`.
