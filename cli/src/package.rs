@@ -314,7 +314,13 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         PackageTarget::Lambda => {
             let dockerfile = render_lambda_dockerfile(&manifest, &component);
             let dockerignore = render_dockerignore();
-            let template_yaml = render_lambda_sam_template(&manifest);
+            let docker_context =
+                relative_dir(&out_dir, &project_dir).unwrap_or_else(|| ".".to_owned());
+            let dockerfile_rel = relative_dir(&project_dir, &out_dir)
+                .map(|dir| format!("{dir}/Dockerfile"))
+                .unwrap_or_else(|| "Dockerfile".to_owned());
+            let template_yaml =
+                render_lambda_sam_template(&manifest, &docker_context, &dockerfile_rel);
             written.push(write_file(
                 &out_dir.join("Dockerfile"),
                 &dockerfile,
@@ -1042,20 +1048,27 @@ pub fn render_lambda_dockerfile(manifest: &Manifest, component: &str) -> String 
     if let Some(assets) = &manifest.app.assets_dir {
         let _ = writeln!(out, "COPY {assets} /app/{assets}");
     }
+    // AWS Lambda mounts `/app` read-only and `/tmp` read-write; symlink `.laravel` so default
+    // manifest-relative SQLite/KV/storage paths resolve inside `/tmp/.laravel`.
+    let _ = writeln!(out, "RUN ln -s /tmp/.laravel /app/.laravel");
     let _ = writeln!(out, "ENV PORT={port}");
     let _ = writeln!(out, "ENV AWS_LWA_PORT={port}");
     let _ = writeln!(out, "ENV AWS_LWA_READINESS_CHECK_PATH=/up");
     let _ = writeln!(out, "EXPOSE {port}");
     let _ = writeln!(
         out,
-        "ENTRYPOINT [\"laravel-wasi-host\", \"--manifest\", \"/app/laravel.toml\", \"--listen\", \"0.0.0.0:{port}\", \"/app/app.wasm\"]"
+        "CMD [\"sh\", \"-c\", \"mkdir -p /tmp/.laravel && exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${{PORT:-{port}}} /app/app.wasm\"]"
     );
     out
 }
 
 /// Renders an AWS SAM `template.yaml` for deploying the Lambda Web Adapter container.
 #[must_use]
-pub fn render_lambda_sam_template(manifest: &Manifest) -> String {
+pub fn render_lambda_sam_template(
+    manifest: &Manifest,
+    docker_context: &str,
+    dockerfile: &str,
+) -> String {
     let app = component_id(&manifest.app.name);
     let timeout_secs = (manifest.limits.request_timeout_ms / 1000).clamp(1, 900);
     let mem_mb = manifest
@@ -1100,8 +1113,8 @@ pub fn render_lambda_sam_template(manifest: &Manifest) -> String {
         }
     }
     let _ = writeln!(out, "    Metadata:");
-    let _ = writeln!(out, "      Dockerfile: Dockerfile");
-    let _ = writeln!(out, "      DockerContext: .");
+    let _ = writeln!(out, "      Dockerfile: {dockerfile}");
+    let _ = writeln!(out, "      DockerContext: {docker_context}");
     let _ = writeln!(out, "      DockerTag: latest");
     let _ = writeln!(out, "Outputs:");
     let _ = writeln!(out, "  FunctionUrl:");
@@ -1253,15 +1266,19 @@ route_prefix = "api"
         let lambda_df = render_lambda_dockerfile(&manifest, "build/custom.wasm");
         assert!(lambda_df.contains("public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1"));
         assert!(lambda_df.contains("/opt/extensions/lambda-adapter"));
+        assert!(lambda_df.contains("RUN ln -s /tmp/.laravel /app/.laravel"));
+        assert!(lambda_df.contains("mkdir -p /tmp/.laravel && exec laravel-wasi-host"));
         assert!(lambda_df.contains("ENV AWS_LWA_PORT=9000"));
         assert!(lambda_df.contains("ENV AWS_LWA_READINESS_CHECK_PATH=/up"));
         assert!(lambda_df.contains("COPY build/custom.wasm /app/app.wasm"));
 
-        let lambda_sam = render_lambda_sam_template(&manifest);
+        let lambda_sam = render_lambda_sam_template(&manifest, "../..", "dist/lambda/Dockerfile");
         assert!(lambda_sam.contains("Type: AWS::Serverless::Function"));
         assert!(lambda_sam.contains("PackageType: Image"));
         assert!(lambda_sam.contains("MemorySize: 512"));
         assert!(lambda_sam.contains("Timeout: 45"));
+        assert!(lambda_sam.contains("Dockerfile: dist/lambda/Dockerfile"));
+        assert!(lambda_sam.contains("DockerContext: ../.."));
         assert!(lambda_sam.contains("# Secret `APP_KEY`"));
     }
 }

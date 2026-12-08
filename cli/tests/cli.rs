@@ -408,6 +408,12 @@ APP_KEY = { env = "APP_KEY", secret = true }
     assert!(dir.join("out/lambda/Dockerfile").is_file());
     assert!(dir.join("out/lambda/.dockerignore").is_file());
     assert!(dir.join("out/lambda/template.yaml").is_file());
+    let lambda_sam = fs::read_to_string(dir.join("out/lambda/template.yaml")).unwrap();
+    assert!(
+        lambda_sam.contains("DockerContext: ../..")
+            && lambda_sam.contains("Dockerfile: out/lambda/Dockerfile"),
+        "unexpected lambda template.yaml:\n{lambda_sam}"
+    );
     assert!(dir.join("out/azure/host.json").is_file());
     assert!(dir.join("out/azure/http/function.json").is_file());
     assert!(dir.join("out/gcp/Dockerfile").is_file());

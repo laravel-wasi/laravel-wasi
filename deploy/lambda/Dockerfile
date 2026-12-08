@@ -3,13 +3,13 @@
 #
 # Build (from repo root, after compiling your Mailbox v2 guest .wasm):
 #   docker build -f deploy/lambda/Dockerfile \
-#     --build-arg GUEST_WASM=benchmarks/compare/mailbox/target/wasm32-wasip2/release/laravel_wasi_mailbox.wasm \
-#     --build-arg ASSETS_DIR=benchmarks/compare/static \
+#     --build-arg GUEST_WASM=benchmarks/compare/mailbox/target/wasm32-wasip2/release/laravel_wasi_bench_compare_mailbox.wasm \
+#     --build-arg ASSETS_DIR=benchmarks/compare/public/pkg \
 #     -t laravel-wasi-lambda:latest .
 
 ARG RUST_VERSION=1.88
-ARG GUEST_WASM=benchmarks/compare/mailbox/target/wasm32-wasip2/release/laravel_wasi_mailbox.wasm
-ARG ASSETS_DIR=benchmarks/compare/static
+ARG GUEST_WASM=benchmarks/compare/mailbox/target/wasm32-wasip2/release/laravel_wasi_bench_compare_mailbox.wasm
+ARG ASSETS_DIR=benchmarks/compare/public/pkg
 ARG AOT_TARGET=
 
 FROM rust:${RUST_VERSION}-bookworm AS builder
