@@ -568,16 +568,17 @@ def smoke_wasmer(cli_bin: Path, tmp: Path) -> str:
     if not status.startswith("200"):
         raise RuntimeError(f"wasmer WCGI GET /up without DATABASE_URL failed: status={status!r}")
 
-    # Verify LOG_CHANNEL=stdout + LOG_LEVEL=debug is redirected to stderr and never corrupts CGI stdout.
-    status, _, _ = run_wasmer_cgi(
-        wasmer_bin,
-        wasm_path,
-        "GET",
-        "/",
-        extra_env={"LOG_CHANNEL": "stdout", "LOG_LEVEL": "debug"},
-    )
-    if not status.startswith("200"):
-        raise RuntimeError(f"wasmer WCGI GET / with LOG_CHANNEL=stdout failed: status={status!r}")
+    # Verify LOG_CHANNEL=stdout (both unquoted and quoted) + LOG_LEVEL=debug is redirected to stderr.
+    for channel in ("stdout", '"stdout"'):
+        status, _, _ = run_wasmer_cgi(
+            wasmer_bin,
+            wasm_path,
+            "GET",
+            "/",
+            extra_env={"LOG_CHANNEL": channel, "LOG_LEVEL": "debug"},
+        )
+        if not status.startswith("200"):
+            raise RuntimeError(f"wasmer WCGI GET / with LOG_CHANNEL={channel} failed: status={status!r}")
 
     # With ephemeral in-memory DB, management bridge must be disabled (404) to prevent CWE-294 nonce replay.
     status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "POST", "/__laravel/console")

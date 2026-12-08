@@ -31,7 +31,7 @@ async fn serve_build_asset(
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
 fn is_ephemeral_memory_db() -> bool {
-    let Ok(raw) = std::env::var("DATABASE_URL") else {
+    let Some(raw) = laravel::config::Env::from_process().get::<String>("DATABASE_URL") else {
         return false;
     };
     let trimmed = raw.trim();
@@ -109,8 +109,9 @@ async fn boot_wcgi_router() -> Result<axum::Router, String> {
     let mut overrides: Vec<(&'static str, String)> = Vec::new();
 
     // WCGI reserves stdout strictly for CGI response headers + body; redirect any configured
-    // `stdout` log channel to `stderr` (deduplicating if `stderr` is already listed).
-    if let Ok(raw) = std::env::var("LOG_CHANNEL")
+    // `stdout` log channel to `stderr` (deduplicating if `stderr` is already listed), reading
+    // through `Env::from_process()` so surrounding quotes are normalized identically to Laravel.
+    if let Some(raw) = laravel::config::Env::from_process().get::<String>("LOG_CHANNEL")
         && raw
             .split(',')
             .any(|part| part.trim().eq_ignore_ascii_case("stdout"))
