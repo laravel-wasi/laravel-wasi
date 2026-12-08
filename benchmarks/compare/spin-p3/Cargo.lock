@@ -2074,14 +2074,10 @@ dependencies = [
  "axum",
  "bytes",
  "http",
- "http-body",
- "http-body-util",
  "laravel-rust",
  "laravel-wasi-bench-compare",
+ "laravel-wasi-p3",
  "talc",
- "tokio",
- "tower",
- "wasip3",
 ]
 
 [[package]]
@@ -2096,6 +2092,20 @@ dependencies = [
  "tokio",
  "tower",
  "wstd",
+]
+
+[[package]]
+name = "laravel-wasi-p3"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "tokio",
+ "tower",
+ "wasip3",
 ]
 
 [[package]]
