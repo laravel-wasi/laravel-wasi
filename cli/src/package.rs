@@ -1052,12 +1052,11 @@ pub fn render_lambda_dockerfile(manifest: &Manifest, component: &str) -> String 
     // manifest-relative SQLite/KV/storage paths resolve inside `/tmp/.laravel`.
     let _ = writeln!(out, "RUN ln -s /tmp/.laravel /app/.laravel");
     let _ = writeln!(out, "ENV PORT={port}");
-    let _ = writeln!(out, "ENV AWS_LWA_PORT={port}");
     let _ = writeln!(out, "ENV AWS_LWA_READINESS_CHECK_PATH=/up");
     let _ = writeln!(out, "EXPOSE {port}");
     let _ = writeln!(
         out,
-        "CMD [\"sh\", \"-c\", \"mkdir -p /tmp/.laravel && exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${{PORT:-{port}}} /app/app.wasm\"]"
+        "ENTRYPOINT [\"sh\", \"-c\", \"mkdir -p /tmp/.laravel && exec laravel-wasi-host --manifest /app/laravel.toml --listen 0.0.0.0:${{AWS_LWA_PORT:-${{PORT:-{port}}}}} /app/app.wasm\"]"
     );
     out
 }
@@ -1267,8 +1266,10 @@ route_prefix = "api"
         assert!(lambda_df.contains("public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1"));
         assert!(lambda_df.contains("/opt/extensions/lambda-adapter"));
         assert!(lambda_df.contains("RUN ln -s /tmp/.laravel /app/.laravel"));
-        assert!(lambda_df.contains("mkdir -p /tmp/.laravel && exec laravel-wasi-host"));
-        assert!(lambda_df.contains("ENV AWS_LWA_PORT=9000"));
+        assert!(lambda_df.contains(
+            "ENTRYPOINT [\"sh\", \"-c\", \"mkdir -p /tmp/.laravel && exec laravel-wasi-host"
+        ));
+        assert!(lambda_df.contains("ENV PORT=9000"));
         assert!(lambda_df.contains("ENV AWS_LWA_READINESS_CHECK_PATH=/up"));
         assert!(lambda_df.contains("COPY build/custom.wasm /app/app.wasm"));
 
