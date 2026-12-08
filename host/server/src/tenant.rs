@@ -48,8 +48,12 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
     let (raw_host, module) = first
         .split_once('=')
         .with_context(|| format!("tenant spec {raw:?} must start with <host>=<module>"))?;
-    let host = normalize_host(raw_host)
+    let norm_host = normalize_host(raw_host)
         .ok_or_else(|| wasmtime::format_err!("invalid tenant host {raw_host:?}"))?;
+    let host = norm_host.trim_end_matches('.').to_string();
+    if host.is_empty() {
+        bail!("invalid tenant host {raw_host:?}");
+    }
     let module = module.trim();
     if module.is_empty() {
         bail!("tenant {host:?} requires a non-empty module path");

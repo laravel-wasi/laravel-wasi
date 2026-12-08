@@ -574,6 +574,7 @@ pub(crate) struct ConvertedHeaders {
     pub(crate) host: Option<String>,
     pub(crate) traceparent: Option<String>,
     pub(crate) expect_continue: bool,
+    pub(crate) content_length: Option<usize>,
 }
 
 /// Constructs an authenticated `https://<authority><path>` guest target for direct TLS requests
@@ -709,6 +710,7 @@ pub(crate) fn convert_headers(
         host: resolved_host,
         traceparent,
         expect_continue,
+        content_length,
     })
 }
 

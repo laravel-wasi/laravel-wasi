@@ -809,18 +809,35 @@ async fn handle_conn_io<S: ConnStream>(
                 }
                 let ok = if stream.is_tls()
                     && let Some(port) = timeouts.alt_svc_port
+                    && let Some(sep) = slice.windows(4).position(|w| w == b"\r\n\r\n")
                 {
-                    write_buf.clear();
-                    write_buf.extend_from_slice(slice);
-                    inject_http1_alt_svc(&mut write_buf, port);
+                    // Stream the static header block + injected Alt-Svc + shared RAM body slice
+                    // without copying the file body into the per-connection `write_buf`.
+                    let alt = format!("\r\nalt-svc: h3=\":{port}\"; ma=86400\r\n\r\n");
                     write_all_with_timeout(
                         &mut stream,
-                        &write_buf,
+                        &slice[..sep],
                         timeouts.read,
                         &mut timer,
                         &mut sleep_deadline_ms,
                     )
                     .await
+                        && write_all_with_timeout(
+                            &mut stream,
+                            alt.as_bytes(),
+                            timeouts.read,
+                            &mut timer,
+                            &mut sleep_deadline_ms,
+                        )
+                        .await
+                        && write_all_with_timeout(
+                            &mut stream,
+                            &slice[sep + 4..],
+                            timeouts.read,
+                            &mut timer,
+                            &mut sleep_deadline_ms,
+                        )
+                        .await
                 } else {
                     write_all_with_timeout(
                         &mut stream,

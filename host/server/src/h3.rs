@@ -27,6 +27,7 @@ use crate::pool::{DispatchError, WorkerPool};
 use crate::tenant::normalize_host;
 
 const MAX_CONCURRENT_H3_HANDSHAKES: usize = 128;
+const MAX_REQ_HEADER_BYTES: u64 = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const GRACEFUL_CLOSE_CAP: Duration = Duration::from_secs(5);
 
@@ -140,6 +141,11 @@ pub(crate) async fn serve_endpoint(
             .await;
         });
     }
+    // Stop accepting new QUIC connections immediately, but wait for in-flight H3 transfers
+    // to finish draining up to the shutdown deadline before hard-closing the endpoint.
+    endpoint.set_server_config(None);
+    let drain_deadline = tokio::time::Instant::now() + state.remaining_drain(shutdown_timeout);
+    tracker.wait_closed(drain_deadline).await;
     endpoint.close(0u32.into(), b"server shutting down");
 }
 
@@ -153,7 +159,9 @@ async fn serve_connection(
     shutdown_timeout: Duration,
 ) {
     let h3_quinn_conn = h3_quinn::Connection::new(quic_conn.clone());
-    let Ok(mut h3_conn) = h3::server::Connection::new(h3_quinn_conn).await else {
+    let mut builder = h3::server::builder();
+    builder.max_field_section_size(MAX_REQ_HEADER_BYTES);
+    let Ok(mut h3_conn) = builder.build(h3_quinn_conn).await else {
         return;
     };
 
@@ -193,12 +201,14 @@ async fn serve_connection(
                 }
             }
         } else {
+            let became_idle = idle_notify.notified();
             tokio::select! {
                 biased;
                 () = state.notified_shutdown() => {
                     graceful = true;
                     break;
                 }
+                () = became_idle => continue,
                 req = h3_conn.accept() => req,
             }
         };
@@ -223,7 +233,10 @@ async fn serve_connection(
     }
 
     if graceful {
-        let _ = h3_conn.shutdown(0).await;
+        // RFC 9114 §5.2: GOAWAY stream ID is the first stream ID that will NOT be processed.
+        // In `h3`, `shutdown(1)` advertises `last_accepted_stream + 4` so the client knows every
+        // already-accepted request (including writes) is being processed and must not be retried.
+        let _ = h3_conn.shutdown(1).await;
         let drain_budget = state
             .remaining_drain(shutdown_timeout)
             .min(GRACEFUL_CLOSE_CAP);
@@ -427,7 +440,14 @@ async fn serve_stream(
         let _ = send_response_timed(&mut send, interim, write_timeout).await;
     }
 
-    let body = match read_h3_body(recv, timeouts.max_body_bytes, timeouts.read).await {
+    let body = match read_h3_body(
+        recv,
+        timeouts.max_body_bytes,
+        converted.content_length,
+        timeouts.read,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(status) => {
             send_simple_h3(&mut send, status, is_head, write_timeout).await;
@@ -526,6 +546,7 @@ async fn serve_stream(
 async fn read_h3_body(
     mut recv: H3RecvStream,
     max_body: usize,
+    expected_len: Option<usize>,
     read_timeout: Duration,
 ) -> std::result::Result<Vec<u8>, u16> {
     let mut body = Vec::new();
@@ -548,6 +569,11 @@ async fn read_h3_body(
         if body.len().saturating_add(len) > max_body {
             return Err(413);
         }
+        if let Some(expected) = expected_len
+            && body.len().saturating_add(len) > expected
+        {
+            return Err(400);
+        }
         let mut cursor = chunk;
         while cursor.has_remaining() {
             let slice = cursor.chunk();
@@ -555,6 +581,11 @@ async fn read_h3_body(
             let n = slice.len();
             cursor.advance(n);
         }
+    }
+    if let Some(expected) = expected_len
+        && body.len() != expected
+    {
+        return Err(400);
     }
     Ok(body)
 }

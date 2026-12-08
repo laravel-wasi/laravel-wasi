@@ -252,7 +252,9 @@ fn load_certified_key_from_pem(
         );
     }
 
-    verify_leaf_validity_window(&certs[0], &source.cert_path)?;
+    for cert in &certs {
+        verify_leaf_validity_window(cert, &source.cert_path)?;
+    }
     if let Some(host) = expected_host {
         verify_leaf_matches_host(&certs[0], host, &source.cert_path)?;
     }
