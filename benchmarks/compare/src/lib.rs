@@ -120,6 +120,7 @@ async fn static_app_js() -> Response {
 fn web_routes(router: &mut Router) {
     router.get("/", counter_page);
     router.get("/about", about_page);
+    router.post("/increment", increment_count);
     router.get("/pkg/counter.js", static_counter_js);
     router.get("/build/assets/app.js", static_app_js);
 }

@@ -274,7 +274,18 @@ def main():
                         ("GET / (page)", "GET", "/", None, {}, b'"component":"Counter"'),
                         ("GET /about (page)", "GET", "/about", None, {}, b'"component":"About"'),
                         (
-                            "POST increment",
+                            "POST increment (web)",
+                            "POST",
+                            "/increment",
+                            b"current=41&operation_id=bench",
+                            {
+                                "Content-Type": "application/x-www-form-urlencoded",
+                                "Sec-Fetch-Site": "same-origin",
+                            },
+                            b"42",
+                        ),
+                        (
+                            "POST increment (api)",
                             "POST",
                             "/api/increment_count",
                             b"current=41&operation_id=bench",
@@ -289,7 +300,7 @@ def main():
                         ("GET / (page)", "GET", "/", None, {}, b"<h1>Counter</h1>"),
                         ("GET /about (page)", "GET", "/about", None, {}, b"<h1>About</h1>"),
                         (
-                            "POST increment",
+                            "POST increment (web)",
                             "POST",
                             proc_path,
                             b'[{"t":"u32","bits":32,"v":"41"}]',
@@ -297,6 +308,14 @@ def main():
                                 "Content-Type": "application/json",
                                 "Sec-Fetch-Site": "same-origin",
                             },
+                            b"42",
+                        ),
+                        (
+                            "POST increment (api)",
+                            "POST",
+                            "/api/increment_count",
+                            b"current=41&operation_id=bench",
+                            {"Content-Type": "application/x-www-form-urlencoded"},
                             b"42",
                         ),
                         ("GET /api/hello", "GET", "/api/hello", None, {}, b'"Hello, World!"'),
@@ -351,7 +370,13 @@ def main():
 
     print("\n=== MEDIAN SUMMARY (across rounds) ===")
     servers_order = ["native-inertia", "native-topcoat", "server-inertia", "server-topcoat"]
-    ep_order = ["GET / (page)", "GET /about (page)", "POST increment", "GET /api/hello"]
+    ep_order = [
+        "GET / (page)",
+        "GET /about (page)",
+        "POST increment (web)",
+        "POST increment (api)",
+        "GET /api/hello",
+    ]
     for ep in ep_order:
         print(f"\nEndpoint: {ep}")
         for srv in servers_order:

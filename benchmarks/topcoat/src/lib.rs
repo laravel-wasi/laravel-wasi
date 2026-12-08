@@ -6,18 +6,34 @@
 //! - `GET /api/hello` — Laravel JSON endpoint returning `{"message":"Hello, World!"}`
 
 use laravel::Application;
+use laravel::axum::Form;
 use laravel::foundation::ApplicationBuilder;
-use laravel::http::Json;
+use laravel::http::{IntoResponse, Json, Response, StatusCode};
 use laravel::routing::Router as LaravelRouter;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
 #[global_allocator]
 static ALLOCATOR: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
+#[derive(Debug, Deserialize)]
+struct IncrementInput {
+    current: u32,
+    #[serde(default)]
+    operation_id: String,
+}
+
 #[derive(Debug, Serialize)]
 struct HelloMessage {
     message: &'static str,
+}
+
+async fn increment_count(Form(input): Form<IncrementInput>) -> Response {
+    let _ = &input.operation_id;
+    match input.current.checked_add(1) {
+        Some(next) => Json(next).into_response(),
+        None => (StatusCode::BAD_REQUEST, "counter reached its maximum value").into_response(),
+    }
 }
 
 async fn hello() -> Json<HelloMessage> {
@@ -27,6 +43,7 @@ async fn hello() -> Json<HelloMessage> {
 }
 
 fn api_routes(router: &mut LaravelRouter) {
+    router.post("/increment_count", increment_count);
     router.get("/hello", hello);
 }
 
