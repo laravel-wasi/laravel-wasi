@@ -1,5 +1,6 @@
 /target
 /framework/target
+/host/shim/target
 /starter/target
 /starter/workers/target
 /starter/node_modules

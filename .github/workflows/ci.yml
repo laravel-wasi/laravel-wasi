@@ -448,3 +448,31 @@ jobs:
 
       - name: Check crates against ci/target-baseline.json
         run: ./scripts/check-targets.sh --mode "${{ matrix.mode }}"
+
+  containerd-shim:
+    name: Containerd Shim (containerd-shim-laravel-v1)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install protoc and libseccomp-dev
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libseccomp-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: containerd-shim
+          workspaces: host/shim -> target
+
+      - name: Format, clippy, and test containerd-shim-laravel
+        working-directory: host/shim
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --bin containerd-shim-laravel-v1

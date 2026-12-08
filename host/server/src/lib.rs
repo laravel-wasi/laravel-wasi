@@ -37,7 +37,7 @@ use wasmtime::Result;
 
 pub use crate::config::{AssetMount, EpochMode, ServerConfig};
 pub use crate::k8s::{LogFormat, MetricsMode, RuntimeState, detect_threads};
-pub use crate::pool::precompile_module;
+pub use crate::pool::{ModuleSource, precompile_bytes, precompile_module};
 pub use crate::tenant::TenantConfig;
 
 use crate::assets::AssetStore;
@@ -76,6 +76,12 @@ struct SharedEngineBundle {
 
 /// Run `laravel-wasi-server` (or precompile a `.cwasm` artifact and exit if `--precompile` is set).
 pub fn run(config: ServerConfig) -> Result<()> {
+    run_with_source(config, None)
+}
+
+/// Run `laravel-wasi-server` using an explicit [`ModuleSource`] (such as an in-memory OCI Wasm
+/// layer or node-side AOT artifact from `containerd-shim-laravel-v1`).
+pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> Result<()> {
     if let Some(ref output_path) = config.precompile {
         let input_path = config
             .module_path
@@ -91,7 +97,29 @@ pub fn run(config: ServerConfig) -> Result<()> {
     }
 
     let mut _engine_sets: Vec<EngineSet> = Vec::new();
-    let default_bundle: Option<SharedEngineBundle> = if let Some(ref path) = config.module_path {
+    let default_bundle: Option<SharedEngineBundle> = if let Some(src) = source {
+        let set = EngineSet::load_from_source(
+            src,
+            &config,
+            config.max_memory_mib,
+            config.instances_per_thread,
+        )?;
+        let assets = Arc::new(AssetStore::load(
+            &config.assets,
+            config.assets_cache_control.as_deref(),
+        )?);
+        let bundle = SharedEngineBundle {
+            primary: Arc::clone(&set.primary),
+            epoch_only: set.epoch_only.as_ref().map(Arc::clone),
+            epoch_paths: set.epoch_paths.clone(),
+            epoch_ticks: set.epoch_ticks,
+            max_memory_mib: config.max_memory_mib,
+            instances_per_thread: config.instances_per_thread,
+            assets,
+        };
+        _engine_sets.push(set);
+        Some(bundle)
+    } else if let Some(ref path) = config.module_path {
         let set = EngineSet::load_for(
             path,
             &config,

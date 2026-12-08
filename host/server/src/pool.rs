@@ -1,6 +1,6 @@
 //! Wasmtime engine builder, pooling allocator, epoch interruption, and per-worker instance pool.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -64,17 +64,25 @@ fn extract_core_module(raw: Vec<u8>) -> Result<Vec<u8>> {
     }
 }
 
-/// AOT-compiles `input_path` (core `.wasm` or component `.wasm`) to a native `.cwasm` artifact at
-/// `output_path` using the exact Cranelift/SIMD/epoch flags used at runtime.
-pub fn precompile_module(
-    input_path: &Path,
-    output_path: &Path,
-    target: Option<&str>,
-    epoch_enabled: bool,
-) -> Result<()> {
-    let raw = std::fs::read(input_path)
-        .with_context(|| format!("failed to read {}", input_path.display()))?;
-    let core_bytes = extract_core_module(raw)?;
+/// Input source for loading a Mailbox v2 Wasm module into [`crate::run_with_source`].
+#[derive(Debug, Clone)]
+pub enum ModuleSource {
+    /// Load a `.wasm` or precompiled `.cwasm` module from disk.
+    File(PathBuf),
+    /// Load a module directly from memory (e.g. an OCI `application/wasm` layer or
+    /// containerd node-side AOT cache artifact when `precompiled` is true).
+    Bytes {
+        /// Raw `.wasm` bytes or trusted node-side `.cwasm` bytes.
+        bytes: Vec<u8>,
+        /// True when `bytes` is a trusted precompiled Wasmtime `.cwasm` artifact.
+        precompiled: bool,
+    },
+}
+
+/// AOT-compiles raw `.wasm` (core or component) bytes into a native `.cwasm` artifact using the
+/// exact Cranelift/SIMD/epoch flags used at runtime.
+pub fn precompile_bytes(raw: &[u8], target: Option<&str>, epoch_enabled: bool) -> Result<Vec<u8>> {
+    let core_bytes = extract_core_module(raw.to_vec())?;
 
     let mut wcfg = Config::new();
     wcfg.cranelift_opt_level(OptLevel::Speed);
@@ -87,7 +95,20 @@ pub fn precompile_module(
     }
 
     let engine = Engine::new(&wcfg)?;
-    let artifact = engine.precompile_module(&core_bytes)?;
+    engine.precompile_module(&core_bytes)
+}
+
+/// AOT-compiles `input_path` (core `.wasm` or component `.wasm`) to a native `.cwasm` artifact at
+/// `output_path` using the exact Cranelift/SIMD/epoch flags used at runtime.
+pub fn precompile_module(
+    input_path: &Path,
+    output_path: &Path,
+    target: Option<&str>,
+    epoch_enabled: bool,
+) -> Result<()> {
+    let raw = std::fs::read(input_path)
+        .with_context(|| format!("failed to read {}", input_path.display()))?;
+    let artifact = precompile_bytes(&raw, target, epoch_enabled)?;
     let tmp = output_path.with_extension("cwasm.tmp");
     std::fs::write(&tmp, &artifact)
         .with_context(|| format!("failed to write {}", tmp.display()))?;
@@ -101,10 +122,15 @@ pub fn precompile_module(
     Ok(())
 }
 
+enum CompiledInput<'a> {
+    CoreBytes(&'a [u8]),
+    PrecompiledFile(&'a Path),
+    PrecompiledBytes(&'a [u8]),
+}
+
 impl CompiledEngine {
     fn build(
-        core_bytes: Option<&[u8]>,
-        cwasm_path: Option<&Path>,
+        input: CompiledInput<'_>,
         cfg: &ServerConfig,
         epoch_enabled: bool,
         max_memory_mib: usize,
@@ -134,12 +160,16 @@ impl CompiledEngine {
         }
 
         let engine = Engine::new(&wcfg)?;
-        let module = if let Some(path) = cwasm_path {
-            // SAFETY: user-supplied precompiled AOT artifact for this exact Wasmtime version.
-            unsafe { Module::deserialize_file(&engine, path)? }
-        } else {
-            let bytes = core_bytes.context("missing Wasm module bytes")?;
-            Module::new(&engine, bytes)?
+        let module = match input {
+            CompiledInput::PrecompiledFile(path) => {
+                // SAFETY: operator-supplied precompiled AOT artifact for this exact Wasmtime version.
+                unsafe { Module::deserialize_file(&engine, path)? }
+            }
+            CompiledInput::PrecompiledBytes(bytes) => {
+                // SAFETY: trusted node-side AOT cache artifact compiled by this exact Wasmtime version.
+                unsafe { Module::deserialize(&engine, bytes)? }
+            }
+            CompiledInput::CoreBytes(bytes) => Module::new(&engine, bytes)?,
         };
 
         let mut linker: Linker<GuestState> = Linker::new(&engine);
@@ -189,14 +219,58 @@ impl EngineSet {
             Some(extract_core_module(raw)?)
         };
 
-        let cwasm_path = is_cwasm.then_some(module_path);
-        let core_slice = owned_core.as_deref();
+        let input = if is_cwasm {
+            CompiledInput::PrecompiledFile(module_path)
+        } else {
+            CompiledInput::CoreBytes(owned_core.as_deref().context("missing Wasm module bytes")?)
+        };
+        Self::load_input(input, is_cwasm, cfg, max_memory_mib, instances_per_thread)
+    }
 
+    pub(crate) fn load_from_source(
+        source: &ModuleSource,
+        cfg: &ServerConfig,
+        max_memory_mib: usize,
+        instances_per_thread: usize,
+    ) -> Result<Self> {
+        match source {
+            ModuleSource::File(path) => {
+                Self::load_for(path, cfg, max_memory_mib, instances_per_thread)
+            }
+            ModuleSource::Bytes { bytes, precompiled } => {
+                if *precompiled {
+                    Self::load_input(
+                        CompiledInput::PrecompiledBytes(bytes),
+                        true,
+                        cfg,
+                        max_memory_mib,
+                        instances_per_thread,
+                    )
+                } else {
+                    let core = extract_core_module(bytes.clone())?;
+                    Self::load_input(
+                        CompiledInput::CoreBytes(&core),
+                        false,
+                        cfg,
+                        max_memory_mib,
+                        instances_per_thread,
+                    )
+                }
+            }
+        }
+    }
+
+    fn load_input(
+        input: CompiledInput<'_>,
+        is_cwasm: bool,
+        cfg: &ServerConfig,
+        max_memory_mib: usize,
+        instances_per_thread: usize,
+    ) -> Result<Self> {
         let (primary, epoch_only, epoch_paths) = match &cfg.epoch_mode {
             EpochMode::Always => {
                 let eng = CompiledEngine::build(
-                    core_slice,
-                    cwasm_path,
+                    input,
                     cfg,
                     true,
                     max_memory_mib,
@@ -215,31 +289,24 @@ impl EngineSet {
                 (Arc::new(eng), None, Vec::new())
             }
             EpochMode::Disabled => {
-                let eng = CompiledEngine::build(
-                    core_slice,
-                    cwasm_path,
-                    cfg,
-                    false,
-                    max_memory_mib,
-                    instances_per_thread,
-                )
-                .map_err(|e| {
-                    if is_cwasm {
-                        e.context(
-                            "failed to deserialize .cwasm with --no-epoch; \
+                let eng =
+                    CompiledEngine::build(input, cfg, false, max_memory_mib, instances_per_thread)
+                        .map_err(|e| {
+                            if is_cwasm {
+                                e.context(
+                                    "failed to deserialize .cwasm with --no-epoch; \
                              recompile the .cwasm without epoch interruption or omit --no-epoch",
-                        )
-                    } else {
-                        e
-                    }
-                })?;
+                                )
+                            } else {
+                                e
+                            }
+                        })?;
                 (Arc::new(eng), None, Vec::new())
             }
             EpochMode::Paths(paths) => {
                 if is_cwasm {
                     let guarded = CompiledEngine::build(
-                        core_slice,
-                        cwasm_path,
+                        input,
                         cfg,
                         true,
                         max_memory_mib,
@@ -254,17 +321,21 @@ impl EngineSet {
                     })?;
                     (Arc::new(guarded), None, paths.clone())
                 } else {
+                    let core = match input {
+                        CompiledInput::CoreBytes(b) => b,
+                        CompiledInput::PrecompiledFile(_) | CompiledInput::PrecompiledBytes(_) => {
+                            unreachable!("handled by is_cwasm branch")
+                        }
+                    };
                     let fast = Arc::new(CompiledEngine::build(
-                        core_slice,
-                        None,
+                        CompiledInput::CoreBytes(core),
                         cfg,
                         false,
                         max_memory_mib,
                         instances_per_thread,
                     )?);
                     let guarded = Arc::new(CompiledEngine::build(
-                        core_slice,
-                        None,
+                        CompiledInput::CoreBytes(core),
                         cfg,
                         true,
                         max_memory_mib,
@@ -1080,5 +1151,22 @@ mod tests {
             .dispatch(0, &long_target, &headers, b"", false, &mut out)
             .expect("cleartext dispatch succeeds");
         assert_eq!(clear_status, 400);
+    }
+
+    #[test]
+    fn precompile_bytes_roundtrips_via_module_source_bytes() {
+        let minimal_wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let artifact = precompile_bytes(&minimal_wasm, None, true).expect("precompile_bytes");
+        assert!(artifact.starts_with(b"\x7fELF"), "expected ELF .cwasm");
+
+        let cfg = ServerConfig::from_env_and_args(&[], std::iter::empty::<String>(), true)
+            .expect("default config");
+        let src = ModuleSource::Bytes {
+            bytes: artifact,
+            precompiled: true,
+        };
+        let set = EngineSet::load_from_source(&src, &cfg, 64, 1)
+            .expect("EngineSet deserializes precompiled ModuleSource::Bytes");
+        assert!(set.primary.epoch_enabled);
     }
 }
