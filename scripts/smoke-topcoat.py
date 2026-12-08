@@ -194,17 +194,39 @@ def verify_target(label: str, port: int, check_custom_assets: bool) -> None:
         assert status == 304, f"[{label}] If-None-Match expected 304, got {status}"
 
         status, hdrs, _, hashed_css = http_request(
-            port, "GET", "/_topcoat/assets/app-a1b2c3d4.css"
+            port, "GET", "/_topcoat/assets/app-0123456789abcdef.css"
         )
         assert status == 200 and b"font-weight: 700;" in hashed_css, (
-            f"[{label}] GET /_topcoat/assets/app-a1b2c3d4.css failed: {status}"
+            f"[{label}] GET /_topcoat/assets/app-0123456789abcdef.css failed: {status}"
         )
         assert "immutable" in hdrs.get("cache-control", ""), (
-            f"[{label}] fingerprinted CSS not immutable: {hdrs}"
+            f"[{label}] 16-hex Topcoat CSS not immutable: {hdrs}"
+        )
+
+        status, hdrs, _, svg_body = http_request(
+            port, "GET", "/_topcoat/assets/brand%20logo-0123456789abcdef.svg"
+        )
+        assert status == 200 and b"<svg" in svg_body, (
+            f"[{label}] escaped Topcoat SVG failed: {status} {svg_body!r}"
+        )
+        assert "image/svg+xml" in hdrs.get("content-type", ""), (
+            f"[{label}] bad SVG content-type: {hdrs}"
+        )
+
+        status, hdrs, _, mod_body = http_request(
+            port, "GET", "/_topcoat/assets/mod-0123456789abcdef.bundle"
+        )
+        assert status == 200 and b"export const ok" in mod_body, (
+            f"[{label}] custom-extension Topcoat module failed: {status} {mod_body!r}"
+        )
+        assert "text/javascript" in hdrs.get("content-type", ""), (
+            f"[{label}] manifest content_type ignored for .bundle: {hdrs}"
         )
 
         status, _, _, _ = http_request(port, "GET", "/_topcoat/assets/../secret.txt")
         assert status != 200, f"[{label}] path traversal unexpectedly returned 200"
+        status, _, _, _ = http_request(port, "GET", "/_topcoat/assets/%2e%2e/secret.txt")
+        assert status != 200, f"[{label}] encoded path traversal unexpectedly returned 200"
 
     print(f"OK [{label}] all Topcoat smoke checks passed", flush=True)
 
@@ -277,7 +299,19 @@ def main() -> int:
         assets_dir = tmp_path / "public" / "_topcoat" / "assets"
         assets_dir.mkdir(parents=True)
         (assets_dir / "app.css").write_text("body { color: rebeccapurple; }\n")
-        (assets_dir / "app-a1b2c3d4.css").write_text("h1 { font-weight: 700; }\n")
+        (assets_dir / "app-0123456789abcdef.css").write_text("h1 { font-weight: 700; }\n")
+        (assets_dir / "brand logo-0123456789abcdef.svg").write_text("<svg></svg>\n")
+        (assets_dir / "mod-0123456789abcdef.bundle").write_text("export const ok = 1;\n")
+        (assets_dir / "manifest.toml").write_text(
+            """version = 1
+
+[[assets]]
+id = 1
+file = "mod-0123456789abcdef.bundle"
+hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+content_type = "text/javascript; charset=utf-8"
+"""
+        )
 
         if "native" in targets:
             port = free_port()

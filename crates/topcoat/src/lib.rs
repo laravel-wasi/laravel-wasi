@@ -239,15 +239,8 @@ pub fn hosted_assets_with_runtime(
     let mut manifest = Manifest::parse(manifest_toml)
         .map_err(|e| format!("invalid Topcoat asset manifest: {e}"))?;
     let runtime_entry = runtime_manifest_entry();
-    if let Some(existing) = manifest
-        .assets
-        .iter_mut()
-        .find(|entry| entry.id == runtime_entry.id)
-    {
-        *existing = runtime_entry;
-    } else {
-        manifest.assets.push(runtime_entry);
-    }
+    manifest.assets.retain(|entry| entry.id != runtime_entry.id);
+    manifest.assets.push(runtime_entry);
     Ok(AssetConfig::hosted_at(base_url, manifest))
 }
 
@@ -387,8 +380,14 @@ content_type = "text/css; charset=utf-8"
 
 [[assets]]
 id = {runtime_id}
-file = "stale-topcoat.js"
+file = "stale-topcoat-1.js"
 hash = "1111111111111111111111111111111111111111111111111111111111111111"
+content_type = "text/javascript; charset=utf-8"
+
+[[assets]]
+id = {runtime_id}
+file = "stale-topcoat-2.js"
+hash = "2222222222222222222222222222222222222222222222222222222222222222"
 content_type = "text/javascript; charset=utf-8"
 "#
         );
@@ -396,7 +395,7 @@ content_type = "text/javascript; charset=utf-8"
         assert_eq!(cfg.base_url(), DEFAULT_ASSET_BASE_URL);
 
         // Verify the runtime script resolves to our content-hashed CSRF-shimmed URL,
-        // NOT stale-topcoat.js, and invalid manifests are rejected.
+        // NOT either stale runtime entry, and invalid manifests are rejected.
         let router = module_router!()
             .discover()
             .assets(cfg)
@@ -416,8 +415,8 @@ content_type = "text/javascript; charset=utf-8"
             "expected {RUNTIME_SCRIPT_PATH} in HTML: {html}"
         );
         assert!(
-            !html.contains("stale-topcoat.js"),
-            "stale runtime entry should have been replaced: {html}"
+            !html.contains("stale-topcoat-1.js") && !html.contains("stale-topcoat-2.js"),
+            "stale runtime entries should have been replaced: {html}"
         );
         assert!(hosted_assets_with_runtime(DEFAULT_ASSET_BASE_URL, "bad = [").is_err());
     }
