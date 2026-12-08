@@ -78,10 +78,60 @@ impl laravel::foundation::ServiceProvider for WcgiMemoryMigrateProvider {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+fn sanitize_wcgi_log_channel(raw: &str) -> String {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mapped = if trimmed.eq_ignore_ascii_case("stdout") {
+            "stderr"
+        } else {
+            trimmed
+        };
+        if !out
+            .iter()
+            .any(|existing: &&str| existing.eq_ignore_ascii_case(mapped))
+        {
+            out.push(mapped);
+        }
+    }
+    if out.is_empty() {
+        "stderr".to_owned()
+    } else {
+        out.join(",")
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
 async fn boot_wcgi_router() -> Result<axum::Router, String> {
-    let builder = app::app::configure().with_providers(|providers| {
-        providers.add(WcgiMemoryMigrateProvider);
-    });
+    let mut overrides: Vec<(&'static str, String)> = Vec::new();
+
+    // WCGI reserves stdout strictly for CGI response headers + body; redirect any configured
+    // `stdout` log channel to `stderr` (deduplicating if `stderr` is already listed).
+    if let Ok(raw) = std::env::var("LOG_CHANNEL")
+        && raw
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("stdout"))
+    {
+        overrides.push(("LOG_CHANNEL", sanitize_wcgi_log_channel(&raw)));
+    }
+
+    // Ephemeral in-memory WCGI invocations cannot persist replay-protection nonces across
+    // requests (CWE-294), so disable the signed management bridge whenever the database is
+    // in-memory. Deployments backed by a durable database keep the bridge enabled.
+    if is_ephemeral_memory_db() {
+        overrides.push(("LARAVEL_WASI_CONSOLE", "false".to_owned()));
+        overrides.push(("LARAVEL_WASI_QUEUE_WORK", "false".to_owned()));
+        overrides.push(("LARAVEL_WASI_SCHEDULE_RUN", "false".to_owned()));
+    }
+
+    let builder = app::app::configure()
+        .with_envs(overrides)
+        .with_providers(|providers| {
+            providers.add(WcgiMemoryMigrateProvider);
+        });
     let router = laravel::__wasi::router(builder).await?;
 
     Ok(axum::Router::new()

@@ -442,6 +442,7 @@ def run_wasmer_cgi(
     path_info: str,
     *,
     database_url: str | None = "wasi-sqlite::memory:",
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, list[str]], str]:
     cmd = [
         str(wasmer_bin),
@@ -463,6 +464,9 @@ def run_wasmer_cgi(
     ]
     if database_url is not None:
         cmd.extend(["--env", f"DATABASE_URL={database_url}"])
+    if extra_env:
+        for key, value in extra_env.items():
+            cmd.extend(["--env", f"{key}={value}"])
     cmd.append(str(wasm_path))
     proc = subprocess.run(
         cmd,
@@ -474,6 +478,8 @@ def run_wasmer_cgi(
     if proc.returncode != 0:
         raise RuntimeError(f"wasmer run {method} {path_info} failed ({proc.returncode}): {proc.stderr.strip()}")
     raw = proc.stdout
+    if not raw.startswith("Status: "):
+        raise RuntimeError(f"wasmer WCGI {method} {path_info} stdout must start with 'Status: ', got: {raw[:200]!r}")
     sep = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
     if sep not in raw:
         raise RuntimeError(f"wasmer WCGI {method} {path_info} missing CGI header separator: {raw[:200]!r}")
@@ -562,9 +568,21 @@ def smoke_wasmer(cli_bin: Path, tmp: Path) -> str:
     if not status.startswith("200"):
         raise RuntimeError(f"wasmer WCGI GET /up without DATABASE_URL failed: status={status!r}")
 
+    # Verify LOG_CHANNEL=stdout + LOG_LEVEL=debug is redirected to stderr and never corrupts CGI stdout.
+    status, _, _ = run_wasmer_cgi(
+        wasmer_bin,
+        wasm_path,
+        "GET",
+        "/",
+        extra_env={"LOG_CHANNEL": "stdout", "LOG_LEVEL": "debug"},
+    )
+    if not status.startswith("200"):
+        raise RuntimeError(f"wasmer WCGI GET / with LOG_CHANNEL=stdout failed: status={status!r}")
+
+    # With ephemeral in-memory DB, management bridge must be disabled (404) to prevent CWE-294 nonce replay.
     status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "POST", "/__laravel/console")
-    if status.startswith("404"):
-        raise RuntimeError(f"wasmer WCGI management bridge /__laravel/console returned 404 (not mounted)")
+    if not status.startswith("404"):
+        raise RuntimeError(f"wasmer WCGI management bridge should be disabled on ephemeral memory DB, got {status!r}")
 
     status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/nonexistent")
     if not status.startswith("404"):
