@@ -2780,6 +2780,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-wasi-wcgi"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http",
+ "http-body-util",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "laravel-wasi-wit-check"
 version = "0.1.0"
 dependencies = [

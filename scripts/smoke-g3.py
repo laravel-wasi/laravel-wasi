@@ -425,12 +425,179 @@ def smoke_azure(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         stop_proc(proc)
 
 
+def find_wasmer_bin() -> Path:
+    local = ROOT / ".wasmer" / "bin" / "wasmer"
+    if local.is_file():
+        return local
+    found = shutil.which("wasmer")
+    if found:
+        return Path(found)
+    raise RuntimeError("wasmer not found (run ./scripts/install-wasmer.sh or put `wasmer` on PATH)")
+
+
+def run_wasmer_cgi(
+    wasmer_bin: Path,
+    wasm_path: Path,
+    method: str,
+    path_info: str,
+    *,
+    database_url: str | None = "wasi-sqlite::memory:",
+    extra_env: dict[str, str] | None = None,
+) -> tuple[str, dict[str, list[str]], str]:
+    cmd = [
+        str(wasmer_bin),
+        "run",
+        "--env",
+        f"REQUEST_METHOD={method}",
+        "--env",
+        f"PATH_INFO={path_info}",
+        "--env",
+        "SERVER_NAME=localhost",
+        "--env",
+        "SERVER_PORT=8000",
+        "--env",
+        "APP_ENV=production",
+        "--env",
+        f"APP_KEY={APP_KEY}",
+        "--env",
+        "SESSION_DRIVER=cookie",
+    ]
+    if database_url is not None:
+        cmd.extend(["--env", f"DATABASE_URL={database_url}"])
+    if extra_env:
+        for key, value in extra_env.items():
+            cmd.extend(["--env", f"{key}={value}"])
+    cmd.append(str(wasm_path))
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"wasmer run {method} {path_info} failed ({proc.returncode}): {proc.stderr.strip()}")
+    raw = proc.stdout
+    if not raw.startswith("Status: "):
+        raise RuntimeError(f"wasmer WCGI {method} {path_info} stdout must start with 'Status: ', got: {raw[:200]!r}")
+    sep = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
+    if sep not in raw:
+        raise RuntimeError(f"wasmer WCGI {method} {path_info} missing CGI header separator: {raw[:200]!r}")
+    head, body = raw.split(sep, 1)
+    status = ""
+    headers: dict[str, list[str]] = {}
+    for line in head.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        val = v.strip()
+        if kl == "status":
+            status = val
+        else:
+            headers.setdefault(kl, []).append(val)
+    return status, headers, body
+
+
+def smoke_wasmer(cli_bin: Path, tmp: Path) -> str:
+    wasmer_bin = find_wasmer_bin()
+    wasm_path = STARTER / "wasmer" / "target" / "wasm32-wasip1" / "release" / "laravel-wasi-starter-wasmer.wasm"
+    if not wasm_path.is_file():
+        raise RuntimeError(f"missing WCGI wasm binary: {wasm_path} (build starter/wasmer for wasm32-wasip1)")
+
+    out = tmp / "wasmer"
+    run_cli_package(cli_bin, "wasmer", out)
+    wasmer_toml = (out / "wasmer.toml").read_text(encoding="utf-8")
+    app_yaml = (out / "app.yaml").read_text(encoding="utf-8")
+    if 'runner = "https://webc.org/runner/wcgi"' not in wasmer_toml:
+        raise RuntimeError("generated wasmer.toml missing WCGI runner URL")
+    if "kind: wasmer.io/App.v0" not in app_yaml:
+        raise RuntimeError("generated app.yaml missing wasmer.io/App.v0 kind")
+
+    webc_path = out / "starter.webc"
+    build = subprocess.run(
+        [str(wasmer_bin), "package", "build", str(out), "-o", str(webc_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if build.returncode != 0 or not webc_path.is_file():
+        raise RuntimeError(f"wasmer package build failed ({build.returncode}): {build.stderr.strip()}")
+
+    status, _, body = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/up")
+    if not status.startswith("200") or "Application up" not in body:
+        raise RuntimeError(f"wasmer WCGI GET /up failed: status={status!r}")
+
+    status, headers, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/")
+    if not status.startswith("200"):
+        raise RuntimeError(f"wasmer WCGI GET / failed: status={status!r}")
+    cookies = headers.get("set-cookie", [])
+    if not any("XSRF-TOKEN=" in c for c in cookies) or not any("laravel_session=" in c for c in cookies):
+        raise RuntimeError(f"wasmer WCGI GET / missing expected cookies: {cookies!r}")
+
+    status, headers, body = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/login")
+    if not status.startswith("200") or "data-page" not in body:
+        raise RuntimeError(f"wasmer WCGI GET /login failed: status={status!r}")
+
+    import re
+
+    asset_match = re.search(r'src="(/build/assets/[^"]+\.js)"', body)
+    if not asset_match:
+        raise RuntimeError("wasmer WCGI GET /login HTML missing /build/assets/*.js bundle tag")
+    asset_path = asset_match.group(1)
+    status, headers, asset_body = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", asset_path)
+    ct = ",".join(headers.get("content-type", []))
+    if not status.startswith("200") or "javascript" not in ct or len(asset_body) < 100:
+        raise RuntimeError(f"wasmer WCGI GET {asset_path} failed: status={status!r} ct={ct!r} len={len(asset_body)}")
+
+    status, _, posts_body = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/posts")
+    if not status.startswith("200"):
+        raise RuntimeError(f"wasmer WCGI GET /posts failed: status={status!r} body={posts_body[:200]!r}")
+    posts = json.loads(posts_body)
+    if not isinstance(posts, list):
+        raise RuntimeError(f"wasmer WCGI GET /posts expected JSON list, got: {posts!r}")
+
+    status, _, posts_alias_body = run_wasmer_cgi(
+        wasmer_bin, wasm_path, "GET", "/posts", database_url="wasi-sqlite://memory"
+    )
+    if not status.startswith("200") or not isinstance(json.loads(posts_alias_body), list):
+        raise RuntimeError(f"wasmer WCGI GET /posts (wasi-sqlite://memory) failed: status={status!r}")
+
+    status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/up", database_url=None)
+    if not status.startswith("200"):
+        raise RuntimeError(f"wasmer WCGI GET /up without DATABASE_URL failed: status={status!r}")
+
+    # Verify LOG_CHANNEL=stdout (both unquoted and quoted) + LOG_LEVEL=debug is redirected to stderr.
+    for channel in ("stdout", '"stdout"'):
+        status, _, _ = run_wasmer_cgi(
+            wasmer_bin,
+            wasm_path,
+            "GET",
+            "/",
+            extra_env={"LOG_CHANNEL": channel, "LOG_LEVEL": "debug"},
+        )
+        if not status.startswith("200"):
+            raise RuntimeError(f"wasmer WCGI GET / with LOG_CHANNEL={channel} failed: status={status!r}")
+
+    # With ephemeral in-memory DB, management bridge must be disabled (404) to prevent CWE-294 nonce replay.
+    status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "POST", "/__laravel/console")
+    if not status.startswith("404"):
+        raise RuntimeError(f"wasmer WCGI management bridge should be disabled on ephemeral memory DB, got {status!r}")
+
+    status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/nonexistent")
+    if not status.startswith("404"):
+        raise RuntimeError(f"wasmer WCGI GET /nonexistent expected 404, got {status!r}")
+
+    return "packaged wasmer.toml (wcgi) + app.yaml + .webc build + Wasmer WCGI /up, /, /login, /build asset, /posts, 404 verified"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run G3 deploy smoke tests across packaged starter emulators")
     parser.add_argument(
         "--targets",
-        default="spin,workerd,cloudrun,lambda,azure",
-        help="Comma-separated emulators: spin,workerd,cloudrun,lambda,azure",
+        default="spin,workerd,cloudrun,lambda,azure,wasmer",
+        help="Comma-separated emulators: spin,workerd,cloudrun,lambda,azure,wasmer",
     )
     parser.add_argument("--output", default="", help="Optional JSON report path")
     args = parser.parse_args()
@@ -463,6 +630,8 @@ def main() -> int:
                     detail = smoke_lambda(cli_bin, host_bin, tmp)
                 elif target == "azure":
                     detail = smoke_azure(cli_bin, host_bin, tmp)
+                elif target == "wasmer":
+                    detail = smoke_wasmer(cli_bin, tmp)
                 else:
                     raise RuntimeError(f"unknown emulator target: {target}")
                 elapsed_ms = int((time.monotonic() - t0) * 1000)

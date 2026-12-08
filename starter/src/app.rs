@@ -4,10 +4,10 @@ use laravel::foundation::ApplicationBuilder;
 use crate::http::middleware::handle_inertia_requests::HandleInertiaRequests;
 use crate::routes;
 
-laravel::db::migrations!(fn migrations = "database/migrations");
+laravel::db::migrations!(pub fn migrations = "database/migrations");
 
 pub fn configure() -> ApplicationBuilder {
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))]
     {
         // Register the `default` Spin/host SQLite binding when available so
         // `DATABASE_URL = "wasi-sqlite://default"` works on both `laravel-wasi-host` and Spin.

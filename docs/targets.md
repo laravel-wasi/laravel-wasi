@@ -59,6 +59,12 @@
 - **EC2:** Emits a `systemd` unit running `laravel-wasi-host` against the deployed `laravel.toml` (component upgrades require only updating `app.component` and restarting the unit unless `--component` was pinned).
 - **Azure Functions:** Emits a custom handler (`host.json` + `http/function.json`) launching `laravel-wasi-host` directly with `127.0.0.1:%FUNCTIONS_CUSTOMHANDLER_PORT%`.
 
+### Wasmer / Wasmer Edge (WCGI)
+
+- **Stock `rustc` (`wasm32-wasip1`):** Uses `crates/wcgi` (`laravel-wasi-wcgi`) to parse CGI/1.1 env vars and `stdin`, dispatch into the application's existing `axum::Router` via `tower::ServiceExt::oneshot`, and write CGI headers + body to `stdout` — no `wasix-org/rust` fork and no `tokio::net`.
+- **Packaging:** `laravel-wasi package wasmer` generates `wasmer.toml` (`runner = "https://webc.org/runner/wcgi"`) and `app.yaml` (`kind: wasmer.io/App.v0`) for `wasmer package build .` and `wasmer deploy`. Local testing on Wasmer `v7.6.0` uses direct CGI invocation (`wasmer run --env REQUEST_METHOD=GET ... <wasm>`) because `wasmer run .` on 7.6.0 only dispatches `WasiRunner`.
+- **Limits:** Runs per-request over CGI/1.1 without outbound TCP/HTTP sockets (`laravel-rust-client` returns a clear runtime error on `wasm32-wasip1`). Use `SESSION_DRIVER=cookie` and embed Vite browser assets in the WCGI entrypoint (as in `starter/wasmer`); `DATABASE_URL=wasi-sqlite::memory:` initializes schema per invocation for stateless demos (writes do not persist across CGI requests).
+
 ### Blocked upstream
 
-- **Wasmer / WASIX:** Empirically audited and blocked upstream on `wasix-org/rust` MSRV (< 1.99), `getrandom`, and `tokio::net`; see [Wasmer / WASIX Assessment](wasmer-wasix.md) for the exact blockers and revisit criteria.
+- **Native Wasmer / WASIX sockets (`wasm32-wasmer-wasi`):** Empirically audited and still blocked upstream on `wasix-org/rust` MSRV (< 1.99), `getrandom`, and `tokio::net`; see [Wasmer / WASIX Assessment](wasmer-wasix.md) for the exact blockers and revisit criteria. Use the supported Wasmer WCGI target above in the meantime.

@@ -8,7 +8,7 @@ To regenerate locally:
 
 ```sh
 cargo run -p laravel-wasi-conformance -- --targets native,host,spin,workerd --strict --format json --output target/conformance-matrix.json
-./scripts/smoke-g3.sh --targets spin,workerd,cloudrun,lambda,azure --output target/g3-deploy-smoke.json
+./scripts/smoke-g3.sh --targets spin,workerd,cloudrun,lambda,azure,wasmer --output target/g3-deploy-smoke.json
 python3 scripts/generate-support-matrix.py --input target/conformance-matrix.json --deploy-json target/g3-deploy-smoke.json
 ```
 
@@ -58,5 +58,6 @@ python3 scripts/generate-support-matrix.py --input target/conformance-matrix.jso
 | `cloudrun` | PASS | packaged GCP Dockerfile + service.yaml verified host $PORT contract |
 | `lambda` | PASS | packaged Lambda Web Adapter Dockerfile + SAM template.yaml + host /up contract verified |
 | `azure` | PASS | packaged Azure host.json (%FUNCTIONS_CUSTOMHANDLER_PORT%) + function.json host contract verified |
+| `wasmer` | PASS | packaged wasmer.toml (wcgi) + app.yaml + .webc build + Wasmer WCGI /up, /, /login, /build asset, /posts, 404 verified |
 
 See [Targets & Per-Target Limits](targets.md) for runtime caveats and [Benchmarks & Budgets](benchmarks.md) for latency and binary-size gates.
