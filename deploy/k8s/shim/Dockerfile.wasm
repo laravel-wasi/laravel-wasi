@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+# Pure `FROM scratch` Wasm OCI image for `containerd-shim-laravel-v1` (RuntimeClass: laravel).
+# Contains NO OS, NO libc, and NO host binary — only the Mailbox v2 core Wasm module
+# and optional static browser assets.
+#
+# Note: `docker build` `COPY` emits a standard filesystem layer (so `LaravelSandbox`
+# compiles `/core.wasm` on pod start and rejects untrusted `.cwasm` files from
+# image rootfs). To use containerd's node-side AOT content-store cache
+# (`LaravelCompiler`), publish the core module as an `application/wasm` OCI layer
+# (see deploy/k8s/shim/README.md).
+#
+# Build from a staging directory containing:
+#   app/core.wasm          (Mailbox v2 core Wasm module)
+#   app/public/pkg/...     (optional static assets)
+#
+# Example:
+#   docker build -f deploy/k8s/shim/Dockerfile.wasm -t ghcr.io/example/laravel-wasi-app:wasm /tmp/laravel-wasm-ctx
+
+FROM scratch
+COPY app/core.wasm /core.wasm
+COPY app/public/pkg /public/pkg
+ENTRYPOINT ["/core.wasm"]

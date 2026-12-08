@@ -1,0 +1,36 @@
+[package]
+name = "containerd-shim-laravel"
+description = "containerd-shim-wasm (runwasi) runtime for FROM scratch laravel-wasi OCI images."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/laravel-wasi/laravel-wasi"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[[bin]]
+name = "containerd-shim-laravel-v1"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+containerd-shim-wasm = "1.0.1"
+laravel-wasi-server = { path = "../server" }
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+oci-spec = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[workspace]

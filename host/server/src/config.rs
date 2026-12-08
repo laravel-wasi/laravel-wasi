@@ -1,5 +1,6 @@
 //! CLI and environment configuration for `laravel-wasi-server`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -84,62 +85,132 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Parse configuration from command-line arguments (excluding `argv[0]`) and environment variables.
+    /// Parse configuration from command-line arguments (excluding `argv[0]`) and process environment.
     pub fn from_args<I>(args: I) -> Result<Self>
     where
         I: IntoIterator<Item = String>,
     {
-        let mut listen: SocketAddr = env_parse("LARAVEL_WASI_ADDR")?
+        Self::parse_with_env(|name| std::env::var(name).ok(), args, false)
+    }
+
+    /// Parse configuration from explicit OCI/container `KEY=VALUE` environment strings and CLI
+    /// arguments. Non-`LARAVEL_WASI_*` container env vars (such as `APP_KEY`, `APP_URL`,
+    /// `DATABASE_URL`) are forwarded into `config.envs` for the Laravel guest unless overridden
+    /// by an explicit `--env` flag.
+    pub fn from_env_and_args<I>(
+        env_entries: &[String],
+        args: I,
+        allow_missing_module: bool,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut env_map: HashMap<String, String> = HashMap::with_capacity(env_entries.len());
+        let mut guest_env_order: Vec<String> = Vec::new();
+        for entry in env_entries {
+            if let Some((k, v)) = entry.split_once('=') {
+                if !k.starts_with("LARAVEL_WASI_")
+                    && k != "TOKIO_WORKER_THREADS"
+                    && !env_map.contains_key(k)
+                {
+                    guest_env_order.push(k.to_owned());
+                }
+                env_map.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        let mut cfg = Self::parse_with_env(
+            |name| env_map.get(name).cloned(),
+            args,
+            allow_missing_module,
+        )?;
+        let cli_envs = std::mem::take(&mut cfg.envs);
+        let mut merged: Vec<(String, String)> =
+            Vec::with_capacity(guest_env_order.len() + cli_envs.len());
+        for key in guest_env_order {
+            if let Some(val) = env_map.get(&key) {
+                merged.push((key, val.clone()));
+            }
+        }
+        for (k, v) in cli_envs {
+            if let Some(existing) = merged.iter_mut().find(|(ek, _)| *ek == k) {
+                existing.1 = v;
+            } else {
+                merged.push((k, v));
+            }
+        }
+        cfg.envs = merged;
+        Ok(cfg)
+    }
+
+    fn parse_with_env<F, I>(get_env: F, args: I, allow_missing_module: bool) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+        I: IntoIterator<Item = String>,
+    {
+        let mut listen: SocketAddr = env_parse(&get_env, "LARAVEL_WASI_ADDR")?
             .unwrap_or_else(|| "127.0.0.1:18180".parse().expect("valid default addr"));
-        let mut threads: usize = match std::env::var("LARAVEL_WASI_THREADS") {
-            Ok(v) if !v.is_empty() && !v.eq_ignore_ascii_case("auto") => v
+        let mut threads: usize = match get_env("LARAVEL_WASI_THREADS") {
+            Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("auto") => v
                 .parse()
                 .map_err(|e| wasmtime::format_err!("invalid LARAVEL_WASI_THREADS=`{v}`: {e}"))?,
-            _ => std::env::var("TOKIO_WORKER_THREADS")
-                .ok()
+            _ => get_env("TOKIO_WORKER_THREADS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(detect_threads),
         };
         let mut instances_per_thread: usize =
-            env_parse("LARAVEL_WASI_INSTANCES_PER_THREAD")?.unwrap_or(16);
+            env_parse(&get_env, "LARAVEL_WASI_INSTANCES_PER_THREAD")?.unwrap_or(16);
         let mut max_instance_reuse_count: u64 =
-            env_parse("LARAVEL_WASI_MAX_REUSE")?.unwrap_or(20_000);
-        let mut max_memory_mib: usize = env_parse("LARAVEL_WASI_MAX_MEMORY_MIB")?.unwrap_or(256);
-        let mut max_body_bytes: usize = env_parse::<usize>("LARAVEL_WASI_MAX_BODY_MIB")?
+            env_parse(&get_env, "LARAVEL_WASI_MAX_REUSE")?.unwrap_or(20_000);
+        let mut max_memory_mib: usize =
+            env_parse(&get_env, "LARAVEL_WASI_MAX_MEMORY_MIB")?.unwrap_or(256);
+        let mut max_body_bytes: usize = env_parse::<usize>(&get_env, "LARAVEL_WASI_MAX_BODY_MIB")?
             .map(|mib| mib.saturating_mul(1024 * 1024))
             .unwrap_or(4 * 1024 * 1024);
-        let mut timeout_ms: u64 = env_parse("LARAVEL_WASI_TIMEOUT_MS")?.unwrap_or(30_000);
-        let mut read_timeout_ms: u64 = env_parse("LARAVEL_WASI_READ_TIMEOUT_MS")?.unwrap_or(10_000);
-        let mut idle_timeout_ms: u64 = env_parse("LARAVEL_WASI_IDLE_TIMEOUT_MS")?.unwrap_or(60_000);
+        let mut timeout_ms: u64 = env_parse(&get_env, "LARAVEL_WASI_TIMEOUT_MS")?.unwrap_or(30_000);
+        let mut read_timeout_ms: u64 =
+            env_parse(&get_env, "LARAVEL_WASI_READ_TIMEOUT_MS")?.unwrap_or(10_000);
+        let mut idle_timeout_ms: u64 =
+            env_parse(&get_env, "LARAVEL_WASI_IDLE_TIMEOUT_MS")?.unwrap_or(60_000);
         let mut shutdown_timeout_ms: u64 =
-            env_parse("LARAVEL_WASI_SHUTDOWN_TIMEOUT_MS")?.unwrap_or(15_000);
-        let mut admin_addr: Option<SocketAddr> = env_parse("LARAVEL_WASI_ADMIN_ADDR")?;
-        let mut log_format = match std::env::var("LARAVEL_WASI_LOG_FORMAT") {
-            Ok(v) if v.eq_ignore_ascii_case("json") => LogFormat::Json,
-            Ok(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => LogFormat::Off,
-            Ok(v) => bail!("invalid LARAVEL_WASI_LOG_FORMAT=`{v}` (expected `off` or `json`)"),
-            Err(_) => LogFormat::Off,
+            env_parse(&get_env, "LARAVEL_WASI_SHUTDOWN_TIMEOUT_MS")?.unwrap_or(15_000);
+        let mut admin_addr: Option<SocketAddr> = env_parse(&get_env, "LARAVEL_WASI_ADMIN_ADDR")?;
+        let mut log_format = match get_env("LARAVEL_WASI_LOG_FORMAT") {
+            Some(v) if v.eq_ignore_ascii_case("json") => LogFormat::Json,
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => LogFormat::Off,
+            Some(v) => bail!("invalid LARAVEL_WASI_LOG_FORMAT=`{v}` (expected `off` or `json`)"),
+            None => LogFormat::Off,
         };
         let mut assets: Vec<AssetMount> = Vec::new();
-        let mut assets_cache_control: Option<String> =
-            std::env::var("LARAVEL_WASI_ASSETS_CACHE_CONTROL").ok();
+        if let Some(raw_assets) = get_env("LARAVEL_WASI_ASSETS") {
+            for spec in raw_assets
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (prefix, dir) = spec.split_once('=').ok_or_else(|| {
+                    wasmtime::format_err!("LARAVEL_WASI_ASSETS expects /prefix=/path, got `{spec}`")
+                })?;
+                assets.push(AssetMount {
+                    prefix: normalize_prefix(prefix)?,
+                    dir: PathBuf::from(dir),
+                });
+            }
+        }
+        let mut assets_cache_control: Option<String> = get_env("LARAVEL_WASI_ASSETS_CACHE_CONTROL");
         let mut epoch_paths: Vec<String> = Vec::new();
         let mut no_epoch = false;
         let mut pooling = true;
         let mut envs: Vec<(String, String)> = Vec::new();
-        let mut module_path: Option<PathBuf> = std::env::var("LARAVEL_WASI_MODULE")
-            .ok()
+        let mut module_path: Option<PathBuf> = get_env("LARAVEL_WASI_MODULE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let mut tenants: Vec<TenantConfig> = Vec::new();
         let mut precompile: Option<PathBuf> = None;
         let mut target: Option<String> = None;
-        let mut tls_cert: Option<PathBuf> = std::env::var("LARAVEL_WASI_TLS_CERT")
-            .ok()
+        let mut tls_cert: Option<PathBuf> = get_env("LARAVEL_WASI_TLS_CERT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let mut tls_key: Option<PathBuf> = std::env::var("LARAVEL_WASI_TLS_KEY")
-            .ok()
+        let mut tls_key: Option<PathBuf> = get_env("LARAVEL_WASI_TLS_KEY")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
 
@@ -280,7 +351,7 @@ impl ServerConfig {
         if tls_cert.is_some() != tls_key.is_some() {
             bail!("--tls-cert and --tls-key must both be specified");
         }
-        if module_path.is_none() && tenants.is_empty() {
+        if !allow_missing_module && module_path.is_none() && tenants.is_empty() {
             bail!("usage: laravel-wasi-server [options] <module.wasm|.cwasm> (or --tenant ...)");
         }
 
@@ -320,12 +391,15 @@ impl ServerConfig {
     }
 }
 
-fn env_parse<T: std::str::FromStr>(name: &str) -> Result<Option<T>>
+fn env_parse<T: std::str::FromStr>(
+    get_env: &impl Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<Option<T>>
 where
     T::Err: std::fmt::Display,
 {
-    match std::env::var(name) {
-        Ok(val) if !val.is_empty() => val
+    match get_env(name) {
+        Some(val) if !val.is_empty() => val
             .parse::<T>()
             .map(Some)
             .map_err(|e| wasmtime::format_err!("invalid {name}=`{val}`: {e}")),
@@ -452,5 +526,28 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn from_env_and_args_parses_assets_and_forwards_guest_envs() {
+        let envs = vec![
+            "LARAVEL_WASI_ADDR=0.0.0.0:8080".into(),
+            "LARAVEL_WASI_ASSETS=/pkg=/public/pkg, /static=/var/static".into(),
+            "APP_ENV=staging".into(),
+            "APP_DEBUG=false".into(),
+        ];
+        let cfg = ServerConfig::from_env_and_args(
+            &envs,
+            ["--env".into(), "APP_ENV=production".into()],
+            true,
+        )
+        .expect("from_env_and_args parses");
+        assert_eq!(cfg.listen.to_string(), "0.0.0.0:8080");
+        assert_eq!(cfg.assets.len(), 2);
+        assert_eq!(cfg.assets[0].prefix, "/pkg");
+        assert_eq!(cfg.assets[1].prefix, "/static");
+        assert!(cfg.envs.contains(&("APP_ENV".into(), "production".into())));
+        assert!(cfg.envs.contains(&("APP_DEBUG".into(), "false".into())));
+        assert!(!cfg.envs.iter().any(|(k, _)| k.starts_with("LARAVEL_WASI_")));
     }
 }

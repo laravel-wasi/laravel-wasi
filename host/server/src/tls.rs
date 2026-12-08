@@ -40,6 +40,8 @@ pub(crate) fn load_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcce
         wasmtime::format_err!("failed to load TLS private key {}: {e}", key_path.display())
     })?;
 
+    // `ring` is our chosen zero-C/CMake TLS provider; rustls >= 0.23.48 deprecates it in favor of aws-lc-rs.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
