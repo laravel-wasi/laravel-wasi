@@ -155,8 +155,12 @@ fn parse_x509_time_unix(tag: u8, bytes: &[u8]) -> Result<i64> {
     Ok(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
-fn verify_leaf_validity_window(leaf: &CertificateDer<'_>, cert_path: &Path) -> Result<()> {
-    let (cert_tag, cert_body, _) = read_der_tlv(leaf.as_ref()).map_err(|e| {
+fn verify_cert_validity_window(
+    cert: &CertificateDer<'_>,
+    cert_path: &Path,
+    is_leaf: bool,
+) -> Result<()> {
+    let (cert_tag, cert_body, _) = read_der_tlv(cert.as_ref()).map_err(|e| {
         wasmtime::format_err!("invalid DER certificate {}: {e}", cert_path.display())
     })?;
     if cert_tag != 0x30 {
@@ -175,14 +179,23 @@ fn verify_leaf_validity_window(leaf: &CertificateDer<'_>, cert_path: &Path) -> R
         let (_, _, rest) = read_der_tlv(tbs)?;
         tbs = rest;
     }
-    for _ in 0..3 {
+    // Skip serialNumber and signature AlgorithmIdentifier.
+    for _ in 0..2 {
         let (_, _, rest) = read_der_tlv(tbs)?;
         tbs = rest;
     }
-    let (val_tag, validity, _) = read_der_tlv(tbs)
+    let (_, issuer_bytes, rest) = read_der_tlv(tbs)?;
+    let (val_tag, validity, rest) = read_der_tlv(rest)
         .map_err(|e| wasmtime::format_err!("missing Validity in {}: {e}", cert_path.display()))?;
     if val_tag != 0x30 {
         bail!("Validity in {} is not a DER SEQUENCE", cert_path.display());
+    }
+    if !is_leaf
+        && let Ok((_, subject_bytes, _)) = read_der_tlv(rest)
+        && issuer_bytes == subject_bytes
+    {
+        // Ignore bundled self-signed root anchors; clients validate against their own trust store.
+        return Ok(());
     }
     let (start_tag, start_bytes, rest) = read_der_tlv(validity)?;
     let (end_tag, end_bytes, _) = read_der_tlv(rest)?;
@@ -252,8 +265,8 @@ fn load_certified_key_from_pem(
         );
     }
 
-    for cert in &certs {
-        verify_leaf_validity_window(cert, &source.cert_path)?;
+    for (idx, cert) in certs.iter().enumerate() {
+        verify_cert_validity_window(cert, &source.cert_path, idx == 0)?;
     }
     if let Some(host) = expected_host {
         verify_leaf_matches_host(&certs[0], host, &source.cert_path)?;
