@@ -297,16 +297,22 @@ def main():
                     ]
                 else:
                     proc_path = discover_topcoat_procedure_path(port)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5.0) as resp:
+                        home_html = resp.read().decode("utf-8", errors="replace")
+                    m_script = re.search(r"/_topcoat/assets/topcoat-[0-9a-f]+\.js", home_html)
+                    if not m_script:
+                        raise RuntimeError(f"could not find hashed topcoat runtime script in HTML: {home_html[:400]!r}")
+                    script_path = m_script.group(0)
                     verify_endpoint(
                         port,
                         "GET",
-                        "/_topcoat/assets/topcoat.js",
+                        script_path,
                         None,
                         {},
-                        b"topcoat",
+                        b"X-XSRF-TOKEN",
                     )
                     endpoints = [
-                        ("GET / (page)", "GET", "/", None, {}, b"/_topcoat/assets/topcoat.js"),
+                        ("GET / (page)", "GET", "/", None, {}, script_path.encode("utf-8")),
                         ("GET /about (page)", "GET", "/about", None, {}, b"<h1>About</h1>"),
                         (
                             "POST increment (web)",

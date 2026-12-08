@@ -28,17 +28,25 @@ pub use topcoat;
 /// Default URL prefix where Topcoat's bundled browser assets are hosted.
 pub const DEFAULT_ASSET_BASE_URL: &str = "/_topcoat/assets";
 
-/// Filename of Topcoat's browser runtime module under [`DEFAULT_ASSET_BASE_URL`].
-pub const RUNTIME_SCRIPT_FILE: &str = "topcoat.js";
+/// Content-hashed filename of Topcoat's browser runtime module under [`DEFAULT_ASSET_BASE_URL`].
+///
+/// The 8-hex-character suffix is derived from the SHA-256 digest of [`RUNTIME_SCRIPT_JS`], so
+/// immutable browser caching (`max-age=31536000, immutable`) never serves stale code after updates.
+pub const RUNTIME_SCRIPT_FILE: &str = "topcoat-6769e191.js";
 
-/// Default route path serving Topcoat's browser runtime ES module.
-pub const RUNTIME_SCRIPT_PATH: &str = "/_topcoat/assets/topcoat.js";
+/// Default content-hashed route path serving Topcoat's browser runtime ES module.
+pub const RUNTIME_SCRIPT_PATH: &str = "/_topcoat/assets/topcoat-6769e191.js";
 
-/// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`).
-pub const RUNTIME_SCRIPT_JS: &str = include_str!("../assets/topcoat.js");
+/// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`) prefixed with a
+/// same-origin Laravel `X-XSRF-TOKEN` header forwarder for plain HTTP LAN origins.
+pub const RUNTIME_SCRIPT_JS: &str = concat!(
+    include_str!("../assets/laravel-csrf.js"),
+    "\n",
+    include_str!("../assets/topcoat.js")
+);
 
 const RUNTIME_SCRIPT_SHA256: &str =
-    "f8e40bad0d18978eb3f8db9b1747df76eecb9dc9142d9d81eb30a5aff67b73a6";
+    "6769e191bbff1b2abe36af88e90a24b2f26be2419468391a6491c65a40401c93";
 
 static TOPCOAT: OnceLock<TopcoatBridge> = OnceLock::new();
 
@@ -318,5 +326,12 @@ mod tests {
         assert_eq!(script_res.status(), http::StatusCode::OK);
         let script_bytes = script_res.into_body().collect().await.unwrap().to_bytes();
         assert!(script_bytes.len() > 10_000, "runtime JS unexpectedly small");
+        let script_str = String::from_utf8(script_bytes.to_vec()).unwrap();
+        assert!(script_str.contains("X-XSRF-TOKEN"));
+        assert!(RUNTIME_SCRIPT_FILE.contains(&RUNTIME_SCRIPT_SHA256[..8]));
+        assert_eq!(
+            RUNTIME_SCRIPT_PATH,
+            format!("{DEFAULT_ASSET_BASE_URL}/{RUNTIME_SCRIPT_FILE}")
+        );
     }
 }
