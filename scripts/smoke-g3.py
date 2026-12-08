@@ -299,11 +299,21 @@ def smoke_cloudrun(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
 
 
 def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
-    out = tmp / "oci"
-    run_cli_package(cli_bin, "oci", out)
+    out = tmp / "lambda"
+    run_cli_package(cli_bin, "lambda", out)
     dockerfile = (out / "Dockerfile").read_text(encoding="utf-8")
-    if "laravel-wasi-host" not in dockerfile or "EXPOSE 8080" not in dockerfile:
-        raise RuntimeError("generated OCI package missing laravel-wasi-host or EXPOSE 8080")
+    template = (out / "template.yaml").read_text(encoding="utf-8")
+    if (
+        "aws-lambda-adapter" not in dockerfile
+        or "AWS_LWA_READINESS_CHECK_PATH=/up" not in dockerfile
+        or "laravel-wasi-host" not in dockerfile
+        or "EXPOSE 8080" not in dockerfile
+    ):
+        raise RuntimeError(
+            "generated Lambda Dockerfile missing aws-lambda-adapter, /up readiness check, or laravel-wasi-host"
+        )
+    if "AWS::Serverless::Function" not in template or "PackageType: Image" not in template:
+        raise RuntimeError("generated Lambda template.yaml missing Serverless Function image config")
 
     staged_manifest = out / "laravel.toml"
     shutil.copy2(STARTER / "laravel.toml", staged_manifest)
@@ -333,7 +343,7 @@ def smoke_lambda(cli_bin: Path, host_bin: Path, tmp: Path) -> str:
         wait_ready(f"{base}/up", timeout=30.0, proc=proc)
         run_migrate(base)
         exercise_starter(base)
-        return "packaged OCI Dockerfile + host Lambda Web Adapter /up contract verified"
+        return "packaged Lambda Web Adapter Dockerfile + SAM template.yaml + host /up contract verified"
     finally:
         stop_proc(proc)
 
