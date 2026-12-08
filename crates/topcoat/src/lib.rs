@@ -39,11 +39,10 @@ pub const RUNTIME_SCRIPT_PATH: &str = "/_topcoat/assets/topcoat-6769e191.js";
 
 /// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`) prefixed with a
 /// same-origin Laravel `X-XSRF-TOKEN` header forwarder for plain HTTP LAN origins.
-pub const RUNTIME_SCRIPT_JS: &str = concat!(
-    include_str!("../assets/laravel-csrf.js"),
-    "\n",
-    include_str!("../assets/topcoat.js")
-);
+///
+/// The same bytes are shipped on disk at `crates/topcoat/assets/topcoat-6769e191.js`
+/// for static hosting under `assets_dir`.
+pub const RUNTIME_SCRIPT_JS: &str = include_str!("../assets/topcoat-6769e191.js");
 
 const RUNTIME_SCRIPT_SHA256: &str =
     "6769e191bbff1b2abe36af88e90a24b2f26be2419468391a6491c65a40401c93";
@@ -215,8 +214,9 @@ pub fn hosted_assets(
 /// `<script type="module" src=(topcoat::runtime::SCRIPT)></script>` without
 /// requiring guest filesystem access.
 ///
-/// Pair this with [`runtime_script`] mounted at [`RUNTIME_SCRIPT_PATH`] (or serve
-/// the bundled `topcoat.js` file from your host's `assets_dir`).
+/// Pair this with [`runtime_script`] mounted at [`RUNTIME_SCRIPT_PATH`], or copy
+/// `crates/topcoat/assets/topcoat-6769e191.js` (matching [`RUNTIME_SCRIPT_FILE`])
+/// into your host's `assets_dir` under `_topcoat/assets/`.
 #[must_use]
 pub fn runtime_assets(base_url: impl Into<String>) -> AssetConfig {
     let manifest = Manifest {
