@@ -270,12 +270,14 @@ fn load_certified_key_from_pem(
     }
     if certs.len() >= 2 {
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(certs[certs.len() - 1].clone()).map_err(|e| {
-            wasmtime::format_err!(
-                "invalid CA certificate in TLS chain {}: {e}",
-                source.cert_path.display()
-            )
-        })?;
+        for cert in &certs[1..] {
+            roots.add(cert.clone()).map_err(|e| {
+                wasmtime::format_err!(
+                    "invalid CA certificate in TLS chain {}: {e}",
+                    source.cert_path.display()
+                )
+            })?;
+        }
         let leaf = ParsedCertificate::try_from(&certs[0]).map_err(|e| {
             wasmtime::format_err!(
                 "failed to parse leaf TLS certificate {}: {e}",
@@ -285,7 +287,7 @@ fn load_certified_key_from_pem(
         verify_server_cert_signed_by_trust_anchor(
             &leaf,
             &roots,
-            &certs[1..certs.len() - 1],
+            &certs[1..],
             UnixTime::now(),
             provider.signature_verification_algorithms.all,
         )
