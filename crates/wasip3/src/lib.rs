@@ -130,22 +130,33 @@ mod wasm {
         Right(B),
     }
 
-    struct Select2<A, B> {
-        a: A,
-        b: B,
+    struct LazyTimeout<F, T, M> {
+        fut: F,
+        timer: Option<Pin<Box<T>>>,
+        make_timer: Option<M>,
     }
 
-    impl<A: std::future::Future + Unpin, B: std::future::Future + Unpin> std::future::Future
-        for Select2<A, B>
+    impl<F, T, M> std::future::Future for LazyTimeout<F, T, M>
+    where
+        F: std::future::Future + Unpin,
+        T: std::future::Future<Output = ()>,
+        M: FnOnce() -> T + Unpin,
     {
-        type Output = Either<A::Output, B::Output>;
+        type Output = Either<F::Output, ()>;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            if let Poll::Ready(v) = Pin::new(&mut self.a).poll(cx) {
+            if let Poll::Ready(v) = Pin::new(&mut self.fut).poll(cx) {
                 return Poll::Ready(Either::Left(v));
             }
-            if let Poll::Ready(v) = Pin::new(&mut self.b).poll(cx) {
-                return Poll::Ready(Either::Right(v));
+            if self.timer.is_none()
+                && let Some(make) = self.make_timer.take()
+            {
+                self.timer = Some(Box::pin(make()));
+            }
+            if let Some(timer) = self.timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(Either::Right(()));
             }
             Poll::Pending
         }
@@ -261,10 +272,10 @@ mod wasm {
             if let Some(timeout) = body_timeout {
                 let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
                 let mut collect = std::pin::pin!(collect);
-                let mut timer = std::pin::pin!(wasip3::clocks::monotonic_clock::wait_for(ns));
-                match (Select2 {
-                    a: collect.as_mut(),
-                    b: timer.as_mut(),
+                match (LazyTimeout {
+                    fut: collect.as_mut(),
+                    timer: None,
+                    make_timer: Some(move || wasip3::clocks::monotonic_clock::wait_for(ns)),
                 })
                 .await
                 {
@@ -521,7 +532,7 @@ mod wasm {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm::{build_p3_response, handle, handle_with_limit, wasip3};
+pub use wasm::{build_p3_response, handle, handle_with_limit, handle_with_limits, wasip3};
 
 #[cfg(test)]
 mod tests {

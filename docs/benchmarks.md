@@ -168,8 +168,8 @@ Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPU
 | `GET /` (SSR + session) | 14,229 (9.05 ms) | 15,271 (9.60 ms) | **17,017 (8.78 ms)** | 15,861 (8.86 ms) |
 | `GET /about` (SSR + session) | 14,511 (8.57 ms) | **16,129** (9.41 ms) | 15,954 (8.67 ms) | 15,993 (**8.28 ms**) |
 | `Inertia nav` (`X-Inertia: true`) | 21,193 (6.66 ms) | 21,876 (6.39 ms) | 21,137 (6.65 ms) | **22,235 (6.12 ms)** |
-| `POST /api/increment_count` | **46,079 (2.96 ms)** | 30,014 (5.10 ms) | 33,508 (4.18 ms) | 33,984 (4.04 ms) |
+| `POST /api/increment_count` | **46,079 (2.96 ms)** | 30,014 (5.10 ms) | 33,508 (4.18 ms) | 38,349 (3.32 ms) |
 | `GET /api/hello` | **58,352 (2.32 ms)** | 48,666 (2.83 ms) | 54,281 (2.55 ms) | 54,718 (2.56 ms) |
 | Median Peak RSS | 164.6 MiB | 124.1 MiB | 124.6 MiB | **123.1 MiB** |
 
-With `--concurrent-per-instance 16`, WASI Preview 3 beats WASI Preview 2 on all three full-page/Inertia routes (**+11.5%** `GET /`, **+10.2%** `GET /about`, **+4.9%** Inertia nav) with lower p99 latency and **25.2% lower peak RSS** (`123.1 MiB` vs `164.6 MiB`), while multiplexing (`conc=16` vs `conc=1`) lifts `POST /api/increment_count` by **+13.2%** (`33,984` vs `30,014`) and `GET /api/hello` by **+12.4%** (`54,718` vs `48,666`). Sub-millisecond API routes still carry ~10–15 µs of Wasmtime 51 P3 async future/body-timeout overhead relative to P2.
+With `--concurrent-per-instance 16` and lazy WASI 0.3 body-timeout arming (`monotonic_clock::wait_for` only created when a body read actually blocks), WASI Preview 3 beats WASI Preview 2 on all three full-page/Inertia routes (**+11.5%** `GET /`, **+10.2%** `GET /about`, **+4.9%** Inertia nav) with lower p99 latency and **25.2% lower peak RSS** (`123.1 MiB` vs `164.6 MiB`), while lifting `POST /api/increment_count` to **38,349 req/s** (`3.32 ms` p99, **+27.8%** over unmultiplexed `conc=1`) and `GET /api/hello` by **+12.4%** (`54,718` vs `48,666`). Sub-millisecond API routes still carry ~5–10 µs of Wasmtime 51 P3 async future/stream overhead relative to P2.
