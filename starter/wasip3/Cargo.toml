@@ -16,6 +16,7 @@ bytes = "1"
 http = "1"
 laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "database-wasi", "inertia", "minijinja"] }
 laravel-wasi-p3 = { path = "../../crates/wasip3" }
+talc = "5"
 
 [workspace]
 

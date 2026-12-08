@@ -4,6 +4,10 @@
 //! Embeds Vite's `public/build` assets at `/build/{*path}` so runtimes without a host-side
 //! static-file intercept (such as Spin 4.3+ or `wasmtime serve`) still serve the React bundle.
 
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static ALLOCATOR: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
 mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/embedded_build_assets.rs"));
 }

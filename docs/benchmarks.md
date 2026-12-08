@@ -158,3 +158,18 @@ Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPU
 | Mailbox `.wasm` Size | — | — | 13.86 MiB | **12.56 MiB** |
 
 On `laravel-wasi-server`, both stacks outperform native on every endpoint. Under identical `.web()` middleware, Topcoat `#[procedure]` (`71,333 req/s`, `1.29 ms` p99) closely matches Inertia `POST /increment` (`74,707 req/s`, `1.30 ms` p99), and on full-page SSR Topcoat leads all four stacks (**2.64×–2.83×** native Topcoat, **1.65×–1.72×** native Inertia, and **1.21×–1.33×** `laravel-wasi-server` + Inertia) with smaller `.wasm` binaries and lower RSS. See `benchmarks/topcoat/README.md` for standard `laravel-wasi-host` reference numbers and reproduction commands.
+
+## WASI Preview 3 vs Preview 2 on `laravel-wasi-host` (Wasmtime 51)
+
+Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPUs `4-7`, `oha`, 64 connections, 1 s warmup + 3 s measurement, median of 3 rotated rounds, `--requests-per-instance 20000`, `--concurrent-requests 64`, zero errors/non-200) comparing `benchmarks/compare` (WASI 0.2) vs `benchmarks/compare/spin-p3` (WASI 0.3 using `laravel-wasi-p3`, `talc` v5, and `-C target-feature=+simd128`) across `--concurrent-per-instance` multiplexing levels:
+
+| Endpoint | `host-p2` (`conc=1`) | `host-p3` (`conc=1`) | `host-p3` (`conc=8`) | `host-p3` (`conc=16`, default) |
+|---|---:|---:|---:|---:|
+| `GET /` (SSR + session) | 14,229 (9.05 ms) | 15,271 (9.60 ms) | **17,017 (8.78 ms)** | 15,861 (8.86 ms) |
+| `GET /about` (SSR + session) | 14,511 (8.57 ms) | **16,129** (9.41 ms) | 15,954 (8.67 ms) | 15,993 (**8.28 ms**) |
+| `Inertia nav` (`X-Inertia: true`) | 21,193 (6.66 ms) | 21,876 (6.39 ms) | 21,137 (6.65 ms) | **22,235 (6.12 ms)** |
+| `POST /api/increment_count` | **46,079 (2.96 ms)** | 30,014 (5.10 ms) | 33,508 (4.18 ms) | 33,984 (4.04 ms) |
+| `GET /api/hello` | **58,352 (2.32 ms)** | 48,666 (2.83 ms) | 54,281 (2.55 ms) | 54,718 (2.56 ms) |
+| Median Peak RSS | 164.6 MiB | 124.1 MiB | 124.6 MiB | **123.1 MiB** |
+
+With `--concurrent-per-instance 16`, WASI Preview 3 beats WASI Preview 2 on all three full-page/Inertia routes (**+11.5%** `GET /`, **+10.2%** `GET /about`, **+4.9%** Inertia nav) with lower p99 latency and **25.2% lower peak RSS** (`123.1 MiB` vs `164.6 MiB`), while multiplexing (`conc=16` vs `conc=1`) lifts `POST /api/increment_count` by **+13.2%** (`33,984` vs `30,014`) and `GET /api/hello` by **+12.4%** (`54,718` vs `48,666`). Sub-millisecond API routes still carry ~10–15 µs of Wasmtime 51 P3 async future/body-timeout overhead relative to P2.

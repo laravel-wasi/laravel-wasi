@@ -14,12 +14,16 @@
 //! ```
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
 use tokio::runtime::Runtime;
 
 /// Default maximum incoming HTTP request body size accepted by the WASI 0.3 adapter (4 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum time spent reading an incoming WASI 0.3 request body before returning `408`.
+pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -114,9 +118,38 @@ mod wasm {
         ErrorCode, Fields, Method as P3Method, Request as P3Request, Response as P3Response, Scheme,
     };
 
-    use crate::{DEFAULT_MAX_BODY_BYTES, build_header_map, build_uri, request_has_body, runtime};
+    use crate::{
+        DEFAULT_BODY_TIMEOUT, DEFAULT_MAX_BODY_BYTES, build_header_map, build_uri,
+        request_has_body, runtime,
+    };
 
     pub use wasip3;
+
+    enum Either<A, B> {
+        Left(A),
+        Right(B),
+    }
+
+    struct Select2<A, B> {
+        a: A,
+        b: B,
+    }
+
+    impl<A: std::future::Future + Unpin, B: std::future::Future + Unpin> std::future::Future
+        for Select2<A, B>
+    {
+        type Output = Either<A::Output, B::Output>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if let Poll::Ready(v) = Pin::new(&mut self.a).poll(cx) {
+                return Poll::Ready(Either::Left(v));
+            }
+            if let Poll::Ready(v) = Pin::new(&mut self.b).poll(cx) {
+                return Poll::Ready(Either::Right(v));
+            }
+            Poll::Pending
+        }
+    }
 
     fn convert_method(method: &P3Method) -> Method {
         match method {
@@ -135,12 +168,14 @@ mod wasm {
 
     enum DecodeError {
         PayloadTooLarge,
+        TimedOut,
         Wasi(ErrorCode),
     }
 
     async fn decode_request(
         request: P3Request,
         max_body_bytes: usize,
+        body_timeout: Option<std::time::Duration>,
     ) -> Result<Request<axum::body::Body>, DecodeError> {
         let method = convert_method(&request.get_method());
         let path_and_query = request
@@ -176,24 +211,69 @@ mod wasm {
             axum::body::Body::empty()
         } else {
             let (res_tx, res_rx) = wasip3::wit_future::new(|| Ok(()));
-            let (mut reader, _trailers_rx) = P3Request::consume_body(request, res_rx);
-            let mut buf = Vec::with_capacity(declared_len.unwrap_or(0).min(64 * 1024));
-            loop {
-                let (status, chunk) = reader.read(Vec::with_capacity(16 * 1024)).await;
-                if !chunk.is_empty() {
-                    if buf.len().saturating_add(chunk.len()) > max_body_bytes {
-                        drop(reader);
-                        drop(res_tx);
-                        return Err(DecodeError::PayloadTooLarge);
+            let (mut reader, trailers_rx) = P3Request::consume_body(request, res_rx);
+            let collect = async {
+                let cap = declared_len.unwrap_or(0).min(max_body_bytes);
+                let mut buf = Vec::new();
+                loop {
+                    let chunk_cap = if cap > buf.len() {
+                        (cap - buf.len()).min(64 * 1024)
+                    } else {
+                        16 * 1024
+                    };
+                    let (status, chunk) = reader.read(Vec::with_capacity(chunk_cap)).await;
+                    if !chunk.is_empty() {
+                        if buf.len().saturating_add(chunk.len()) > max_body_bytes {
+                            drop(reader);
+                            drop(trailers_rx);
+                            drop(res_tx);
+                            return Err(DecodeError::PayloadTooLarge);
+                        }
+                        if buf.is_empty() {
+                            buf = chunk;
+                        } else {
+                            if cap > buf.len() && buf.capacity() < cap.min(64 * 1024) {
+                                buf.reserve((cap - buf.len()).min(64 * 1024));
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
                     }
-                    buf.extend_from_slice(&chunk);
+                    match status {
+                        wasip3::wit_bindgen::StreamResult::Complete(_) => {}
+                        wasip3::wit_bindgen::StreamResult::Dropped => break,
+                        wasip3::wit_bindgen::StreamResult::Cancelled => {
+                            drop(reader);
+                            drop(trailers_rx);
+                            drop(res_tx);
+                            return Err(DecodeError::Wasi(ErrorCode::HttpRequestBodySize(None)));
+                        }
+                    }
                 }
-                if matches!(status, wasip3::wit_bindgen::StreamResult::Dropped) {
-                    break;
+                drop(reader);
+                if trailers_rx.await.is_err() {
+                    drop(res_tx);
+                    return Err(DecodeError::Wasi(ErrorCode::HttpProtocolError));
                 }
+                let _ = res_tx.write(Ok(())).await;
+                Ok(axum::body::Body::from(Bytes::from(buf)))
+            };
+
+            if let Some(timeout) = body_timeout {
+                let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+                let mut collect = std::pin::pin!(collect);
+                let mut timer = std::pin::pin!(wasip3::clocks::monotonic_clock::wait_for(ns));
+                match (Select2 {
+                    a: collect.as_mut(),
+                    b: timer.as_mut(),
+                })
+                .await
+                {
+                    Either::Left(result) => result?,
+                    Either::Right(()) => return Err(DecodeError::TimedOut),
+                }
+            } else {
+                collect.await?
             }
-            drop(res_tx);
-            axum::body::Body::from(Bytes::from(buf))
         };
 
         let mut builder = Request::builder().method(method).uri(uri);
@@ -298,9 +378,16 @@ mod wasm {
         Ok(response)
     }
 
-    /// Dispatches a WASI 0.3 incoming HTTP request to `router` using [`DEFAULT_MAX_BODY_BYTES`].
+    /// Dispatches a WASI 0.3 incoming HTTP request to `router` using [`DEFAULT_MAX_BODY_BYTES`]
+    /// and [`DEFAULT_BODY_TIMEOUT`].
     pub async fn handle(router: &Router, request: P3Request) -> Result<P3Response, ErrorCode> {
-        handle_with_limit(router, request, DEFAULT_MAX_BODY_BYTES).await
+        handle_with_limits(
+            router,
+            request,
+            DEFAULT_MAX_BODY_BYTES,
+            Some(DEFAULT_BODY_TIMEOUT),
+        )
+        .await
     }
 
     /// Dispatches a WASI 0.3 incoming HTTP request to `router` with an explicit request body limit.
@@ -309,13 +396,31 @@ mod wasm {
         request: P3Request,
         max_body_bytes: usize,
     ) -> Result<P3Response, ErrorCode> {
-        let req = match decode_request(request, max_body_bytes).await {
+        handle_with_limits(router, request, max_body_bytes, Some(DEFAULT_BODY_TIMEOUT)).await
+    }
+
+    /// Dispatches a WASI 0.3 incoming HTTP request to `router` with explicit body size and timeout
+    /// limits.
+    pub async fn handle_with_limits(
+        router: &Router,
+        request: P3Request,
+        max_body_bytes: usize,
+        body_timeout: Option<std::time::Duration>,
+    ) -> Result<P3Response, ErrorCode> {
+        let req = match decode_request(request, max_body_bytes, body_timeout).await {
             Ok(req) => req,
             Err(DecodeError::PayloadTooLarge) => {
                 return build_p3_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &HeaderMap::new(),
                     Some(Bytes::from_static(b"Payload Too Large")),
+                );
+            }
+            Err(DecodeError::TimedOut) => {
+                return build_p3_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    &HeaderMap::new(),
+                    Some(Bytes::from_static(b"Request Timeout")),
                 );
             }
             Err(DecodeError::Wasi(code)) => return Err(code),

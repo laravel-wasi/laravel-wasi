@@ -14,13 +14,9 @@ axum = { version = "0.8", default-features = false }
 bytes = "1"
 compare_app = { package = "laravel-wasi-bench-compare", path = ".." }
 http = "1"
-http-body = "1"
-http-body-util = "0.1"
 laravel = { package = "laravel-rust", path = "../../../framework", default-features = false, features = ["runtime-wasi", "inertia", "minijinja"] }
+laravel-wasi-p3 = { path = "../../../crates/wasip3" }
 talc = "5"
-tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
-tower = { version = "0.5", default-features = false, features = ["util"] }
-wasip3 = { version = "0.10.0", default-features = false, features = ["std", "async-spawn"] }
 
 [workspace]
 

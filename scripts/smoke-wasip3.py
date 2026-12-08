@@ -80,7 +80,7 @@ def main() -> int:
         build_env["CC_wasm32_wasip2"] = str(sdk / "bin" / "clang")
         build_env["AR_wasm32_wasip2"] = str(sdk / "bin" / "llvm-ar")
         build_env["CFLAGS_wasm32_wasip2"] = f"--sysroot={sdk / 'share' / 'wasi-sysroot'}"
-        build_env["RUSTFLAGS"] = "--cfg tokio_unstable"
+        build_env["RUSTFLAGS"] = "--cfg tokio_unstable -C target-feature=+simd128"
         run(
             [
                 "cargo",
@@ -162,6 +162,8 @@ CACHE_STORE = "memory"
                 f"127.0.0.1:{port}",
                 "--requests-per-instance",
                 "100",
+                "--concurrent-per-instance",
+                "16",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

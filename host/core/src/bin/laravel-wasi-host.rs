@@ -32,8 +32,9 @@ Options:
   --memory-limit <MiB>          The most memory an instance may have [without manifest: 512]
   --request-timeout <seconds>   How long a request may take [default: 30]
   --idle-timeout <seconds>      How long an instance waits for its next request [default: 60]
-  --requests-per-instance <n>   How many requests an instance answers [default: 1]
-  --concurrent-requests <n>     How many requests are answered at once [default: 64]
+  --requests-per-instance <n>     How many requests an instance answers [default: 1]
+  --concurrent-per-instance <n>   Max concurrent WASI 0.3 requests per instance [default: 16]
+  --concurrent-requests <n>       How many requests are answered at once [default: 64]
   --shutdown-timeout <seconds>  How long requests in flight get to finish on shutdown [default: 30]
 
 Options of `console`:
@@ -130,6 +131,9 @@ fn given(mut arguments: impl Iterator<Item = String>, read_env: ReadEnv) -> Resu
             "--request-timeout" => request_timeout = Some(Duration::from_secs(number(value()?)?)),
             "--idle-timeout" => options.limits.idle = Duration::from_secs(number(value()?)?),
             "--requests-per-instance" => options.limits.requests_per_instance = count(value()?)?,
+            "--concurrent-per-instance" => {
+                options.limits.concurrent_per_instance = count(value()?)?
+            }
             "--concurrent-requests" => concurrency = Some(count(value()?)?),
             "--shutdown-timeout" => {
                 options.limits.shutdown = Duration::from_secs(number(value()?)?)

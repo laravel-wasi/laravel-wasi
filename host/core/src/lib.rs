@@ -88,6 +88,10 @@ pub struct Limits {
     /// How many requests an instance answers before it is dropped. With `1`, every request gets a
     /// fresh instance, as under `wasmtime serve` and Spin.
     pub requests_per_instance: usize,
+    /// Maximum concurrent in-flight requests multiplexed onto a single WASI Preview 3
+    /// (`wasi:http/handler@0.3`) instance. WASI Preview 2 instances always run one request at a
+    /// time regardless of this setting.
+    pub concurrent_per_instance: usize,
     /// How many requests are answered at once, and so how many instances exist at once.
     pub concurrent_requests: usize,
     /// The maximum request body size in bytes, or no host limit.
@@ -103,6 +107,7 @@ impl Default for Limits {
             request: Duration::from_secs(30),
             idle: Duration::from_secs(60),
             requests_per_instance: 1,
+            concurrent_per_instance: 16,
             concurrent_requests: 64,
             max_body: None,
             shutdown: Duration::from_secs(30),
@@ -1120,6 +1125,13 @@ impl HandlerState for Served {
         store.set_epoch_deadline(ticks(limits.request));
         let proxy = self.pre.instantiate_async(&mut store).await?;
 
+        let max_concurrent = match &self.pre {
+            ProxyPre::P2(_) => 1,
+            ProxyPre::P3(_) => limits
+                .concurrent_per_instance
+                .max(1)
+                .min(limits.requests_per_instance.max(1)),
+        };
         Ok(Instance {
             store,
             proxy,
@@ -1132,6 +1144,7 @@ impl HandlerState for Served {
             state: Worker {
                 id: self.next_instance.fetch_add(1, Ordering::Relaxed),
                 requests: limits.requests_per_instance,
+                max_concurrent,
             },
         })
     }
@@ -1140,6 +1153,7 @@ impl HandlerState for Served {
 struct Worker {
     id: u64,
     requests: usize,
+    max_concurrent: usize,
 }
 
 impl WorkerState for Worker {
@@ -1150,8 +1164,7 @@ impl WorkerState for Worker {
     fn should_accept_request(&self, concurrent: usize, total: usize) -> ShouldAccept {
         if total >= self.requests {
             ShouldAccept::Never
-        } else if concurrent >= 1 {
-            // The entry answers one request at a time.
+        } else if concurrent >= self.max_concurrent {
             ShouldAccept::No
         } else {
             ShouldAccept::Yes
@@ -1164,9 +1177,15 @@ impl WorkerState for Worker {
         deadline: tokio::time::Instant,
         _: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>> {
-        store.data_mut().deadline = Some(deadline.into_std());
+        let req_deadline = deadline.into_std();
+        // On a multiplexed WASI 0.3 instance, never shorten an active request's deadline.
+        let effective = match store.data().deadline {
+            Some(existing) if self.max_concurrent > 1 && existing > req_deadline => existing,
+            _ => req_deadline,
+        };
+        store.data_mut().deadline = Some(effective);
         store.set_epoch_deadline(ticks(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            effective.saturating_duration_since(std::time::Instant::now()),
         ));
         Box::pin(tokio::time::sleep_until(deadline))
     }
@@ -1240,6 +1259,37 @@ mod tests {
         assert_eq!(ticks(Duration::ZERO), 1);
         assert_eq!(ticks(Duration::from_secs(1)), 21);
         assert_eq!(ticks(Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn worker_accepts_concurrent_requests_up_to_p3_limit() {
+        let p2 = Worker {
+            id: 1,
+            requests: 100,
+            max_concurrent: 1,
+        };
+        assert!(matches!(p2.should_accept_request(0, 0), ShouldAccept::Yes));
+        assert!(matches!(p2.should_accept_request(1, 1), ShouldAccept::No));
+        assert!(matches!(
+            p2.should_accept_request(0, 100),
+            ShouldAccept::Never
+        ));
+
+        let p3 = Worker {
+            id: 2,
+            requests: 100,
+            max_concurrent: 16,
+        };
+        assert!(matches!(p3.should_accept_request(0, 0), ShouldAccept::Yes));
+        assert!(matches!(
+            p3.should_accept_request(15, 15),
+            ShouldAccept::Yes
+        ));
+        assert!(matches!(p3.should_accept_request(16, 16), ShouldAccept::No));
+        assert!(matches!(
+            p3.should_accept_request(0, 100),
+            ShouldAccept::Never
+        ));
     }
 
     #[tokio::test]
