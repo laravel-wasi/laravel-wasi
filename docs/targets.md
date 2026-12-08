@@ -31,9 +31,10 @@
 - **Zero Linux rootfs:** `containerd-shim-laravel-v1` (`io.containerd.laravel.v1`) runs `FROM scratch` OCI images containing only `/core.wasm` (and optional static assets) directly on containerd / Kubernetes via `RuntimeClass: laravel` (see [`deploy/k8s/shim/`](../deploy/k8s/shim/README.md)).
 - **Node-side AOT cache:** Implements `containerd-shim-wasm`'s `Compiler` trait so nodes AOT-compile raw `application/wasm` layers once into containerd's content store while rejecting untrusted rootfs `.cwasm` files.
 
-### `laravel-wasi-host` (Wasmtime)
+### `laravel-wasi-host` (Wasmtime — WASI 0.2 & WASI 0.3)
 
-- **Request isolation:** Each incoming HTTP request runs in a fresh Wasmtime store created from a pre-linked `ProxyPre` instance. In-memory state does not persist across requests; use `SESSION_DRIVER=database`, `CACHE_STORE=database` (or KV), and `QUEUE_CONNECTION=database`.
+- **Dual WASI 0.2 + WASI 0.3 auto-detection:** Automatically detects whether a component exports `wasi:http/incoming-handler@0.2` (Preview 2) or `wasi:http/handler@0.3` (Preview 3, via `laravel-wasi-p3` and Wasmtime 51's component-model async). See [WASI Preview 3](wasip3.md).
+- **Request isolation & instance reuse:** Runs each request in a Wasmtime store created from a pre-linked `ProxyPre` (P2 or P3) with configurable `--requests-per-instance`. For multi-instance deployments, use `SESSION_DRIVER=database` (or `cookie`), `CACHE_STORE=database` (or KV), and `QUEUE_CONNECTION=database`.
 - **Resource limits:** Enforced from `[limits]` in `laravel.toml` (memory ceiling, wall-clock timeout, request body cap, and concurrency).
 - **Outbound access:** Denied by default unless explicitly listed in `outbound_hosts` (scheme + host + port).
 - **Reserved routes:** `/__laravel/console`, `/__laravel/queue/work`, and `/__laravel/schedule/run` require an HMAC-SHA256 signature derived from `APP_KEY` with replay protection (see [Contracts](contracts.md)).

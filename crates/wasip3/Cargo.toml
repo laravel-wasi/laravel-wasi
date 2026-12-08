@@ -1,0 +1,29 @@
+[package]
+name = "laravel-wasi-p3"
+description = "WASI Preview 3 (wasi:http/handler@0.3) guest adapter for laravel-wasi: dispatches native async WASI 0.3 HTTP requests to an in-process Axum router."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "laravel_wasi_p3"
+
+[dependencies]
+http = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+axum = { version = "0.8", default-features = false }
+bytes = "1"
+http-body = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+wasip3 = { version = "0.10.0", default-features = false, features = ["std", "async-spawn"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

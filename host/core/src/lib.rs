@@ -199,8 +199,16 @@ impl Host {
         );
         let mut linker = Linker::<Guest>::new(engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        wasmtime_wasi::p3::cli::add_to_linker(&mut linker)?;
+        wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)?;
+        wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)?;
+        wasmtime_wasi::p3::random::add_to_linker(&mut linker)?;
+        if options.network {
+            wasmtime_wasi::p3::sockets::add_to_linker(&mut linker)?;
+        }
         outbound::add_to_linker(&mut linker)?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
+        wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
         laravel_wasi_host_providers::add_to_linker(&mut linker, |guest: &mut Guest| {
             ProvidersCtx {
                 table: &mut guest.table,
@@ -208,10 +216,18 @@ impl Host {
                 deadline: guest.deadline,
             }
         })?;
-        let pre = linker
-            .instantiate_pre(component)
-            .and_then(wasmtime_wasi_http::p2::bindings::ProxyPre::new)
-            .context("the component doesn't fit the host: it must export `wasi:http/incoming-handler@0.2`")?;
+        let instance_pre = linker.instantiate_pre(component)?;
+        let pre = if let Ok(p2) =
+            wasmtime_wasi_http::p2::bindings::ProxyPre::new(instance_pre.clone())
+        {
+            ProxyPre::P2(p2)
+        } else if let Ok(p3) = wasmtime_wasi_http::p3::bindings::ServicePre::new(instance_pre) {
+            ProxyPre::P3(p3)
+        } else {
+            wasmtime::bail!(
+                "the component doesn't fit the host: it must export `wasi:http/incoming-handler@0.2` or `wasi:http/handler@0.3`"
+            );
+        };
 
         // Advances the epoch for as long as an engine is alive, which is what interrupts a guest that
         // computes past its deadline.
@@ -230,7 +246,7 @@ impl Host {
         Ok(Self {
             handler: ProxyHandler::new(Served {
                 engine: engine.clone(),
-                pre: ProxyPre::P2(pre),
+                pre,
                 permits: Arc::new(Semaphore::new(options.limits.concurrent_requests)),
                 allowed_hosts: options.allowed_hosts.clone().into(),
                 options,
@@ -476,6 +492,7 @@ pub async fn shutdown_signal() {
 fn engine() -> wasmtime::Result<Engine> {
     let mut config = Config::new();
     config.epoch_interruption(true);
+    config.wasm_component_model_async(true);
     // Compiled components are kept on disk between starts. Without a usable cache directory the
     // component is compiled each time.
     if let Ok(cache) = wasmtime::Cache::from_file(None) {
