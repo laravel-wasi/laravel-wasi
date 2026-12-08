@@ -1,0 +1,39 @@
+[package]
+name = "laravel-wasi-bench-topcoat"
+description = "Topcoat SSR benchmark app mirroring benchmarks/compare for apples-to-apples Inertia vs Topcoat benchmarking."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+name = "topcoat_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laravel-wasi-bench-topcoat"
+path = "src/main.rs"
+
+[dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false }
+laravel-wasi-topcoat = { path = "../../crates/topcoat" }
+topcoat = { version = "0.12.1", default-features = false, features = ["asset", "discover", "router", "runtime", "tower", "view"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework" }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi"] }
+talc = "5"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-workers"] }
+talc = "5"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

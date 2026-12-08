@@ -25,6 +25,7 @@ fn new_scaffolds_valid_manifest_and_layout() {
         name: "demo-app".into(),
         parent_dir: parent.clone(),
         framework_path: Some(PathBuf::from("/tmp/framework")),
+        frontend: new::Frontend::default(),
         force: false,
     })
     .unwrap();
@@ -71,6 +72,7 @@ fn new_scaffolds_valid_manifest_and_layout() {
         name: "demo-app".into(),
         parent_dir: parent.clone(),
         framework_path: Some(PathBuf::from("/tmp/framework")),
+        frontend: new::Frontend::default(),
         force: true,
     })
     .unwrap();
@@ -79,6 +81,45 @@ fn new_scaffolds_valid_manifest_and_layout() {
         "edited"
     );
     assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), dotenv);
+
+    // Verify all --frontend stacks scaffold their expected entry files and manifests.
+    for (frontend, expected_file, expected_snippet) in [
+        (
+            new::Frontend::InertiaVue,
+            "resources/js/Pages/Welcome.vue",
+            "@inertiajs/vue3",
+        ),
+        (
+            new::Frontend::InertiaSvelte,
+            "resources/js/Pages/Welcome.svelte",
+            "@inertiajs/svelte",
+        ),
+        (
+            new::Frontend::Topcoat,
+            "src/web/mod.rs",
+            "laravel-wasi-topcoat",
+        ),
+    ] {
+        let app_name = format!("demo-{}", frontend.as_str());
+        let dir = new::scaffold(&new::NewOptions {
+            name: app_name,
+            parent_dir: parent.clone(),
+            framework_path: Some(PathBuf::from("/tmp/framework")),
+            frontend,
+            force: false,
+        })
+        .unwrap();
+        assert!(dir.join(expected_file).is_file(), "missing {expected_file}");
+        let check_file = if frontend == new::Frontend::Topcoat {
+            dir.join("Cargo.toml")
+        } else {
+            dir.join("package.json")
+        };
+        let contents = fs::read_to_string(check_file).unwrap();
+        assert!(contents.contains(expected_snippet));
+        let manifest_toml = fs::read_to_string(dir.join("laravel.toml")).unwrap();
+        Manifest::from_toml_str(&manifest_toml).unwrap();
+    }
 
     let _ = fs::remove_dir_all(&parent);
 }
@@ -228,6 +269,7 @@ fn build_plan_builds_correct_command_specs() {
         name: "sample".into(),
         parent_dir: dir.clone(),
         framework_path: None,
+        frontend: new::Frontend::default(),
         force: false,
     })
     .unwrap();

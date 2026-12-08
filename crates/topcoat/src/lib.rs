@@ -1,0 +1,251 @@
+//! Thin bridge connecting a [`laravel-rust`](laravel) application to a
+//! [`topcoat`] SSR + reactive frontend across native Tokio, `wasm32-wasip2`,
+//! `wasm32-wasip1` (Wasmer WCGI), and `wasm32-unknown-unknown` (Cloudflare Workers).
+//!
+//! Laravel owns every HTTP request (sessions, encrypted cookies, CSRF via
+//! `Sec-Fetch-Site` / `X-XSRF-TOKEN`, authentication, `/up`, `/api/*`, and signed
+//! management routes). Unmatched web requests fall through to [`fallback`] or
+//! [`fallback_with_auth`], which attach Laravel's [`Auth`](laravel::auth::Auth)
+//! handle to request extensions and dispatch into Topcoat's [`TowerService`] via
+//! [`tower::ServiceExt::oneshot`].
+
+use std::fmt;
+use std::sync::OnceLock;
+
+use axum::response::Response;
+use laravel::auth::{Auth, Authenticatable};
+use laravel::http::Request;
+use topcoat::asset::{AssetConfig, Manifest};
+use topcoat::context::Cx;
+use topcoat::router::Router;
+use topcoat::router::request::original_parts;
+use topcoat::router::tower::TowerService;
+use tower::ServiceExt as _;
+
+pub use topcoat;
+
+/// Default URL prefix where Topcoat's bundled browser assets are hosted.
+pub const DEFAULT_ASSET_BASE_URL: &str = "/_topcoat/assets";
+
+static TOPCOAT: OnceLock<TopcoatBridge> = OnceLock::new();
+
+/// Wrapper carrying Laravel's per-request [`Auth`] handle through HTTP request
+/// extensions into Topcoat `#[page]`, `#[shard]`, and `#[procedure]` handlers.
+struct LaravelAuth<U: Authenticatable + 'static>(Auth<U>);
+
+impl<U: Authenticatable + 'static> Clone for LaravelAuth<U> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// Clonable Topcoat [`TowerService`] bridge that dispatches Laravel requests
+/// into a Topcoat [`Router`].
+#[derive(Clone)]
+pub struct TopcoatBridge {
+    service: TowerService,
+}
+
+impl fmt::Debug for TopcoatBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TopcoatBridge").finish_non_exhaustive()
+    }
+}
+
+impl TopcoatBridge {
+    /// Wraps a built Topcoat [`Router`] for in-process `tower::ServiceExt::oneshot` dispatch.
+    #[must_use]
+    pub fn new(router: Router) -> Self {
+        Self {
+            service: TowerService::new(router),
+        }
+    }
+
+    /// Dispatches a Laravel [`Request`] into the Topcoat router.
+    pub async fn dispatch(&self, request: Request) -> Response {
+        self.dispatch_http(request.into_http()).await
+    }
+
+    /// Attaches Laravel's [`Auth<U>`] handle to request extensions and dispatches
+    /// into the Topcoat router so handlers can retrieve it via [`auth`] / [`try_auth`].
+    pub async fn dispatch_with_auth<U>(&self, auth_guard: Auth<U>, request: Request) -> Response
+    where
+        U: Authenticatable + Send + Sync + 'static,
+    {
+        let mut request = request.into_http();
+        request.extensions_mut().insert(LaravelAuth(auth_guard));
+        self.dispatch_http(request).await
+    }
+
+    async fn dispatch_http(&self, request: axum::http::Request<axum::body::Body>) -> Response {
+        match self.service.clone().oneshot(request).await {
+            Ok(response) => response.map(axum::body::Body::new),
+            Err(never) => match never {},
+        }
+    }
+}
+
+/// Installs the global Topcoat [`Router`] used by [`fallback`] and [`fallback_with_auth`].
+///
+/// Subsequent calls after the first are no-ops so repeated test or cold-start boots
+/// never panic.
+pub fn install(router: Router) {
+    let _ = TOPCOAT.set(TopcoatBridge::new(router));
+}
+
+/// Lazily builds and installs the global Topcoat [`Router`] on first call.
+pub fn install_once(build: impl FnOnce() -> Router) -> &'static TopcoatBridge {
+    TOPCOAT.get_or_init(|| TopcoatBridge::new(build()))
+}
+
+/// Returns the installed global [`TopcoatBridge`], if [`install`] or [`install_once`] was called.
+#[must_use]
+pub fn global() -> Option<&'static TopcoatBridge> {
+    TOPCOAT.get()
+}
+
+/// Laravel `web` fallback handler for public/unauthenticated Topcoat applications.
+///
+/// # Panics
+///
+/// Panics if [`install`] or [`install_once`] was not called before the first request.
+pub async fn fallback(request: Request) -> Response {
+    TOPCOAT
+        .get()
+        .expect("laravel_wasi_topcoat::install() must be called before handling requests")
+        .dispatch(request)
+        .await
+}
+
+/// Laravel `web` fallback handler that forwards Laravel's [`Auth<U>`] guard into
+/// Topcoat `#[page]`, `#[shard]`, and `#[procedure]` handlers.
+///
+/// # Panics
+///
+/// Panics if [`install`] or [`install_once`] was not called before the first request.
+pub async fn fallback_with_auth<U>(auth_guard: Auth<U>, request: Request) -> Response
+where
+    U: Authenticatable + Send + Sync + 'static,
+{
+    TOPCOAT
+        .get()
+        .expect("laravel_wasi_topcoat::install() must be called before handling requests")
+        .dispatch_with_auth(auth_guard, request)
+        .await
+}
+
+/// Retrieves Laravel's [`Auth<U>`] guard inside a Topcoat `#[page]`, `#[shard]`,
+/// or `#[procedure]` handler.
+///
+/// # Panics
+///
+/// Panics if the request did not arrive through [`fallback_with_auth`] or
+/// [`TopcoatBridge::dispatch_with_auth`] for user type `U`.
+#[must_use]
+pub fn auth<U>(cx: &Cx) -> &Auth<U>
+where
+    U: Authenticatable + Send + Sync + 'static,
+{
+    try_auth(cx).expect("request did not carry LaravelAuth; route through fallback_with_auth")
+}
+
+/// Retrieves Laravel's [`Auth<U>`] guard inside a Topcoat handler, returning `None`
+/// if the request was dispatched without auth attached.
+#[must_use]
+pub fn try_auth<U>(cx: &Cx) -> Option<&Auth<U>>
+where
+    U: Authenticatable + Send + Sync + 'static,
+{
+    original_parts(cx)
+        .extensions
+        .get::<LaravelAuth<U>>()
+        .map(|wrapped| &wrapped.0)
+}
+
+/// Converts a [`laravel::Result<T>`] into a [`topcoat::Result<T>`].
+///
+/// # Errors
+///
+/// Wraps any [`laravel::Error`] message in a [`topcoat::Error`].
+pub fn tc<T>(result: laravel::Result<T>) -> topcoat::Result<T> {
+    result.map_err(|error| topcoat::Error::msg(error.to_string()))
+}
+
+/// Builds a Wasm-safe [`AssetConfig`] hosted at `base_url` from an embedded Topcoat
+/// `manifest.toml` string (e.g. `include_str!("../public/_topcoat/assets/manifest.toml")`).
+///
+/// Unlike `AssetBundle::load()`, this performs zero guest filesystem I/O and pairs
+/// directly with `laravel-wasi-server --assets-dir` / `laravel.toml` `assets_dir`.
+///
+/// # Errors
+///
+/// Returns an error if `manifest_toml` is not a valid Topcoat asset manifest.
+pub fn hosted_assets(
+    base_url: impl Into<String>,
+    manifest_toml: &str,
+) -> Result<AssetConfig, String> {
+    let manifest = Manifest::parse(manifest_toml)
+        .map_err(|e| format!("invalid Topcoat asset manifest: {e}"))?;
+    Ok(AssetConfig::hosted_at(base_url, manifest))
+}
+
+/// Builds a Wasm-safe [`AssetConfig`] with an empty manifest at `base_url` for apps
+/// that do not bundle external static assets yet.
+#[must_use]
+pub fn empty_hosted_assets(base_url: impl Into<String>) -> AssetConfig {
+    let manifest = Manifest::parse("version = 1\nassets = []")
+        .expect("static empty Topcoat manifest is valid");
+    AssetConfig::hosted_at(base_url, manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+    use topcoat::asset::RouterBuilderAssetExt as _;
+    use topcoat::router::{RouterBuilderDiscoverExt as _, module_router, page};
+    use topcoat::runtime::RuntimeLayer;
+    use topcoat::view::{View, view};
+
+    #[page]
+    async fn home(cx: &Cx) -> topcoat::Result<impl View> {
+        let _ = cx;
+        Ok(view! {
+            <main><h1>"Hello Topcoat"</h1></main>
+        })
+    }
+
+    #[test]
+    fn empty_hosted_assets_strips_trailing_slash() {
+        let cfg = empty_hosted_assets("/_topcoat/assets/");
+        assert_eq!(cfg.base_url(), "/_topcoat/assets");
+    }
+
+    #[test]
+    fn hosted_assets_parses_valid_manifest_and_rejects_invalid() {
+        let cfg = hosted_assets(DEFAULT_ASSET_BASE_URL, "version = 1\nassets = []").unwrap();
+        assert_eq!(cfg.base_url(), DEFAULT_ASSET_BASE_URL);
+        assert!(hosted_assets(DEFAULT_ASSET_BASE_URL, "not valid toml = [").is_err());
+    }
+
+    #[tokio::test]
+    async fn bridge_dispatches_ssr_page() {
+        let router = module_router!()
+            .discover()
+            .assets(empty_hosted_assets(DEFAULT_ASSET_BASE_URL))
+            .layer(RuntimeLayer::new())
+            .build();
+        let bridge = TopcoatBridge::new(router);
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = bridge.dispatch_http(req).await;
+        assert_eq!(res.status(), http::StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("Hello Topcoat"), "unexpected HTML: {html}");
+    }
+}

@@ -142,3 +142,18 @@ Peak RSS (4 CPUs): `laravel-rust` 23.8 MiB, `laravel-wasi` (`host/server`) 64.1 
 Peak RSS (1 CPU): `laravel-rust` 20.8 MiB, `laravel-wasi` (`host/server`) 58.0 MiB, `laravel-wasi (WASI 0.2)` 81.3 MiB, `wasmtime` 77.8 MiB, `spin-p3` 162.2 MiB, `workerd` 403.9 MiB.
 
 Raw CSVs live in `benchmarks/compare/results/ultra-4cpu/measurements.csv` and `benchmarks/compare/results/ultra-1cpu/measurements.csv`.
+
+## Frontend Comparison: Inertia vs Topcoat (Rust SSR)
+
+Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPUs `4-7`, `oha 1.12.1`, 64 connections, 2 s warmup + 5 s measurement, median of 3 rotated rounds) comparing `benchmarks/compare` (Inertia) vs `benchmarks/topcoat` (Topcoat Rust SSR via `laravel-wasi-topcoat`):
+
+| Endpoint | Native Inertia | Native Topcoat | WASI Inertia | WASI Topcoat |
+|---|---:|---:|---:|---:|
+| `GET /` (page) | 34,347 (4.04 ms p99) | 24,876 (4.82 ms p99) | 15,505 (8.28 ms p99) | **24,689 (5.79 ms p99)** |
+| `GET /about` (page) | 36,775 (3.69 ms p99) | 27,094 (4.55 ms p99) | 14,978 (8.48 ms p99) | **23,424 (5.89 ms p99)** |
+| `POST increment` | 135,677 (0.97 ms p99) | 44,898 (3.03 ms p99) | 52,426 (2.59 ms p99) | 21,604 (7.09 ms p99) |
+| `GET /api/hello` (control) | 198,288 (0.66 ms p99) | 184,773 (0.67 ms p99) | 71,946 (1.86 ms p99) | 71,601 (1.89 ms p99) |
+| Warm Peak RSS | 23.7 MiB | 26.7 MiB | 168.2 MiB | **113.0 MiB** |
+| `.wasm` Size | — | — | 18.63 MiB | **16.79 MiB** |
+
+On WASI, Topcoat Rust SSR is **1.56×–1.59× faster** than Inertia on HTML page routes while using 10% smaller `.wasm` binaries and 33% less steady-state RSS, with zero impact on `/api/*` routes. See `benchmarks/topcoat/README.md` for methodology and reproduction commands.

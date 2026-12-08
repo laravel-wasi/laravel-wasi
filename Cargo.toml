@@ -5,6 +5,7 @@ members = [
     "conformance/harness",
     "crates/manifest",
     "crates/platform",
+    "crates/topcoat",
     "crates/wcgi",
     "crates/wit-check",
     "host/core",
