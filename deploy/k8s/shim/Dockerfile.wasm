@@ -17,6 +17,5 @@
 #   docker build -f deploy/k8s/shim/Dockerfile.wasm -t ghcr.io/example/laravel-wasi-app:wasm /tmp/laravel-wasm-ctx
 
 FROM scratch
-COPY app/core.wasm /core.wasm
-COPY app/public/pkg /public/pkg
+COPY app/ /
 ENTRYPOINT ["/core.wasm"]

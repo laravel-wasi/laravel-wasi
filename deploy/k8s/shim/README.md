@@ -30,7 +30,7 @@ docker build -f deploy/k8s/shim/Dockerfile.wasm \
 
 `docker build` emits a standard filesystem layer (so `LaravelSandbox` compiles `/core.wasm` on pod start and rejects untrusted `.cwasm` files in the image rootfs).
 
-To enable containerd's node-side AOT content-store cache (`LaravelCompiler`), push the `.wasm` module as an `application/wasm` OCI layer (for example via `oras` or `buildx --output type=image,annotation.module.wasm.image/variant=compat-smart`). Containerd compiles the layer once per node and caches the native `.cwasm` under `runwasi.io/precompiled/laravel/<cache_key>`.
+To enable containerd's node-side AOT content-store cache (`LaravelCompiler`), push the `.wasm` module as a single-manifest OCI image with an `application/wasm` layer (for example via `oras` or `buildx --output type=image,annotation.module.wasm.image/variant=compat-smart`; note that `containerd-shim-wasm 1.0.1` requires a direct OCI manifest rather than a multi-arch OCI index when no filesystem copy of the module is present). Containerd compiles the layer once per node and caches the native `.cwasm` under `runwasi.io/precompiled/laravel/<cache_key>`.
 
 ## 3. Install the Shim & Deploy on Kubernetes
 

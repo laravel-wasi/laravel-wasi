@@ -46,11 +46,21 @@ spec:
                   END { exit(found ? 0 : 1) }
                 '
               }
+              has_laravel_table() {
+                awk '
+                  /^[[:space:]]*\[plugins\.[\047\042]?(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))[\047\042]?\.containerd\.runtimes\.laravel\][[:space:]]*$/ { found=1 }
+                  END { exit(found ? 0 : 1) }
+                '
+              }
               LIVE_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump')
               if ! printf '%s\n' "$LIVE_DUMP" | has_laravel_handler; then
                 CFG=/host/etc/containerd/config.toml
                 if [ -L "$CFG" ]; then
                   echo "$CFG is a managed symlink; configure runtimes.laravel in its source template" >&2
+                  exit 1
+                fi
+                if [ -e "$CFG" ] && has_laravel_table < "$CFG"; then
+                  echo "$CFG already defines runtimes.laravel with a different runtime_type; update or remove it before running the installer" >&2
                   exit 1
                 fi
                 TMP=/host/etc/containerd/config.toml.laravel.tmp

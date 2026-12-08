@@ -156,12 +156,30 @@ fn validate_precompiled_config(config: &ServerConfig) -> Result<()> {
     Ok(())
 }
 
+fn resolve_file_module(
+    envs: &[String],
+    args: &[String],
+    entrypoint_path: &Path,
+) -> Result<Option<PathBuf>> {
+    let config = config_from_oci(envs, args)?;
+    if let Some(explicit) = config.module_path {
+        Ok(Some(explicit))
+    } else if !entrypoint_path.as_os_str().is_empty() {
+        Ok(Some(entrypoint_path.to_path_buf()))
+    } else {
+        Ok(None)
+    }
+}
+
 impl Sandbox for LaravelSandbox {
     fn can_handle(&self, ctx: &impl RuntimeContext) -> impl Future<Output = Result<()>> + Send {
         let result = match ctx.entrypoint().source {
             Source::Oci(_) => Ok(()),
-            Source::File(path) if path.as_os_str().is_empty() => Ok(()),
-            Source::File(path) => validate_wasm_file(&path),
+            Source::File(path) => match resolve_file_module(ctx.envs(), ctx.args(), &path) {
+                Ok(Some(resolved)) => validate_wasm_file(&resolved),
+                Ok(None) => Ok(()),
+                Err(err) => Err(err),
+            },
         };
         std::future::ready(result)
     }
@@ -178,13 +196,8 @@ impl Sandbox for LaravelSandbox {
                 ModuleSource::Bytes { bytes, precompiled }
             }
             Source::File(path) => {
-                let resolved: PathBuf = if let Some(ref explicit) = config.module_path {
-                    explicit.clone()
-                } else if !path.as_os_str().is_empty() {
-                    path
-                } else {
-                    bail!("containerd-shim-laravel requires a Wasm entrypoint module");
-                };
+                let resolved = resolve_file_module(ctx.envs(), ctx.args(), &path)?
+                    .context("containerd-shim-laravel requires a Wasm entrypoint module")?;
                 validate_wasm_file(&resolved)?;
                 ModuleSource::File(resolved)
             }
@@ -347,6 +360,24 @@ mod tests {
             precompile_err.is_err(),
             "--precompile must be rejected by shim"
         );
+    }
+
+    #[test]
+    fn resolve_file_module_prefers_env_override_over_leading_flag_entrypoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wasm_path = dir.path().join("override.wasm");
+        std::fs::write(&wasm_path, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .expect("write wasm");
+
+        let envs = vec![format!("LARAVEL_WASI_MODULE={}", wasm_path.display())];
+        let args = vec!["--threads".to_owned(), "2".to_owned()];
+        // When args[0] is a flag, runwasi's Source::File passes "--threads" as the path;
+        // resolve_file_module must select LARAVEL_WASI_MODULE instead of failing on "--threads".
+        let resolved = resolve_file_module(&envs, &args, Path::new("--threads"))
+            .expect("resolve succeeds")
+            .expect("resolved module path");
+        assert_eq!(resolved, wasm_path);
+        validate_wasm_file(&resolved).expect("override wasm validates");
     }
 
     fn dummy_descriptor() -> oci_spec::image::Descriptor {
