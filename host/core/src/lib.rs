@@ -393,9 +393,7 @@ impl Host {
                 return plain(StatusCode::PAYLOAD_TOO_LARGE);
             }
             let body_deadline = if matches!(state.pre, ProxyPre::P3(_)) {
-                now.checked_add(P3_BODY_TIMEOUT)
-                    .unwrap_or(deadline)
-                    .min(deadline)
+                p3_body_collection_deadline(tokio::time::Instant::now(), deadline)
             } else {
                 deadline
             };
@@ -1062,6 +1060,18 @@ fn ticks(duration: Duration) -> u64 {
         .saturating_add(1)
 }
 
+/// Computes the WASI Preview 3 host body-collection deadline from the moment collection starts
+/// (after any permit wait), clamped to the overall request deadline.
+fn p3_body_collection_deadline(
+    collection_start: tokio::time::Instant,
+    request_deadline: tokio::time::Instant,
+) -> tokio::time::Instant {
+    collection_start
+        .checked_add(P3_BODY_TIMEOUT)
+        .unwrap_or(request_deadline)
+        .min(request_deadline)
+}
+
 /// Distinguishes a body-collection timeout (`408 Request Timeout`) from the overall request
 /// timeout (`504 Gateway Timeout`).
 fn body_collection_timeout_status(
@@ -1560,15 +1570,25 @@ mod tests {
 
     #[test]
     fn body_collection_timeout_distinguishes_408_from_504() {
-        let now = tokio::time::Instant::now();
-        let body_deadline = now + Duration::from_secs(10);
-        let request_deadline = now + Duration::from_secs(30);
+        let arrival = tokio::time::Instant::now();
+        let request_deadline = arrival + Duration::from_secs(30);
+        // Queued upload waits 8s for a permit before collection starts: it still gets the full
+        // 10s body budget (crossing the 10s arrival mark at +18s) while staying under 30s.
+        let collection_start = arrival + Duration::from_secs(8);
+        let body_deadline = p3_body_collection_deadline(collection_start, request_deadline);
+        assert_eq!(body_deadline, collection_start + P3_BODY_TIMEOUT);
         assert_eq!(
             body_collection_timeout_status(body_deadline, request_deadline),
             StatusCode::REQUEST_TIMEOUT
         );
+
+        // If the remaining overall request budget is shorter than 10s (e.g. 25s spent waiting),
+        // collection clamps to the overall deadline and reports 504 Gateway Timeout.
+        let late_start = arrival + Duration::from_secs(25);
+        let clamped_deadline = p3_body_collection_deadline(late_start, request_deadline);
+        assert_eq!(clamped_deadline, request_deadline);
         assert_eq!(
-            body_collection_timeout_status(request_deadline, request_deadline),
+            body_collection_timeout_status(clamped_deadline, request_deadline),
             StatusCode::GATEWAY_TIMEOUT
         );
     }
