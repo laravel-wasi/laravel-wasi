@@ -1,0 +1,23 @@
+[package]
+name = "laravel-wasi-starter-wasmer"
+description = "Wasmer / Wasmer Edge WCGI (wasm32-wasip1) entrypoint for starter/."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[[bin]]
+name = "laravel-wasi-starter-wasmer"
+path = "src/main.rs"
+
+[dependencies]
+app = { package = "laravel-wasi-starter", path = ".." }
+laravel = { package = "laravel-rust", path = "../../framework", default-features = false, features = ["runtime-wasi", "database-wasi", "inertia", "minijinja"] }
+laravel-wasi-wcgi = { path = "../../crates/wcgi" }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

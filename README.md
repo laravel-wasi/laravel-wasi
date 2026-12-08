@@ -53,7 +53,7 @@ Write one `laravel-rust` codebase and pick the deployment target at build/packag
 | **Cloudflare Workers** | `wasm32-unknown-unknown` bundle (`workerd`, D1, KV, R2, Cron/Queues, incremental streaming) | `laravel-wasi package workers` | Supported |
 | **Google Cloud Run** | Container + Knative `service.yaml` wrapping `laravel-wasi-host` (CI smoke-tested) | `laravel-wasi package gcp` | Supported |
 | **Azure Functions** | Custom Handler (`host.json` + `http/function.json`) wrapping `laravel-wasi-host` (CI smoke-tested) | `laravel-wasi package azure` | Supported |
-| **Wasmer / WASIX** | Blocked upstream (`wasix-org/rust` MSRV < 1.99, `getrandom`, `tokio::net`); see [assessment](docs/wasmer-wasix.md) | — | Blocked upstream |
+| **Wasmer / Wasmer Edge (WCGI)** | Stock `rustc` `wasm32-wasip1` WCGI binary (`laravel-wasi-wcgi`) + `wasmer.toml` + `app.yaml` (CI smoke-tested on Wasmer 7.6.0; native WASIX sockets still [blocked upstream](docs/wasmer-wasix.md)) | `laravel-wasi package wasmer` | Supported |
 
 See [docs/targets.md](docs/targets.md) for per-target capabilities (SQLite/D1, Postgres over WASI sockets, KV, R2/S3, queues, and scheduler).
 
@@ -63,7 +63,7 @@ See [docs/targets.md](docs/targets.md) for per-target capabilities (SQLite/D1, P
 
 ### Prerequisites
 
-- **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip2` and `wasm32-unknown-unknown`
+- **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip1`, `wasm32-wasip2`, and `wasm32-unknown-unknown`
 - **`wasi-sdk` 25** (installed automatically by `just setup`)
 - **Node.js** (for Inertia/Vite frontend assets and `wrangler` on Workers)
 - Optional: [`just`](https://github.com/casey/just) task runner

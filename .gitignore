@@ -2,6 +2,7 @@
 /framework/target
 /host/shim/target
 /starter/target
+/starter/wasmer/target
 /starter/workers/target
 /starter/node_modules
 /conformance/app/target
@@ -14,4 +15,5 @@
 .env.local
 .wasmtime/
 .spin
+.wasmer
 .laravel/
