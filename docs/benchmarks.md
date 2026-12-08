@@ -149,12 +149,12 @@ Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPU
 
 | Endpoint | Native Inertia | Native Topcoat | `laravel-wasi-server` + Inertia | `laravel-wasi-server` + Topcoat |
 |---|---:|---:|---:|---:|
-| `GET /` (page, `.web()`) | 37,655 (3.48 ms p99) | 26,663 (4.41 ms p99) | 52,374 (2.20 ms p99) | **66,563 (1.67 ms p99)** |
-| `GET /about` (page, `.web()`) | 36,243 (4.20 ms p99) | 28,930 (3.93 ms p99) | 56,668 (2.13 ms p99) | **77,985 (1.04 ms p99)** |
-| `POST increment` (`.web()`) | 53,702 (2.56 ms p99) | 49,071 (2.80 ms p99) | **71,439** (1.36 ms p99) | 71,084 (**1.20 ms p99**) |
-| `POST increment` (`.api()`) | 143,982 (0.98 ms p99) | 120,970 (1.10 ms p99) | 175,560 (0.65 ms p99) | **181,398 (0.52 ms p99)** |
-| `GET /api/hello` (`.api()`) | 222,693 (0.54 ms p99) | 190,075 (0.65 ms p99) | **284,281 (0.36 ms p99)** | 277,683 (0.37 ms p99) |
-| Median Peak RSS | 23.4 MiB | 26.4 MiB | 83.7 MiB | **76.8 MiB** |
-| Mailbox `.wasm` Size | — | — | 13.86 MiB | **12.65 MiB** |
+| `GET /` (page, `.web()`) | 39,847 (3.03 ms p99) | 24,913 (5.16 ms p99) | 54,383 (1.72 ms p99) | **65,749 (1.99 ms p99)** |
+| `GET /about` (page, `.web()`) | 43,863 (2.67 ms p99) | 26,717 (4.86 ms p99) | 56,720 (1.88 ms p99) | **75,555 (1.28 ms p99)** |
+| `POST increment` (`.web()`) | 54,465 (2.51 ms p99) | 49,491 (2.81 ms p99) | **74,707** (1.30 ms p99) | 71,333 (**1.29 ms p99**) |
+| `POST increment` (`.api()`) | 150,613 (0.84 ms p99) | 128,945 (1.02 ms p99) | 181,367 (0.58 ms p99) | **183,176 (0.46 ms p99)** |
+| `GET /api/hello` (`.api()`) | 224,346 (0.54 ms p99) | 203,495 (0.57 ms p99) | 276,114 (0.41 ms p99) | **292,421 (0.35 ms p99)** |
+| Median Peak RSS | 23.4 MiB | 26.7 MiB | 83.7 MiB | **76.2 MiB** |
+| Mailbox `.wasm` Size | — | — | 13.86 MiB | **12.56 MiB** |
 
-On `laravel-wasi-server`, both stacks outperform native on every endpoint. Under identical `.web()` middleware, Topcoat `#[procedure]` (`71,084 req/s`, `1.20 ms` p99) matches Inertia `POST /increment` (`71,439 req/s`, `1.36 ms` p99), and on full-page SSR Topcoat leads all four stacks (**2.50×–2.70×** native Topcoat, **1.77×–2.15×** native Inertia, and **1.27×–1.38×** `laravel-wasi-server` + Inertia) with smaller `.wasm` binaries and lower RSS. See `benchmarks/topcoat/README.md` for standard `laravel-wasi-host` reference numbers and reproduction commands.
+On `laravel-wasi-server`, both stacks outperform native on every endpoint. Under identical `.web()` middleware, Topcoat `#[procedure]` (`71,333 req/s`, `1.29 ms` p99) closely matches Inertia `POST /increment` (`74,707 req/s`, `1.30 ms` p99), and on full-page SSR Topcoat leads all four stacks (**2.64×–2.83×** native Topcoat, **1.65×–1.72×** native Inertia, and **1.21×–1.33×** `laravel-wasi-server` + Inertia) with smaller `.wasm` binaries and lower RSS. See `benchmarks/topcoat/README.md` for standard `laravel-wasi-host` reference numbers and reproduction commands.

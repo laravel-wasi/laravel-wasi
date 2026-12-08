@@ -12,10 +12,11 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use axum::response::Response;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 use laravel::auth::{Auth, Authenticatable};
 use laravel::http::Request;
-use topcoat::asset::{AssetConfig, Manifest};
+use topcoat::asset::{AssetConfig, MANIFEST_VERSION, Manifest, ManifestEntry};
 use topcoat::context::Cx;
 use topcoat::router::Router;
 use topcoat::router::request::original_parts;
@@ -26,6 +27,18 @@ pub use topcoat;
 
 /// Default URL prefix where Topcoat's bundled browser assets are hosted.
 pub const DEFAULT_ASSET_BASE_URL: &str = "/_topcoat/assets";
+
+/// Filename of Topcoat's browser runtime module under [`DEFAULT_ASSET_BASE_URL`].
+pub const RUNTIME_SCRIPT_FILE: &str = "topcoat.js";
+
+/// Default route path serving Topcoat's browser runtime ES module.
+pub const RUNTIME_SCRIPT_PATH: &str = "/_topcoat/assets/topcoat.js";
+
+/// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`).
+pub const RUNTIME_SCRIPT_JS: &str = include_str!("../assets/topcoat.js");
+
+const RUNTIME_SCRIPT_SHA256: &str =
+    "f8e40bad0d18978eb3f8db9b1747df76eecb9dc9142d9d81eb30a5aff67b73a6";
 
 static TOPCOAT: OnceLock<TopcoatBridge> = OnceLock::new();
 
@@ -189,6 +202,50 @@ pub fn hosted_assets(
     Ok(AssetConfig::hosted_at(base_url, manifest))
 }
 
+/// Builds a Wasm-safe [`AssetConfig`] with Topcoat's browser runtime registered
+/// under `base_url` (e.g. [`DEFAULT_ASSET_BASE_URL`]), so layouts can emit
+/// `<script type="module" src=(topcoat::runtime::SCRIPT)></script>` without
+/// requiring guest filesystem access.
+///
+/// Pair this with [`runtime_script`] mounted at [`RUNTIME_SCRIPT_PATH`] (or serve
+/// the bundled `topcoat.js` file from your host's `assets_dir`).
+#[must_use]
+pub fn runtime_assets(base_url: impl Into<String>) -> AssetConfig {
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        assets: vec![ManifestEntry {
+            id: topcoat::runtime::SCRIPT.id(),
+            file: RUNTIME_SCRIPT_FILE.to_owned(),
+            hash: RUNTIME_SCRIPT_SHA256.to_owned(),
+            content_type: "text/javascript; charset=utf-8".to_owned(),
+        }],
+    };
+    AssetConfig::hosted_at(base_url, manifest)
+}
+
+/// Laravel route handler serving Topcoat's embedded browser runtime ES module.
+///
+/// Mount at [`RUNTIME_SCRIPT_PATH`] so interactive `#[shard]`, `Signal`, and
+/// `#[procedure]` handlers work out of the box across native, `laravel-wasi-host`,
+/// `laravel-wasi-server`, Wasmer WCGI, and Cloudflare Workers.
+pub async fn runtime_script() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+        ],
+        RUNTIME_SCRIPT_JS,
+    )
+        .into_response()
+}
+
 /// Builds a Wasm-safe [`AssetConfig`] with an empty manifest at `base_url` for apps
 /// that do not bundle external static assets yet.
 #[must_use]
@@ -211,7 +268,12 @@ mod tests {
     async fn home(cx: &Cx) -> topcoat::Result<impl View> {
         let _ = cx;
         Ok(view! {
-            <main><h1>"Hello Topcoat"</h1></main>
+            <html>
+                <head>
+                    <script type="module" src=(topcoat::runtime::SCRIPT)></script>
+                </head>
+                <body><main><h1>"Hello Topcoat"</h1></main></body>
+            </html>
         })
     }
 
@@ -229,10 +291,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_dispatches_ssr_page() {
+    async fn bridge_dispatches_ssr_page_with_runtime_script() {
         let router = module_router!()
             .discover()
-            .assets(empty_hosted_assets(DEFAULT_ASSET_BASE_URL))
+            .assets(runtime_assets(DEFAULT_ASSET_BASE_URL))
             .layer(RuntimeLayer::new())
             .build();
         let bridge = TopcoatBridge::new(router);
@@ -247,5 +309,14 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(html.contains("Hello Topcoat"), "unexpected HTML: {html}");
+        assert!(
+            html.contains(RUNTIME_SCRIPT_PATH),
+            "expected runtime script tag {RUNTIME_SCRIPT_PATH} in HTML: {html}"
+        );
+
+        let script_res = runtime_script().await;
+        assert_eq!(script_res.status(), http::StatusCode::OK);
+        let script_bytes = script_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(script_bytes.len() > 10_000, "runtime JS unexpectedly small");
     }
 }

@@ -82,6 +82,12 @@ fn new_scaffolds_valid_manifest_and_layout() {
     );
     assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), dotenv);
 
+    // Default React scaffold ships a Vite config targeting resources/js/app.tsx.
+    let react_vite = fs::read_to_string(project.join("vite.config.ts")).unwrap();
+    assert!(react_vite.contains("@vitejs/plugin-react"));
+    assert!(react_vite.contains("resources/js/app.tsx"));
+    assert!(react_vite.contains("manifest: 'manifest.json'"));
+
     // Verify all --frontend stacks scaffold their expected entry files and manifests.
     for (frontend, expected_file, expected_snippet) in [
         (
@@ -111,8 +117,17 @@ fn new_scaffolds_valid_manifest_and_layout() {
         .unwrap();
         assert!(dir.join(expected_file).is_file(), "missing {expected_file}");
         let check_file = if frontend == new::Frontend::Topcoat {
+            let web_mod = fs::read_to_string(dir.join("src/web/mod.rs")).unwrap();
+            assert!(web_mod.contains("topcoat::runtime::SCRIPT"));
+            assert!(web_mod.contains("runtime_assets"));
+            let app_rs = fs::read_to_string(dir.join("src/app.rs")).unwrap();
+            assert!(app_rs.contains("laravel_wasi_topcoat::runtime_script"));
             dir.join("Cargo.toml")
         } else {
+            let vite = fs::read_to_string(dir.join("vite.config.ts")).unwrap();
+            assert!(vite.contains("outDir: 'public/build'"));
+            assert!(vite.contains("manifest: 'manifest.json'"));
+            assert!(vite.contains("resources/js/app.ts"));
             dir.join("package.json")
         };
         let contents = fs::read_to_string(check_file).unwrap();

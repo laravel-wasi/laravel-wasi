@@ -139,6 +139,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     println!();
     println!("Next steps:");
     println!("  cd {}", dir.display());
+    if frontend != Frontend::Topcoat {
+        println!("  npm install && npm run build");
+    }
     println!("  laravel-wasi serve");
     Ok(())
 }
@@ -306,6 +309,10 @@ fn topcoat_files(
              \x20           .health(\"/up\")\n\
              \x20           .api(routes::api::routes)\n\
              \x20           .web(|route| {\n\
+             \x20               route.get(\n\
+             \x20                   laravel_wasi_topcoat::RUNTIME_SCRIPT_PATH,\n\
+             \x20                   laravel_wasi_topcoat::runtime_script,\n\
+             \x20               );\n\
              \x20               route.fallback(laravel_wasi_topcoat::fallback);\n\
              \x20           });\n\
              \x20   })\n\
@@ -324,7 +331,7 @@ fn topcoat_files(
         (
             "src/web/mod.rs",
             format!(
-                "use laravel_wasi_topcoat::{{DEFAULT_ASSET_BASE_URL, hosted_assets}};\n\
+                "use laravel_wasi_topcoat::{{DEFAULT_ASSET_BASE_URL, runtime_assets}};\n\
                  use topcoat::{{\n\
                  \x20   Result,\n\
                  \x20   asset::RouterBuilderAssetExt as _,\n\
@@ -333,11 +340,10 @@ fn topcoat_files(
                  \x20   runtime::{{Event, RuntimeLayer, Signal, procedure, shard, signal}},\n\
                  \x20   view::{{View, view}},\n\
                  }};\n\n\
-                 const ASSET_MANIFEST: &str = include_str!(\"../../public/_topcoat/assets/manifest.toml\");\n\n\
                  pub fn router() -> Router {{\n\
                  \x20   module_router!()\n\
                  \x20       .discover()\n\
-                 \x20       .assets(hosted_assets(DEFAULT_ASSET_BASE_URL, ASSET_MANIFEST).expect(\"valid Topcoat asset manifest\"))\n\
+                 \x20       .assets(runtime_assets(DEFAULT_ASSET_BASE_URL))\n\
                  \x20       .layer(RuntimeLayer::new())\n\
                  \x20       .build()\n\
                  }}\n\n\
@@ -351,6 +357,7 @@ fn topcoat_files(
                  \x20               <meta charset=\"utf-8\">\n\
                  \x20               <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
                  \x20               <title>\"{bin_name}\"</title>\n\
+                 \x20               <script type=\"module\" src=(topcoat::runtime::SCRIPT)></script>\n\
                  \x20           </head>\n\
                  \x20           <body>(slot)</body>\n\
                  \x20       </html>\n\
@@ -552,6 +559,51 @@ fn inertia_files(
         ),
     };
 
+    let vite_config = match frontend {
+        Frontend::InertiaVue => format!(
+            "import vue from '@vitejs/plugin-vue';\n\
+             import {{ defineConfig }} from 'vite';\n\n\
+             export default defineConfig({{\n\
+             \x20   plugins: [vue()],\n\
+             \x20   build: {{\n\
+             \x20       outDir: 'public/build',\n\
+             \x20       manifest: 'manifest.json',\n\
+             \x20       rollupOptions: {{\n\
+             \x20           input: '{entry_rel}',\n\
+             \x20       }},\n\
+             \x20   }},\n\
+             }});\n"
+        ),
+        Frontend::InertiaSvelte => format!(
+            "import {{ svelte }} from '@sveltejs/vite-plugin-svelte';\n\
+             import {{ defineConfig }} from 'vite';\n\n\
+             export default defineConfig({{\n\
+             \x20   plugins: [svelte()],\n\
+             \x20   build: {{\n\
+             \x20       outDir: 'public/build',\n\
+             \x20       manifest: 'manifest.json',\n\
+             \x20       rollupOptions: {{\n\
+             \x20           input: '{entry_rel}',\n\
+             \x20       }},\n\
+             \x20   }},\n\
+             }});\n"
+        ),
+        Frontend::InertiaReact | Frontend::Topcoat => format!(
+            "import react from '@vitejs/plugin-react';\n\
+             import {{ defineConfig }} from 'vite';\n\n\
+             export default defineConfig({{\n\
+             \x20   plugins: [react()],\n\
+             \x20   build: {{\n\
+             \x20       outDir: 'public/build',\n\
+             \x20       manifest: 'manifest.json',\n\
+             \x20       rollupOptions: {{\n\
+             \x20           input: '{entry_rel}',\n\
+             \x20       }},\n\
+             \x20   }},\n\
+             }});\n"
+        ),
+    };
+
     vec![
         (
             "Cargo.toml",
@@ -575,6 +627,7 @@ fn inertia_files(
             ),
         ),
         ("package.json", package_json),
+        ("vite.config.ts", vite_config),
         (
             "laravel.toml",
             format!(

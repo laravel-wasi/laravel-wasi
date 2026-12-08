@@ -42,6 +42,11 @@ pub fn configure() -> ApplicationBuilder {
             .health("/up")
             .api(api_routes) // stateless JSON/API endpoints (no session/cookie/CSRF overhead)
             .web(|route| {
+                // Serve Topcoat's browser runtime ES module for #[shard] / #[procedure] interactivity
+                route.get(
+                    laravel_wasi_topcoat::RUNTIME_SCRIPT_PATH,
+                    laravel_wasi_topcoat::runtime_script,
+                );
                 // Pages, shards, and #[procedure] calls inherit Laravel's web middleware
                 route.fallback(laravel_wasi_topcoat::fallback);
             });
@@ -117,7 +122,7 @@ pub fn router() -> topcoat::router::Router {
 }
 ```
 
-When you do not have compiled client JS/CSS assets yet (for example, pure SSR pages or benchmarks), use `empty_hosted_assets(DEFAULT_ASSET_BASE_URL)`.
+When you only need Topcoat's browser runtime (without custom compiled CSS/JS bundles), use `runtime_assets(DEFAULT_ASSET_BASE_URL)` and load `<script type="module" src=(topcoat::runtime::SCRIPT)></script>` in your root `#[layout]` `<head>`, paired with `laravel_wasi_topcoat::runtime_script` mounted at `RUNTIME_SCRIPT_PATH`. Use `empty_hosted_assets(DEFAULT_ASSET_BASE_URL)` only for purely static SSR pages with no client interactivity.
 
 ## Common Pitfalls Checklist
 

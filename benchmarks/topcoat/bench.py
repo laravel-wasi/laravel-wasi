@@ -138,6 +138,7 @@ def run_oha(
         oha,
         "-z",
         f"{duration}s",
+        "-w",
         "-c",
         str(concurrency),
         "--no-tui",
@@ -296,8 +297,16 @@ def main():
                     ]
                 else:
                     proc_path = discover_topcoat_procedure_path(port)
+                    verify_endpoint(
+                        port,
+                        "GET",
+                        "/_topcoat/assets/topcoat.js",
+                        None,
+                        {},
+                        b"topcoat",
+                    )
                     endpoints = [
-                        ("GET / (page)", "GET", "/", None, {}, b"<h1>Counter</h1>"),
+                        ("GET / (page)", "GET", "/", None, {}, b"/_topcoat/assets/topcoat.js"),
                         ("GET /about (page)", "GET", "/about", None, {}, b"<h1>About</h1>"),
                         (
                             "POST increment (web)",
@@ -338,6 +347,9 @@ def main():
                         args.duration,
                     )
                     status_dist = res.get("statusCodeDistribution", {})
+                    error_dist = res.get("errorDistribution", {})
+                    if error_dist:
+                        raise RuntimeError(f"{name} {ep_name} had errors: {error_dist}")
                     if list(status_dist.keys()) != ["200"]:
                         raise RuntimeError(f"{name} {ep_name} had non-200 responses: {status_dist}")
                     rps = float(res["summary"]["requestsPerSec"])

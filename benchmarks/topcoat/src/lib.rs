@@ -48,7 +48,7 @@ fn api_routes(router: &mut LaravelRouter) {
 }
 
 pub mod web {
-    use laravel_wasi_topcoat::{DEFAULT_ASSET_BASE_URL, empty_hosted_assets};
+    use laravel_wasi_topcoat::{DEFAULT_ASSET_BASE_URL, runtime_assets};
     use topcoat::{
         Result,
         asset::RouterBuilderAssetExt as _,
@@ -61,7 +61,7 @@ pub mod web {
     pub fn router() -> Router {
         module_router!()
             .discover()
-            .assets(empty_hosted_assets(DEFAULT_ASSET_BASE_URL))
+            .assets(runtime_assets(DEFAULT_ASSET_BASE_URL))
             .layer(RuntimeLayer::new())
             .build()
     }
@@ -76,6 +76,7 @@ pub mod web {
                     <meta charset="utf-8">
                     <meta name="viewport" content="width=device-width, initial-scale=1">
                     <title>"Welcome to Laravel X WASI!"</title>
+                    <script type="module" src=(topcoat::runtime::SCRIPT)></script>
                 </head>
                 <body>(slot)</body>
             </html>
@@ -149,6 +150,10 @@ pub fn configure() -> ApplicationBuilder {
             .health("/up")
             .api(api_routes)
             .web(|route| {
+                route.get(
+                    laravel_wasi_topcoat::RUNTIME_SCRIPT_PATH,
+                    laravel_wasi_topcoat::runtime_script,
+                );
                 route.fallback(laravel_wasi_topcoat::fallback);
             });
     })
