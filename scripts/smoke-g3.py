@@ -435,29 +435,37 @@ def find_wasmer_bin() -> Path:
     raise RuntimeError("wasmer not found (run ./scripts/install-wasmer.sh or put `wasmer` on PATH)")
 
 
-def run_wasmer_cgi(wasmer_bin: Path, wasm_path: Path, method: str, path_info: str) -> tuple[str, dict[str, list[str]], str]:
+def run_wasmer_cgi(
+    wasmer_bin: Path,
+    wasm_path: Path,
+    method: str,
+    path_info: str,
+    *,
+    database_url: str | None = "wasi-sqlite::memory:",
+) -> tuple[str, dict[str, list[str]], str]:
+    cmd = [
+        str(wasmer_bin),
+        "run",
+        "--env",
+        f"REQUEST_METHOD={method}",
+        "--env",
+        f"PATH_INFO={path_info}",
+        "--env",
+        "SERVER_NAME=localhost",
+        "--env",
+        "SERVER_PORT=8000",
+        "--env",
+        "APP_ENV=production",
+        "--env",
+        f"APP_KEY={APP_KEY}",
+        "--env",
+        "SESSION_DRIVER=cookie",
+    ]
+    if database_url is not None:
+        cmd.extend(["--env", f"DATABASE_URL={database_url}"])
+    cmd.append(str(wasm_path))
     proc = subprocess.run(
-        [
-            str(wasmer_bin),
-            "run",
-            "--env",
-            f"REQUEST_METHOD={method}",
-            "--env",
-            f"PATH_INFO={path_info}",
-            "--env",
-            "SERVER_NAME=localhost",
-            "--env",
-            "SERVER_PORT=8000",
-            "--env",
-            "APP_ENV=production",
-            "--env",
-            f"APP_KEY={APP_KEY}",
-            "--env",
-            "DATABASE_URL=wasi-sqlite::memory:",
-            "--env",
-            "SESSION_DRIVER=cookie",
-            str(wasm_path),
-        ],
+        cmd,
         capture_output=True,
         text=True,
         timeout=30,
@@ -543,6 +551,20 @@ def smoke_wasmer(cli_bin: Path, tmp: Path) -> str:
     posts = json.loads(posts_body)
     if not isinstance(posts, list):
         raise RuntimeError(f"wasmer WCGI GET /posts expected JSON list, got: {posts!r}")
+
+    status, _, posts_alias_body = run_wasmer_cgi(
+        wasmer_bin, wasm_path, "GET", "/posts", database_url="wasi-sqlite://memory"
+    )
+    if not status.startswith("200") or not isinstance(json.loads(posts_alias_body), list):
+        raise RuntimeError(f"wasmer WCGI GET /posts (wasi-sqlite://memory) failed: status={status!r}")
+
+    status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/up", database_url=None)
+    if not status.startswith("200"):
+        raise RuntimeError(f"wasmer WCGI GET /up without DATABASE_URL failed: status={status!r}")
+
+    status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "POST", "/__laravel/console")
+    if status.startswith("404"):
+        raise RuntimeError(f"wasmer WCGI management bridge /__laravel/console returned 404 (not mounted)")
 
     status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/nonexistent")
     if not status.startswith("404"):

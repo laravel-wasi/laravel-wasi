@@ -31,52 +31,62 @@ async fn serve_build_asset(
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
 fn is_ephemeral_memory_db() -> bool {
-    match std::env::var("DATABASE_URL") {
-        Ok(url) => {
-            let trimmed = url.trim();
-            trimmed.is_empty()
-                || trimmed == "wasi-sqlite::memory:"
-                || trimmed == "sqlite::memory:"
-                || trimmed == "d1::memory:"
+    let Ok(raw) = std::env::var("DATABASE_URL") else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        ":memory:" | "wasi-sqlite::memory:" | "sqlite::memory:" | "d1::memory:"
+    ) {
+        return true;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "wasi-sqlite" | "sqlite" | "d1") {
+        return false;
+    }
+    let authority_and_path = rest.split(['?', '#']).next().unwrap_or("");
+    let normalized = authority_and_path.trim_matches('/');
+    matches!(normalized, "memory" | ":memory:")
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+struct WcgiMemoryMigrateProvider;
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+impl laravel::foundation::ServiceProvider for WcgiMemoryMigrateProvider {
+    async fn boot(&self, _app: &laravel::container::Container) -> laravel::Result<()> {
+        if !is_ephemeral_memory_db() {
+            return Ok(());
         }
-        Err(_) => true,
+        let Ok(connection) = laravel::db::default_connection() else {
+            return Ok(());
+        };
+        let migrations = app::app::migrations();
+        let migrator = laravel_database::db::migrations::Migrator {
+            connection,
+            migrations: &migrations,
+        };
+        migrator.migrate(|_| {}).await?;
+        Ok(())
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
 async fn boot_wcgi_router() -> Result<axum::Router, String> {
-    let application = app::app::configure()
-        .try_create()
-        .map_err(|error| error.to_string())?;
-    application
-        .boot()
-        .await
-        .map_err(|error| format!("the application failed to boot: {error:#}"))?;
-
-    // For stateless/ephemeral in-memory WCGI demos, initialize the schema in the same invocation
-    // so DB-backed routes (e.g. GET /posts) work instead of failing on missing tables.
-    if is_ephemeral_memory_db() {
-        application
-            .scope(async || {
-                let connection = laravel::db::default_connection()
-                    .map_err(|e| format!("failed to open WCGI in-memory database: {e}"))?;
-                let migrations = app::app::migrations();
-                let migrator = laravel_database::db::migrations::Migrator {
-                    connection,
-                    migrations: &migrations,
-                };
-                migrator
-                    .migrate(|_| {})
-                    .await
-                    .map_err(|e| format!("failed to run WCGI in-memory migrations: {e}"))?;
-                Ok::<(), String>(())
-            })
-            .await?;
-    }
+    let builder = app::app::configure().with_providers(|providers| {
+        providers.add(WcgiMemoryMigrateProvider);
+    });
+    let router = laravel::__wasi::router(builder).await?;
 
     Ok(axum::Router::new()
         .route("/build/{*path}", axum::routing::get(serve_build_asset))
-        .merge(application.into_router()))
+        .merge(router))
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
