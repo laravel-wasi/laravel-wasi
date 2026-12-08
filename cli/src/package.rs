@@ -1386,57 +1386,50 @@ pub fn render_wasip3_host_toml(
     );
     let _ = writeln!(out, "#      spin up --from spin.toml\n");
 
-    let _ = writeln!(out, "[app]");
-    let _ = writeln!(out, "name = {}", toml_string(&manifest.app.name));
-    let _ = writeln!(out, "component = {}", toml_string(component_source));
-    if let Some(assets_dir) = manifest.app.assets_dir.as_deref() {
-        let rel_assets = path_relative_to_out(project_dir, out_dir, assets_dir);
-        let _ = writeln!(out, "assets_dir = {}", toml_string(&rel_assets));
+    let mut packaged = manifest.clone();
+    packaged.app.component = Some(component_source.to_owned());
+    if let Some(assets_dir) = packaged.app.assets_dir.as_deref() {
+        packaged.app.assets_dir = Some(path_relative_to_out(project_dir, out_dir, assets_dir));
     }
 
-    for (name, db) in &manifest.database {
-        let _ = writeln!(out, "\n[database.{name}]");
-        let driver = match db.driver {
-            DatabaseDriver::Sqlite => "sqlite",
-            DatabaseDriver::Postgres => "postgres",
-            DatabaseDriver::D1 => "d1",
-        };
-        let _ = writeln!(out, "driver = {}", toml_string(driver));
-    }
-
-    if !manifest.variables.is_empty() {
-        let _ = writeln!(out, "\n[variables]");
-        for (key, spec) in &manifest.variables {
-            match spec {
-                VariableSpec::Literal(value) => {
-                    let _ = writeln!(out, "{key} = {}", toml_string(value));
-                }
-                VariableSpec::Detailed(binding) => {
-                    let mut fields = Vec::new();
-                    if let Some(env) = binding.env.as_deref() {
-                        fields.push(format!("env = {}", toml_string(env)));
-                    }
-                    if let Some(def) = binding.default.as_deref() {
-                        fields.push(format!("default = {}", toml_string(def)));
-                    }
-                    if binding.secret {
-                        fields.push("secret = true".to_owned());
-                    }
-                    let _ = writeln!(out, "{key} = {{ {} }}", fields.join(", "));
-                }
-            }
+    for (name, db) in &mut packaged.database {
+        if db.driver == DatabaseDriver::Sqlite {
+            let source_path = db
+                .path
+                .clone()
+                .unwrap_or_else(|| format!(".laravel/database/{name}.sqlite"));
+            db.path = Some(path_relative_to_out(project_dir, out_dir, &source_path));
         }
     }
 
-    if !manifest.outbound.allowed_hosts.is_empty() {
-        let _ = writeln!(out, "\n[outbound]");
-        let hosts: Vec<String> = manifest
-            .outbound
-            .allowed_hosts
-            .iter()
-            .map(|h| toml_string(&h.to_string()))
-            .collect();
-        let _ = writeln!(out, "allowed_hosts = [{}]", hosts.join(", "));
+    for (label, kv) in &mut packaged.kv {
+        let source_path = kv
+            .path
+            .clone()
+            .unwrap_or_else(|| format!(".laravel/kv/{label}.sqlite"));
+        kv.path = Some(path_relative_to_out(project_dir, out_dir, &source_path));
+    }
+
+    for (name, disk) in &mut packaged.storage.disks {
+        if disk.driver == laravel_wasi_manifest::DiskDriver::Local {
+            let source_root = disk
+                .root
+                .clone()
+                .unwrap_or_else(|| format!(".laravel/storage/{name}"));
+            disk.root = Some(path_relative_to_out(project_dir, out_dir, &source_root));
+        }
+    }
+
+    for spec in packaged.variables.values_mut() {
+        if let VariableSpec::Detailed(binding) = spec
+            && binding.secret
+        {
+            binding.default = None;
+        }
+    }
+
+    if let Ok(serialized) = toml::to_string_pretty(&packaged) {
+        out.push_str(&serialized);
     }
 
     out
@@ -1830,11 +1823,101 @@ APP_KEY = { env = "APP_KEY", secret = true }
         assert!(host_toml.contains("laravel_wasi_starter_wasip3.wasm"));
         assert!(host_toml.contains("laravel-wasi-host --manifest laravel.toml"));
         assert!(host_toml.contains("[database.default]"));
-        assert!(host_toml.contains("APP_KEY = { env = \"APP_KEY\", secret = true }"));
+        let parsed = Manifest::from_toml_str(&host_toml).unwrap();
+        assert_eq!(
+            parsed.database["default"].path.as_deref(),
+            Some("../../.laravel/database/default.sqlite")
+        );
 
         let spin_toml = fs::read_to_string(out_dir.join("spin.toml")).unwrap();
         assert!(spin_toml.contains("spin_manifest_version = 2"));
         assert!(spin_toml.contains("laravel_wasi_starter_wasip3.wasm"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wasip3_packaging_preserves_postgres_sqlite_paths_triggers_and_strips_secret_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-wasip3-pkg-full-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("wasip3")).unwrap();
+        fs::write(
+            dir.join("wasip3").join("Cargo.toml"),
+            "[package]\nname = \"my-p3-app\"\n",
+        )
+        .unwrap();
+        let manifest_path = dir.join("laravel.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[app]
+name = "my-p3-app"
+component = "target/wasm32-wasip2/release/my-p3-app.wasm"
+assets_dir = "public/build"
+
+[database.primary]
+driver = "postgres"
+url_env = "DATABASE_URL"
+tls = "disable"
+
+[database.local_default]
+driver = "sqlite"
+
+[database.local_custom]
+driver = "sqlite"
+path = "storage/app.sqlite"
+
+[queue]
+driver = "database"
+poll_interval_ms = 2500
+
+[schedule]
+enabled = true
+
+[variables]
+APP_ENV = { env = "APP_ENV", default = "production" }
+APP_KEY = { env = "APP_KEY", default = "base64:TOPSECRETDEFAULTVALUE==", secret = true }
+"#,
+        )
+        .unwrap();
+
+        let out_dir = dir.join("dist").join("wasip3");
+        package_manifest(&PackageOptions {
+            target: PackageTarget::Wasip3,
+            manifest: Some(manifest_path),
+            out_dir: Some(out_dir.clone()),
+            component_override: None,
+            force: true,
+            allow_ephemeral_sqlite: false,
+        })
+        .unwrap();
+
+        let host_toml = fs::read_to_string(out_dir.join("laravel.toml")).unwrap();
+        assert!(
+            !host_toml.contains("TOPSECRETDEFAULTVALUE"),
+            "secret default must never be copied into deployment artifacts:\n{host_toml}"
+        );
+
+        let parsed = Manifest::from_toml_str(&host_toml)
+            .expect("packaged wasip3 laravel.toml must parse and validate cleanly");
+        assert_eq!(
+            parsed.database["primary"].url_env.as_deref(),
+            Some("DATABASE_URL")
+        );
+        assert_eq!(
+            parsed.database["local_default"].path.as_deref(),
+            Some("../../.laravel/database/local_default.sqlite")
+        );
+        assert_eq!(
+            parsed.database["local_custom"].path.as_deref(),
+            Some("../../storage/app.sqlite")
+        );
+        assert!(parsed.queue.is_some());
+        assert_eq!(parsed.queue.as_ref().unwrap().poll_interval_ms, 2500);
+        assert!(parsed.schedule.as_ref().is_some_and(|s| s.enabled));
 
         let _ = fs::remove_dir_all(&dir);
     }

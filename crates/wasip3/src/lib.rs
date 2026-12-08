@@ -24,9 +24,13 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Returns the shared current-thread Tokio runtime used to drive Axum handlers inside the guest.
+///
+/// Enables both the I/O driver (for outbound WASI TCP sockets such as PostgreSQL via SQLx) and
+/// timers.
 pub fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()
+            .enable_io()
             .enable_time()
             .build()
             .expect("current-thread tokio runtime")

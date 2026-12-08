@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -187,15 +188,26 @@ CACHE_STORE = "memory"
             status, headers, body = http_req(f"{base}/")
             assert status == 200, (status, body[:200])
             assert b"<html" in body.lower(), body[:200]
+            home_html = body.decode("utf-8", errors="replace")
 
             status, _, body = http_req(f"{base}/posts")
             assert status == 200, (status, body[:200])
 
-            # 4. Static asset served by host before hitting WASI 0.3 guest.
+            # 4a. Static asset served by host before hitting WASI 0.3 guest.
             status, headers, body = http_req(f"{base}/build/app-Ab12Cd34.js")
             assert status == 200, status
             assert b"wasip3" in body, body
             assert "immutable" in headers.get("cache-control", ""), headers
+
+            # 4b. Vite bundle emitted by homepage served by guest `/build/{*path}`
+            # (verifies Spin 4.3+ / Wasmtime paths where host `assets_dir` doesn't hold Vite files).
+            vite_match = re.search(r'src="(/build/assets/[^"]+\.js)"', home_html)
+            assert vite_match, f"expected Vite JS asset URL in homepage HTML:\n{home_html[:500]}"
+            vite_js_url = vite_match.group(1)
+            status, headers, body = http_req(f"{base}{vite_js_url}")
+            assert status == 200, (vite_js_url, status)
+            assert "javascript" in headers.get("content-type", ""), headers
+            assert len(body) > 0, vite_js_url
 
             # 5. Cross-site POST rejected by Laravel CSRF middleware (419).
             status, _, _ = http_req(
