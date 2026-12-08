@@ -2318,7 +2318,10 @@ dependencies = [
 name = "laravel-wasi-starter-wasmer"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "http",
  "laravel-rust",
+ "laravel-rust-database",
  "laravel-wasi-starter",
  "laravel-wasi-wcgi",
 ]

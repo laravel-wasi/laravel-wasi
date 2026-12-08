@@ -19,10 +19,11 @@ laravel-wasi package wasmer --manifest starter/laravel.toml --out starter/dist/w
 (cd starter/dist/wasmer && wasmer package build . && wasmer deploy)
 ```
 
-For local CGI smoke testing against Wasmer `v7.6.0`, run `./scripts/smoke-g3.sh --targets wasmer` (or invoke `wasmer run --env REQUEST_METHOD=GET --env PATH_INFO=/up ...`).
+For local CGI smoke testing against Wasmer `v7.6.0` (whose `wasmer run .` CLI only dispatches `WasiRunner`, not `WcgiRunner`), run `./scripts/smoke-g3.sh --targets wasmer` or invoke the `.wasm` binary directly with CGI env vars (`wasmer run --env REQUEST_METHOD=GET --env PATH_INFO=/up ...`).
 
 **WCGI caveats:**
-- Each request runs as a CGI/1.1 invocation (`stdin` -> `axum::Router::oneshot` -> `stdout`), so in-memory state does not persist across invocations (`SESSION_DRIVER=cookie` is emitted by default in `wasmer.toml`).
+- Each request runs as a CGI/1.1 invocation (`stdin` -> `axum::Router::oneshot` -> `stdout`), so in-memory state does not persist across invocations (`SESSION_DRIVER=cookie` is emitted by default in `wasmer.toml`, and `starter/wasmer` initializes `wasi-sqlite::memory:` migrations per invocation for stateless demos).
+- Browser assets (`public/build/*`) are embedded and served at `/build/*` by `starter/wasmer` because `ServeDir` is a no-op on Wasm.
 - Outbound TCP/HTTP sockets are not available in WASI Preview 1 WCGI (`laravel-rust-client` returns a clear runtime error if outbound HTTP is called).
 
 ---

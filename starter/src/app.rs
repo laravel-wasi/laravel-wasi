@@ -4,7 +4,7 @@ use laravel::foundation::ApplicationBuilder;
 use crate::http::middleware::handle_inertia_requests::HandleInertiaRequests;
 use crate::routes;
 
-laravel::db::migrations!(fn migrations = "database/migrations");
+laravel::db::migrations!(pub fn migrations = "database/migrations");
 
 pub fn configure() -> ApplicationBuilder {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))]

@@ -1208,18 +1208,35 @@ pub fn render_wasmer_toml(manifest: &Manifest, wasm_path: &str, has_wasmer_subdi
     let _ = writeln!(out, "#   rustup target add wasm32-wasip1");
     let _ = writeln!(out, "#   {build_cmd}");
     out.push_str("#\n");
-    out.push_str("# Validate and build a .webc package locally:\n");
+    out.push_str("# Validate and build a .webc package for Wasmer Edge:\n");
     out.push_str("#   wasmer package build .\n");
     out.push_str("#\n");
-    out.push_str("# Run locally via Wasmer (WCGI runner or direct CGI invocation):\n");
-    out.push_str("#   wasmer run .\n");
+    out.push_str(
+        "# Deploy to Wasmer Edge (uses `app.yaml` in this directory and the WCGI runner below):\n",
+    );
+    out.push_str("#   wasmer deploy\n");
+    out.push_str("#\n");
+    out.push_str(
+        "# Local testing on Wasmer 7.6.0 (note: `wasmer run .` only dispatches the WASI runner,\n",
+    );
+    out.push_str(
+        "# not WCGI, so invoke the compiled .wasm directly with CGI environment variables):\n",
+    );
     let _ = writeln!(
         out,
         "#   wasmer run --env REQUEST_METHOD=GET --env PATH_INFO=/up --env APP_KEY=<key> --env DATABASE_URL=wasi-sqlite::memory: --env SESSION_DRIVER=cookie {wasm_path}"
     );
     out.push_str("#\n");
-    out.push_str("# Deploy to Wasmer Edge (uses `app.yaml` in this directory):\n");
-    out.push_str("#   wasmer deploy\n\n");
+    out.push_str(
+        "# Note: `wasi-sqlite::memory:` is an ephemeral stateless demo (schema initialized per\n",
+    );
+    out.push_str(
+        "# invocation; writes do not persist across CGI requests). Browser assets under\n",
+    );
+    out.push_str(
+        "# `assets_dir` must be embedded in the WCGI entrypoint (as in `starter/wasmer`) or\n",
+    );
+    out.push_str("# hosted externally.\n\n");
 
     out.push_str("[package]\n");
     let _ = writeln!(
@@ -1605,8 +1622,9 @@ SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
 
         let wasmer_toml = fs::read_to_string(out_dir.join("wasmer.toml")).unwrap();
         assert!(wasmer_toml.contains("runner = \"https://webc.org/runner/wcgi\""));
-        assert!(wasmer_toml.contains("wasmer run ."));
+        assert!(wasmer_toml.contains("wasmer package build ."));
         assert!(wasmer_toml.contains("wasmer deploy"));
+        assert!(wasmer_toml.contains("REQUEST_METHOD=GET"));
         assert!(wasmer_toml.contains("wasm32-wasip1"));
         assert!(wasmer_toml.contains("SESSION_DRIVER=cookie"));
         assert!(wasmer_toml.contains("DATABASE_URL=wasi-sqlite::memory:"));

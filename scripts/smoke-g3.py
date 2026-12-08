@@ -526,11 +526,29 @@ def smoke_wasmer(cli_bin: Path, tmp: Path) -> str:
     if not status.startswith("200") or "data-page" not in body:
         raise RuntimeError(f"wasmer WCGI GET /login failed: status={status!r}")
 
+    import re
+
+    asset_match = re.search(r'src="(/build/assets/[^"]+\.js)"', body)
+    if not asset_match:
+        raise RuntimeError("wasmer WCGI GET /login HTML missing /build/assets/*.js bundle tag")
+    asset_path = asset_match.group(1)
+    status, headers, asset_body = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", asset_path)
+    ct = ",".join(headers.get("content-type", []))
+    if not status.startswith("200") or "javascript" not in ct or len(asset_body) < 100:
+        raise RuntimeError(f"wasmer WCGI GET {asset_path} failed: status={status!r} ct={ct!r} len={len(asset_body)}")
+
+    status, _, posts_body = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/posts")
+    if not status.startswith("200"):
+        raise RuntimeError(f"wasmer WCGI GET /posts failed: status={status!r} body={posts_body[:200]!r}")
+    posts = json.loads(posts_body)
+    if not isinstance(posts, list):
+        raise RuntimeError(f"wasmer WCGI GET /posts expected JSON list, got: {posts!r}")
+
     status, _, _ = run_wasmer_cgi(wasmer_bin, wasm_path, "GET", "/nonexistent")
     if not status.startswith("404"):
         raise RuntimeError(f"wasmer WCGI GET /nonexistent expected 404, got {status!r}")
 
-    return "packaged wasmer.toml (wcgi) + app.yaml + .webc build + Wasmer WCGI /up, /, /login, 404 verified"
+    return "packaged wasmer.toml (wcgi) + app.yaml + .webc build + Wasmer WCGI /up, /, /login, /build asset, /posts, 404 verified"
 
 
 def main() -> int:

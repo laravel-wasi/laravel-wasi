@@ -62,8 +62,8 @@
 ### Wasmer / Wasmer Edge (WCGI)
 
 - **Stock `rustc` (`wasm32-wasip1`):** Uses `crates/wcgi` (`laravel-wasi-wcgi`) to parse CGI/1.1 env vars and `stdin`, dispatch into the application's existing `axum::Router` via `tower::ServiceExt::oneshot`, and write CGI headers + body to `stdout` — no `wasix-org/rust` fork and no `tokio::net`.
-- **Packaging:** `laravel-wasi package wasmer` generates `wasmer.toml` (`runner = "https://webc.org/runner/wcgi"`) and `app.yaml` (`kind: wasmer.io/App.v0`) for `wasmer package build .`, `wasmer run`, and `wasmer deploy`.
-- **Limits:** Runs per-request over CGI/1.1 without outbound TCP/HTTP sockets (`laravel-rust-client` returns a clear runtime error on `wasm32-wasip1`). Use `SESSION_DRIVER=cookie` (or external HTTP-backed storage when available) and `DATABASE_URL=wasi-sqlite::memory:` for stateless/ephemeral demos.
+- **Packaging:** `laravel-wasi package wasmer` generates `wasmer.toml` (`runner = "https://webc.org/runner/wcgi"`) and `app.yaml` (`kind: wasmer.io/App.v0`) for `wasmer package build .` and `wasmer deploy`. Local testing on Wasmer `v7.6.0` uses direct CGI invocation (`wasmer run --env REQUEST_METHOD=GET ... <wasm>`) because `wasmer run .` on 7.6.0 only dispatches `WasiRunner`.
+- **Limits:** Runs per-request over CGI/1.1 without outbound TCP/HTTP sockets (`laravel-rust-client` returns a clear runtime error on `wasm32-wasip1`). Use `SESSION_DRIVER=cookie` and embed Vite browser assets in the WCGI entrypoint (as in `starter/wasmer`); `DATABASE_URL=wasi-sqlite::memory:` initializes schema per invocation for stateless demos (writes do not persist across CGI requests).
 
 ### Blocked upstream
 
