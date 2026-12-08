@@ -295,9 +295,15 @@ impl Host {
             };
             let _ = stream.set_nodelay(true);
             let host = self.clone();
+            let peer_header = HeaderValue::from_str(&peer.to_string()).ok();
             let service = hyper::service::service_fn(move |request| {
                 let host = host.clone();
-                async move { Ok::<_, std::convert::Infallible>(host.respond(request, peer).await) }
+                let peer_header = peer_header.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        host.respond_with_peer_header(request, peer_header).await,
+                    )
+                }
             });
             let connection = auto::Builder::new(TokioExecutor::new())
                 .serve_connection_with_upgrades(TokioIo::new(stream), service)
@@ -337,20 +343,40 @@ impl Host {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
+        let peer_header = HeaderValue::from_str(&peer.to_string()).ok();
+        self.respond_with_peer_header(request, peer_header).await
+    }
+
+    async fn respond_with_peer_header<B>(
+        &self,
+        request: http::Request<B>,
+        peer_header: Option<HeaderValue>,
+    ) -> Response<WasiBody>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<wasmtime_wasi_http::Error>,
+    {
         let state = self.handler.state();
         // One deadline covers the wait for a turn, the body, the guest, and the response's body.
         let now = tokio::time::Instant::now();
         let deadline = now
             .checked_add(state.options.limits.request)
             .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365));
-        let permit =
-            match tokio::time::timeout_at(deadline, Arc::clone(&state.permits).acquire_owned())
-                .await
-            {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return plain(StatusCode::SERVICE_UNAVAILABLE),
-                Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
-            };
+        let permit = match Arc::clone(&state.permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return plain(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                match tokio::time::timeout_at(deadline, Arc::clone(&state.permits).acquire_owned())
+                    .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return plain(StatusCode::SERVICE_UNAVAILABLE),
+                    Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
+                }
+            }
+        };
         // A file under `/build/` takes a turn and its deadline as the guest's requests do.
         if let Some(assets_dir) = &state.options.assets_dir {
             let if_none_match = request
@@ -368,14 +394,7 @@ impl Host {
             );
             match tokio::time::timeout_at(deadline, asset).await {
                 Ok(Some(response)) => {
-                    return response.map(|body| {
-                        Held {
-                            body,
-                            deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
-                            _permit: permit,
-                        }
-                        .boxed_unsync()
-                    });
+                    return response.map(|body| Held::new(body, deadline, permit).boxed_unsync());
                 }
                 Ok(None) => {}
                 Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
@@ -419,7 +438,7 @@ impl Host {
         if tokio::time::Instant::now() >= deadline {
             return plain(StatusCode::GATEWAY_TIMEOUT);
         }
-        if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
+        if let Some(peer) = peer_header {
             request
                 .headers_mut()
                 .insert(HeaderName::from_static(CLIENT_ADDR_HEADER), peer);
@@ -428,14 +447,9 @@ impl Host {
         // The instance's boot also counts against the deadline.
         match tokio::time::timeout_at(deadline, self.handler.handle(deadline, request)).await {
             // The request's turn lasts until its response's body has been sent.
-            Ok(Ok(response)) => response.map(|body| {
-                Held {
-                    body,
-                    deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
-                    _permit: permit,
-                }
-                .boxed_unsync()
-            }),
+            Ok(Ok(response)) => {
+                response.map(|body| Held::new(body, deadline, permit).boxed_unsync())
+            }
             Ok(Err(error)) => {
                 // A guest computing at the deadline is stopped by the epoch, a trap rather than an
                 // expiration.
@@ -457,10 +471,31 @@ impl Host {
 
 /// A response's body, and the turn its request holds while the body is sent. The body ends with an
 /// error at the request's deadline.
+///
+/// The Tokio sleep timer is armed lazily only if the underlying body yields `Poll::Pending`, so
+/// already-buffered responses avoid a heap allocation and timer-wheel registration.
 struct Held {
     body: WasiBody,
-    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    deadline_at: tokio::time::Instant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    expired: bool,
     _permit: OwnedSemaphorePermit,
+}
+
+impl Held {
+    fn new(
+        body: WasiBody,
+        deadline_at: tokio::time::Instant,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            body,
+            deadline_at,
+            sleep: None,
+            expired: false,
+            _permit: permit,
+        }
+    }
 }
 
 impl http_body::Body for Held {
@@ -471,18 +506,31 @@ impl http_body::Body for Held {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        let Some(deadline) = self.deadline.as_mut() else {
+        if self.expired {
             return Poll::Ready(None);
-        };
-        if deadline.as_mut().poll(cx).is_ready() {
-            self.deadline = None;
+        }
+        if tokio::time::Instant::now() >= self.deadline_at {
+            self.expired = true;
             return Poll::Ready(Some(Err(wasmtime_wasi_http::Error::HttpResponseTimeout)));
         }
-        Pin::new(&mut self.body).poll_frame(cx)
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Ready(ready) => Poll::Ready(ready),
+            Poll::Pending => {
+                let deadline_at = self.deadline_at;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline_at)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.expired = true;
+                    return Poll::Ready(Some(Err(wasmtime_wasi_http::Error::HttpResponseTimeout)));
+                }
+                Poll::Pending
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.deadline.is_none() || self.body.is_end_stream()
+        self.expired || self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
@@ -1175,7 +1223,7 @@ impl ActiveDeadlines {
 
 /// Request timeout future that unregisters its deadline from [`ActiveDeadlines`] when dropped.
 struct RequestDeadlineFuture {
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    sleep: tokio::time::Sleep,
     entries: Arc<std::sync::Mutex<Vec<(u64, std::time::Instant)>>>,
     id: u64,
 }
@@ -1183,8 +1231,11 @@ struct RequestDeadlineFuture {
 impl Future for RequestDeadlineFuture {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.sleep.as_mut().poll(cx)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // SAFETY: `sleep` is structurally pinned inside `RequestDeadlineFuture` (which is `!Unpin`
+        // and only ever constructed inside `Box::pin`) and `Drop` never moves `sleep`.
+        let sleep = unsafe { self.map_unchecked_mut(|this| &mut this.sleep) };
+        sleep.poll(cx)
     }
 }
 
@@ -1349,7 +1400,7 @@ impl WorkerState for Worker {
             epoch_deadline.saturating_duration_since(std::time::Instant::now()),
         ));
         Box::pin(RequestDeadlineFuture {
-            sleep: Box::pin(tokio::time::sleep_until(deadline)),
+            sleep: tokio::time::sleep_until(deadline),
             entries,
             id,
         })
@@ -1471,7 +1522,7 @@ mod tests {
         let req1_deadline = now + Duration::from_millis(200);
         let (id1, epoch1) = active.register(req1_deadline);
         let guard1 = RequestDeadlineFuture {
-            sleep: Box::pin(tokio::time::sleep(Duration::from_secs(10))),
+            sleep: tokio::time::sleep(Duration::from_secs(10)),
             entries: active.handle(),
             id: id1,
         };
@@ -1483,7 +1534,7 @@ mod tests {
         let req2_deadline = now + Duration::from_millis(1500);
         let (id2, epoch2) = active.register(req2_deadline);
         let guard2 = RequestDeadlineFuture {
-            sleep: Box::pin(tokio::time::sleep(Duration::from_secs(10))),
+            sleep: tokio::time::sleep(Duration::from_secs(10)),
             entries: active.handle(),
             id: id2,
         };

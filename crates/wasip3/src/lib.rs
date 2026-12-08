@@ -105,12 +105,13 @@ pub fn request_has_body(method: &Method, headers: &HeaderMap, declared_len: Opti
 #[cfg(target_arch = "wasm32")]
 mod wasm {
     use std::convert::Infallible;
+    use std::future::Future as _;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
 
     use axum::Router;
     use bytes::Bytes;
-    use http::{HeaderMap, Method, Request, StatusCode, header};
+    use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
     use http_body::Body as _;
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
@@ -193,8 +194,18 @@ mod wasm {
             .get_path_with_query()
             .unwrap_or_else(|| "/".to_owned());
 
-        let authority = request.get_authority();
-        let headers = build_header_map(request.get_headers().copy_all(), authority.as_deref());
+        let mut headers = build_header_map(request.get_headers().copy_all(), None);
+        let authority = if !headers.contains_key(header::HOST) {
+            let auth = request.get_authority();
+            if let Some(ref auth) = auth
+                && let Ok(value) = HeaderValue::from_str(auth)
+            {
+                headers.insert(header::HOST, value);
+            }
+            auth
+        } else {
+            None
+        };
 
         let scheme_owned = match request.get_scheme() {
             Some(Scheme::Https) => Some("https".to_owned()),
@@ -302,10 +313,10 @@ mod wasm {
         headers: &HeaderMap,
         bytes: Option<Bytes>,
     ) -> Result<P3Response, ErrorCode> {
-        let entries: Vec<(String, Vec<u8>)> = headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
-            .collect();
+        let mut entries = Vec::with_capacity(headers.len());
+        for (k, v) in headers {
+            entries.push((k.as_str().to_owned(), v.as_bytes().to_vec()));
+        }
         let fields = Fields::from_list(&entries).map_err(|_| ErrorCode::InternalError(None))?;
 
         match bytes {
@@ -317,7 +328,7 @@ mod wasm {
                     let _ = response.set_status_code(status.as_u16());
                 }
                 wasip3::spawn_local(async move {
-                    let _ = stream_tx.write_all(bytes.to_vec()).await;
+                    let _ = stream_tx.write_all(Vec::from(bytes)).await;
                     drop(stream_tx);
                     let _ = trailers_tx.write(Ok(None)).await;
                 });
@@ -343,10 +354,10 @@ mod wasm {
         first: Option<Bytes>,
         mut rest: axum::body::Body,
     ) -> Result<P3Response, ErrorCode> {
-        let entries: Vec<(String, Vec<u8>)> = headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
-            .collect();
+        let mut entries = Vec::with_capacity(headers.len());
+        for (k, v) in headers {
+            entries.push((k.as_str().to_owned(), v.as_bytes().to_vec()));
+        }
         let fields = Fields::from_list(&entries).map_err(|_| ErrorCode::InternalError(None))?;
 
         let (mut stream_tx, stream_rx) = wasip3::wit_stream::new();
@@ -359,7 +370,7 @@ mod wasm {
             let mut stream_err = false;
             if let Some(bytes) = first
                 && !bytes.is_empty()
-                && !stream_tx.write_all(bytes.to_vec()).await.is_empty()
+                && !stream_tx.write_all(Vec::from(bytes)).await.is_empty()
             {
                 stream_err = true;
             }
@@ -369,7 +380,7 @@ mod wasm {
                         Some(Ok(frame)) => {
                             if let Ok(chunk) = frame.into_data()
                                 && !chunk.is_empty()
-                                && !stream_tx.write_all(chunk.to_vec()).await.is_empty()
+                                && !stream_tx.write_all(Vec::from(chunk)).await.is_empty()
                             {
                                 break;
                             }
@@ -438,13 +449,19 @@ mod wasm {
         };
         let is_head = *req.method() == Method::HEAD;
 
-        let response = runtime().block_on(async {
-            router
-                .clone()
-                .oneshot(req)
-                .await
-                .unwrap_or_else(|never: Infallible| match never {})
-        });
+        let response = {
+            let mut fut = std::pin::pin!(router.clone().oneshot(req));
+            let mut cx = Context::from_waker(Waker::noop());
+            let first = {
+                let _guard = runtime().enter();
+                fut.as_mut().poll(&mut cx)
+            };
+            match first {
+                Poll::Ready(res) => res,
+                Poll::Pending => runtime().block_on(fut),
+            }
+            .unwrap_or_else(|never: Infallible| match never {})
+        };
 
         let (parts, mut body) = response.into_parts();
         if is_head || body.is_end_stream() {
