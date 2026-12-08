@@ -33,6 +33,10 @@ spec:
           image: ghcr.io/example/containerd-shim-laravel-installer:latest
           securityContext:
             privileged: true
+          env:
+            # Set to "true" or "false" to override auto-detection from containerd's runc options.
+            - name: LARAVEL_SHIM_SYSTEMD_CGROUP
+              value: "auto"
           command:
             - /bin/sh
             - -ec
@@ -46,6 +50,14 @@ spec:
                   END { exit(found ? 0 : 1) }
                 '
               }
+              has_systemd_cgroup_for() {
+                awk -v runtime="$1" '
+                  $0 ~ "^[[:space:]]*\\[plugins\\.[\047\042]?(io\\.containerd\\.(cri\\.v1\\.runtime|grpc\\.v1\\.cri))[\047\042]?\\.containerd\\.runtimes\\." runtime "\\.options\\][[:space:]]*$" { in_opts=1; next }
+                  /^[[:space:]]*\[/ { in_opts=0 }
+                  in_opts && /^[[:space:]]*SystemdCgroup[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ { found=1 }
+                  END { exit(found ? 0 : 1) }
+                '
+              }
               has_laravel_table_for() {
                 awk -v plugin="$1" '
                   $0 ~ "^[[:space:]]*\\[plugins\\.[\047\042]?" plugin "[\047\042]?\\.containerd\\.runtimes\\.laravel\\][[:space:]]*$" { found=1 }
@@ -53,7 +65,27 @@ spec:
                 '
               }
               LIVE_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump')
-              if ! printf '%s\n' "$LIVE_DUMP" | has_laravel_handler; then
+              case "${LARAVEL_SHIM_SYSTEMD_CGROUP:-auto}" in
+                true) SYSTEMD_CGROUP=true ;;
+                false) SYSTEMD_CGROUP=false ;;
+                auto)
+                  if printf '%s\n' "$LIVE_DUMP" | has_systemd_cgroup_for 'runc'; then
+                    SYSTEMD_CGROUP=true
+                  else
+                    SYSTEMD_CGROUP=false
+                  fi
+                  ;;
+                *)
+                  echo "invalid LARAVEL_SHIM_SYSTEMD_CGROUP=${LARAVEL_SHIM_SYSTEMD_CGROUP} (expected auto, true, or false)" >&2
+                  exit 1
+                  ;;
+              esac
+              if printf '%s\n' "$LIVE_DUMP" | has_laravel_handler; then
+                if [ "$SYSTEMD_CGROUP" = "true" ] && ! printf '%s\n' "$LIVE_DUMP" | has_systemd_cgroup_for 'laravel'; then
+                  echo "existing runtimes.laravel handler is missing SystemdCgroup = true on a systemd-cgroup node; update its options table in /etc/containerd/config.toml" >&2
+                  exit 1
+                fi
+              else
                 if printf '%s\n' "$LIVE_DUMP" | has_laravel_table_for '(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))'; then
                   echo "containerd already has an active runtimes.laravel handler with a different runtime_type; update or remove it before running the installer" >&2
                   exit 1
@@ -85,9 +117,16 @@ spec:
                   exit 1
                 fi
                 printf '\n[plugins."%s".containerd.runtimes.laravel]\n  runtime_type = "io.containerd.laravel.v1"\n' "$PLUGIN" >> "$TMP"
+                if [ "$SYSTEMD_CGROUP" = "true" ]; then
+                  printf '[plugins."%s".containerd.runtimes.laravel.options]\n  SystemdCgroup = true\n' "$PLUGIN" >> "$TMP"
+                fi
                 STAGED_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd --config /etc/containerd/config.toml.laravel.tmp config dump')
                 if ! printf '%s\n' "$STAGED_DUMP" | has_laravel_handler; then
                   echo "staged containerd config failed validation; leaving $CFG untouched" >&2
+                  exit 1
+                fi
+                if [ "$SYSTEMD_CGROUP" = "true" ] && ! printf '%s\n' "$STAGED_DUMP" | has_systemd_cgroup_for 'laravel'; then
+                  echo "staged containerd config failed SystemdCgroup validation; leaving $CFG untouched" >&2
                   exit 1
                 fi
                 mv "$TMP" "$CFG"
