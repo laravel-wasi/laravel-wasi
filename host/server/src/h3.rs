@@ -223,9 +223,18 @@ async fn serve_connection(
                 let router = Rc::clone(&router);
                 let stream_state = Arc::clone(&state);
                 let stream_log = access_log.clone();
+                let stream_conn = quic_conn.clone();
                 tokio::task::spawn_local(async move {
                     let _stream_guard = guard;
-                    serve_stream(resolver, router, timeouts, stream_state, stream_log).await;
+                    serve_stream(
+                        resolver,
+                        stream_conn,
+                        router,
+                        timeouts,
+                        stream_state,
+                        stream_log,
+                    )
+                    .await;
                 });
             }
             Ok(None) | Err(_) => break,
@@ -251,6 +260,9 @@ async fn serve_connection(
                     break;
                 }
             }
+            // Let Quinn flush queued response frames/FINs and let the peer close cleanly
+            // after receiving GOAWAY; only force-close if the drain deadline expires.
+            let _ = tokio::time::timeout_at(deadline, quic_conn.closed()).await;
         }
         quic_conn.close(0u32.into(), b"graceful shutdown");
     }
@@ -258,6 +270,7 @@ async fn serve_connection(
 
 async fn serve_stream(
     resolver: RequestResolver<h3_quinn::Connection, Bytes>,
+    quic_conn: quinn::Connection,
     router: Rc<WorkerRouter>,
     timeouts: HttpTimeouts,
     state: Arc<RuntimeState>,
@@ -268,10 +281,15 @@ async fn serve_stream(
     } else {
         timeouts.read
     };
-    let Ok(Ok((req, stream))) =
-        tokio::time::timeout(resolve_wait, resolver.resolve_request()).await
-    else {
-        return;
+    let (req, stream) = match tokio::time::timeout(resolve_wait, resolver.resolve_request()).await {
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            // Drop stale unresolved h3 stream state by closing the stalled connection
+            // (RFC 9114 §8.1 H3_REQUEST_CANCELLED = 0x010c).
+            quic_conn.close(0x010cu32.into(), b"header timeout");
+            return;
+        }
     };
     let (mut send, recv) = stream.split();
     let _in_flight = state.track_in_flight();

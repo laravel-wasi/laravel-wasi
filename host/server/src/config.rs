@@ -394,6 +394,15 @@ impl ServerConfig {
             bail!("--tls-cert and --tls-key must both be specified");
         }
         let has_tls = tls_cert.is_some() || tenants.iter().any(|t| t.tls_cert.is_some());
+        if has_tls
+            && tls_cert.is_none()
+            && let Some(missing) = tenants.iter().find(|t| t.tls_cert.is_none())
+        {
+            bail!(
+                "tenant {:?} has no TLS certificate/key and no global --tls-cert/--tls-key fallback is configured",
+                missing.host
+            );
+        }
         if let Some(secs) = tls_reload_secs {
             if secs == 0 {
                 bail!("--tls-reload-secs must be >= 1");
@@ -631,7 +640,7 @@ mod tests {
     #[test]
     fn parses_tenants_env_compress_tls_reload_and_http3_options() {
         let envs = vec![
-            "LARAVEL_WASI_TENANTS=a.example.com=/srv/a.wasm,cert=/tls/a.pem,key=/tls/a.key,max-memory-mib=64; b.example.com=/srv/b.wasm,instances=8".into(),
+            "LARAVEL_WASI_TENANTS=a.example.com=/srv/a.wasm,cert=/tls/a.pem,key=/tls/a.key,max-memory-mib=64; b.example.com=/srv/b.wasm,cert=/tls/b.pem,key=/tls/b.key,instances=8".into(),
             "LARAVEL_WASI_COMPRESS=true".into(),
             "LARAVEL_WASI_TLS_RELOAD_SECS=30".into(),
             "LARAVEL_WASI_HTTP3=true".into(),
@@ -644,11 +653,22 @@ mod tests {
         assert_eq!(cfg.tenants[0].tls_cert, Some(PathBuf::from("/tls/a.pem")));
         assert_eq!(cfg.tenants[0].tls_key, Some(PathBuf::from("/tls/a.key")));
         assert_eq!(cfg.tenants[1].host, "b.example.com");
+        assert_eq!(cfg.tenants[1].tls_cert, Some(PathBuf::from("/tls/b.pem")));
+        assert_eq!(cfg.tenants[1].tls_key, Some(PathBuf::from("/tls/b.key")));
         assert_eq!(cfg.tenants[1].instances_per_thread, Some(8));
         assert!(cfg.compress);
         assert_eq!(cfg.tls_reload_secs, Some(30));
         assert!(cfg.http3);
         assert_eq!(cfg.http3_alt_svc_port, Some(443));
+
+        // Mixed per-tenant TLS without global fallback must fail.
+        let mixed_envs = vec![
+            "LARAVEL_WASI_TENANTS=a.example.com=/srv/a.wasm,cert=/tls/a.pem,key=/tls/a.key; b.example.com=/srv/b.wasm".into(),
+        ];
+        assert!(
+            ServerConfig::from_env_and_args(&mixed_envs, std::iter::empty::<String>(), false)
+                .is_err()
+        );
 
         // --http3 without TLS must fail.
         assert!(ServerConfig::from_args(["--http3".into(), "app.wasm".into()]).is_err());

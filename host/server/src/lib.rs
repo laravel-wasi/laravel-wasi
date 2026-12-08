@@ -194,14 +194,23 @@ pub fn run_with_source(config: ServerConfig, source: Option<&ModuleSource>) -> R
 
     // Load optional TLS bundle (global + per-tenant SNI certs) before spawning workers so invalid
     // cert/key pairs or mismatched tenant SANs fail fast.
-    let tenant_certs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = config
-        .tenants
-        .iter()
-        .filter_map(|t| match (&t.tls_cert, &t.tls_key) {
-            (Some(c), Some(k)) => Some((t.host.clone(), c.clone(), k.clone())),
-            _ => None,
-        })
-        .collect();
+    let mut tenant_certs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for t in &config.tenants {
+        match (&t.tls_cert, &t.tls_key) {
+            (Some(c), Some(k)) => tenant_certs.push((t.host.clone(), c.clone(), k.clone())),
+            (None, None) => {}
+            _ => wasmtime::bail!("tenant {:?} must specify both TLS cert and key", t.host),
+        }
+    }
+    if config.tls_cert.is_none()
+        && !tenant_certs.is_empty()
+        && let Some(missing) = config.tenants.iter().find(|t| t.tls_cert.is_none())
+    {
+        wasmtime::bail!(
+            "tenant {:?} has no TLS certificate/key and no global --tls-cert/--tls-key fallback is configured",
+            missing.host
+        );
+    }
     let tls_bundle = tls::from_config(
         config.tls_cert.as_deref(),
         config.tls_key.as_deref(),

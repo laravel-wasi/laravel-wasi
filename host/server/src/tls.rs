@@ -10,12 +10,12 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::ServerConfig;
-use rustls::client::verify_server_name;
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer, ServerName};
+use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use tokio_rustls::TlsAcceptor;
 use wasmtime::{Result, bail};
@@ -267,6 +267,34 @@ fn load_certified_key_from_pem(
 
     for (idx, cert) in certs.iter().enumerate() {
         verify_cert_validity_window(cert, &source.cert_path, idx == 0)?;
+    }
+    if certs.len() >= 2 {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certs[certs.len() - 1].clone()).map_err(|e| {
+            wasmtime::format_err!(
+                "invalid CA certificate in TLS chain {}: {e}",
+                source.cert_path.display()
+            )
+        })?;
+        let leaf = ParsedCertificate::try_from(&certs[0]).map_err(|e| {
+            wasmtime::format_err!(
+                "failed to parse leaf TLS certificate {}: {e}",
+                source.cert_path.display()
+            )
+        })?;
+        verify_server_cert_signed_by_trust_anchor(
+            &leaf,
+            &roots,
+            &certs[1..certs.len() - 1],
+            UnixTime::now(),
+            provider.signature_verification_algorithms.all,
+        )
+        .map_err(|e| {
+            wasmtime::format_err!(
+                "TLS certificate chain in {} does not form a valid chain: {e}",
+                source.cert_path.display()
+            )
+        })?;
     }
     if let Some(host) = expected_host {
         verify_leaf_matches_host(&certs[0], host, &source.cert_path)?;
@@ -526,8 +554,11 @@ impl TlsBundle {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut transport = quinn::TransportConfig::default();
         transport.max_concurrent_bidi_streams(128u32.into());
-        let idle = idle_timeout.max(Duration::from_secs(30));
-        if let Ok(timeout) = quinn::IdleTimeout::try_from(idle) {
+        if idle_timeout.is_zero() {
+            transport.max_idle_timeout(None);
+        } else if let Ok(timeout) =
+            quinn::IdleTimeout::try_from(idle_timeout.max(Duration::from_secs(30)))
+        {
             transport.max_idle_timeout(Some(timeout));
         }
         server_config.transport_config(Arc::new(transport));
