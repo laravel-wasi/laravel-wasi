@@ -76,6 +76,10 @@ pub use triggers::{QueueTrigger, ScheduleTrigger, TriggersConfig};
 /// computing.
 const EPOCH: Duration = Duration::from_millis(50);
 
+/// Default WASI Preview 3 request-body collection timeout when buffering uploads on the host
+/// (matching `laravel_wasi_p3::DEFAULT_BODY_TIMEOUT`).
+const P3_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What an instance and its requests may use.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -215,10 +219,11 @@ impl Host {
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
         wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
         laravel_wasi_host_providers::add_to_linker(&mut linker, |guest: &mut Guest| {
+            let deadline = guest.provider_deadline();
             ProvidersCtx {
                 table: &mut guest.table,
                 providers: &guest.providers,
-                deadline: guest.deadline,
+                deadline,
             }
         })?;
         let instance_pre = linker.instantiate_pre(component)?;
@@ -376,22 +381,38 @@ impl Host {
                 Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
             }
         }
+        // Reject invalid request targets at the host boundary before dispatching into a shared
+        // WASI 0.3 worker; otherwise Wasmtime's `Prepared::new` exits the worker loop and drops
+        // unrelated in-flight requests on the same multiplexed instance.
+        if let Err(status) = validate_request_target(&request) {
+            return plain(status);
+        }
         let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         if let Some(limit) = state.options.limits.max_body {
             if http_body::Body::size_hint(request.body()).lower() > limit as u64 {
                 return plain(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            let (parts, body) = request.into_parts();
-            let body = match tokio::time::timeout_at(deadline, Limited::new(body, limit).collect())
-                .await
-            {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) if error.is::<LengthLimitError>() => {
-                    return plain(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                Ok(Err(_)) => return plain(StatusCode::BAD_REQUEST),
-                Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
+            let body_deadline = if matches!(state.pre, ProxyPre::P3(_)) {
+                now.checked_add(P3_BODY_TIMEOUT)
+                    .unwrap_or(deadline)
+                    .min(deadline)
+            } else {
+                deadline
             };
+            let (parts, body) = request.into_parts();
+            let body =
+                match tokio::time::timeout_at(body_deadline, Limited::new(body, limit).collect())
+                    .await
+                {
+                    Ok(Ok(body)) => body,
+                    Ok(Err(error)) if error.is::<LengthLimitError>() => {
+                        return plain(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    Ok(Err(_)) => return plain(StatusCode::BAD_REQUEST),
+                    Err(_) => {
+                        return plain(body_collection_timeout_status(body_deadline, deadline));
+                    }
+                };
             request = http::Request::from_parts(
                 parts,
                 body.map_err(|never| match never {}).boxed_unsync(),
@@ -1041,16 +1062,149 @@ fn ticks(duration: Duration) -> u64 {
         .saturating_add(1)
 }
 
+/// Distinguishes a body-collection timeout (`408 Request Timeout`) from the overall request
+/// timeout (`504 Gateway Timeout`).
+fn body_collection_timeout_status(
+    body_deadline: tokio::time::Instant,
+    request_deadline: tokio::time::Instant,
+) -> StatusCode {
+    if body_deadline < request_deadline {
+        StatusCode::REQUEST_TIMEOUT
+    } else {
+        StatusCode::GATEWAY_TIMEOUT
+    }
+}
+
+/// Validates a URI or `Host` authority per RFC 9110 section 7.2 / Wasmtime's `get_request_target`.
+fn validate_authority(authority: &http::uri::Authority) -> Result<(), StatusCode> {
+    if authority.as_str().contains('@') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let rest = &authority.as_str()[host.len()..];
+    if !rest.is_empty() && (!rest.starts_with(':') || rest[1..].parse::<u16>().is_err()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+/// Validates an incoming request's `Host` header and URI authority using the same rules as
+/// `wasmtime-wasi-http`'s `get_request_target`.
+fn validate_request_target<B>(request: &http::Request<B>) -> Result<(), StatusCode> {
+    let mut hosts = request.headers().get_all(http::header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let host = match host {
+        Some(value) => {
+            let text = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            let parsed = text
+                .parse::<http::uri::Authority>()
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            validate_authority(&parsed)?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    let authority = request.uri().authority();
+    if let Some(authority) = authority {
+        validate_authority(authority)?;
+    }
+    match (authority, host) {
+        (Some(authority), Some(host)) => {
+            if request.version() == http::Version::HTTP_2
+                && !authority.as_str().eq_ignore_ascii_case(host.as_str())
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Ok(())
+        }
+        (Some(_), None) => {
+            if request.version() == http::Version::HTTP_2 {
+                Ok(())
+            } else {
+                Err(StatusCode::BAD_REQUEST)
+            }
+        }
+        (None, Some(_)) => Ok(()),
+        (None, None) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+/// Tracks active request deadlines on an instance so provider work (e.g. SQLite commit hooks) is
+/// never extended by a stale boot deadline or a later overlapping request, while the store-wide
+/// epoch backstop stays at the latest active deadline.
+#[derive(Default)]
+struct ActiveDeadlines {
+    entries: Arc<std::sync::Mutex<Vec<(u64, std::time::Instant)>>>,
+    next_id: AtomicU64,
+}
+
+impl ActiveDeadlines {
+    fn register(&self, deadline: std::time::Instant) -> (u64, std::time::Instant) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push((id, deadline));
+        let epoch_deadline = guard.iter().map(|(_, d)| *d).max().unwrap_or(deadline);
+        (id, epoch_deadline)
+    }
+
+    fn earliest(&self) -> Option<std::time::Instant> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(_, d)| *d).min()
+    }
+
+    fn handle(&self) -> Arc<std::sync::Mutex<Vec<(u64, std::time::Instant)>>> {
+        Arc::clone(&self.entries)
+    }
+}
+
+/// Request timeout future that unregisters its deadline from [`ActiveDeadlines`] when dropped.
+struct RequestDeadlineFuture {
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    entries: Arc<std::sync::Mutex<Vec<(u64, std::time::Instant)>>>,
+    id: u64,
+}
+
+impl Future for RequestDeadlineFuture {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.sleep.as_mut().poll(cx)
+    }
+}
+
+impl Drop for RequestDeadlineFuture {
+    fn drop(&mut self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(id, _)| *id == self.id) {
+            guard.swap_remove(pos);
+        }
+    }
+}
+
 /// What a store holds for its instance.
 struct Guest {
     table: ResourceTable,
     providers: Arc<Providers>,
-    /// When the request the instance is answering ends, which bounds its providers' work.
-    deadline: Option<std::time::Instant>,
+    /// Fallback deadline used only while instantiating the store, before any request starts.
+    boot_deadline: Option<std::time::Instant>,
+    /// Deadlines of all currently active requests on this store.
+    active_deadlines: ActiveDeadlines,
     reach: outbound::Reach,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limits: StoreLimits,
+}
+
+impl Guest {
+    fn provider_deadline(&self) -> Option<std::time::Instant> {
+        self.active_deadlines.earliest().or(self.boot_deadline)
+    }
 }
 
 impl WasiView for Guest {
@@ -1111,8 +1265,9 @@ impl HandlerState for Served {
             Guest {
                 table: ResourceTable::new(),
                 providers: Arc::clone(&self.options.providers),
-                // The instance boots inside its first request's time.
-                deadline: std::time::Instant::now().checked_add(limits.request),
+                // Fallback deadline used only while booting the instance before `on_request_start`.
+                boot_deadline: std::time::Instant::now().checked_add(limits.request),
+                active_deadlines: ActiveDeadlines::default(),
                 reach,
                 wasi: wasi.build(),
                 http: WasiHttpCtx::new(),
@@ -1178,16 +1333,16 @@ impl WorkerState for Worker {
         _: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>> {
         let req_deadline = deadline.into_std();
-        // On a multiplexed WASI 0.3 instance, never shorten an active request's deadline.
-        let effective = match store.data().deadline {
-            Some(existing) if self.max_concurrent > 1 && existing > req_deadline => existing,
-            _ => req_deadline,
-        };
-        store.data_mut().deadline = Some(effective);
+        let (id, epoch_deadline) = store.data().active_deadlines.register(req_deadline);
+        let entries = store.data().active_deadlines.handle();
         store.set_epoch_deadline(ticks(
-            effective.saturating_duration_since(std::time::Instant::now()),
+            epoch_deadline.saturating_duration_since(std::time::Instant::now()),
         ));
-        Box::pin(tokio::time::sleep_until(deadline))
+        Box::pin(RequestDeadlineFuture {
+            sleep: Box::pin(tokio::time::sleep_until(deadline)),
+            entries,
+            id,
+        })
     }
 
     fn drop(&self, store: Store<Guest>, result: wasmtime::Result<()>) {
@@ -1290,6 +1445,132 @@ mod tests {
             p3.should_accept_request(0, 100),
             ShouldAccept::Never
         ));
+    }
+
+    #[tokio::test]
+    async fn active_deadlines_override_boot_deadline_and_track_overlap() {
+        let now = std::time::Instant::now();
+        let boot_deadline = Some(now + Duration::from_secs(2));
+        let active = ActiveDeadlines::default();
+
+        // Before any request starts, the boot deadline applies.
+        assert_eq!(active.earliest().or(boot_deadline), boot_deadline);
+
+        // Fresh store with a partially spent first-request deadline (200 ms < 2 s boot deadline):
+        // providers must see the shorter 200 ms deadline, not the later boot deadline.
+        let req1_deadline = now + Duration::from_millis(200);
+        let (id1, epoch1) = active.register(req1_deadline);
+        let guard1 = RequestDeadlineFuture {
+            sleep: Box::pin(tokio::time::sleep(Duration::from_secs(10))),
+            entries: active.handle(),
+            id: id1,
+        };
+        assert_eq!(active.earliest().or(boot_deadline), Some(req1_deadline));
+        assert_eq!(epoch1, req1_deadline);
+
+        // Overlapping request with a later deadline (1.5 s): providers stay bounded by the earliest
+        // active request (req1), while the store-wide epoch backstop extends to req2.
+        let req2_deadline = now + Duration::from_millis(1500);
+        let (id2, epoch2) = active.register(req2_deadline);
+        let guard2 = RequestDeadlineFuture {
+            sleep: Box::pin(tokio::time::sleep(Duration::from_secs(10))),
+            entries: active.handle(),
+            id: id2,
+        };
+        assert_eq!(active.earliest().or(boot_deadline), Some(req1_deadline));
+        assert_eq!(epoch2, req2_deadline);
+
+        // Dropping req1's timeout future immediately advances the provider deadline to req2.
+        drop(guard1);
+        assert_eq!(active.earliest().or(boot_deadline), Some(req2_deadline));
+
+        drop(guard2);
+        assert_eq!(active.earliest(), None);
+    }
+
+    #[test]
+    fn validate_request_target_rejects_bad_hosts_before_worker_dispatch() {
+        let ok_h1 = http::Request::builder()
+            .uri("/posts")
+            .header(http::header::HOST, "example.test:8080")
+            .body(())
+            .unwrap();
+        assert_eq!(validate_request_target(&ok_h1), Ok(()));
+
+        let ok_h2 = http::Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("https://example.test/posts")
+            .body(())
+            .unwrap();
+        assert_eq!(validate_request_target(&ok_h2), Ok(()));
+
+        // Missing Host on HTTP/1.1
+        let missing_host = http::Request::builder().uri("/posts").body(()).unwrap();
+        assert_eq!(
+            validate_request_target(&missing_host),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // Duplicate Host headers
+        let dup_host = http::Request::builder()
+            .uri("/posts")
+            .header(http::header::HOST, "a.test")
+            .header(http::header::HOST, "b.test")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validate_request_target(&dup_host),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // Userinfo in Host
+        let userinfo = http::Request::builder()
+            .uri("/posts")
+            .header(http::header::HOST, "user@example.test")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validate_request_target(&userinfo),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // Invalid port
+        let bad_port = http::Request::builder()
+            .uri("/posts")
+            .header(http::header::HOST, "example.test:99999")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validate_request_target(&bad_port),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // Mismatched HTTP/2 :authority vs Host
+        let h2_mismatch = http::Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("https://a.test/posts")
+            .header(http::header::HOST, "b.test")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validate_request_target(&h2_mismatch),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[test]
+    fn body_collection_timeout_distinguishes_408_from_504() {
+        let now = tokio::time::Instant::now();
+        let body_deadline = now + Duration::from_secs(10);
+        let request_deadline = now + Duration::from_secs(30);
+        assert_eq!(
+            body_collection_timeout_status(body_deadline, request_deadline),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            body_collection_timeout_status(request_deadline, request_deadline),
+            StatusCode::GATEWAY_TIMEOUT
+        );
     }
 
     #[tokio::test]
