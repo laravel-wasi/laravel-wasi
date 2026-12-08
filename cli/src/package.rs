@@ -32,11 +32,12 @@ Targets:
   gcp       Generate a Google Cloud Run container + Knative service.yaml
 
 Options:
-  --manifest <path>   Path to laravel.toml (defaults to ./laravel.toml)
-  --out <dir>         Output directory (defaults to <project>/dist/<target>)
-  --component <path>  Override the .wasm component path written into manifests
-  --force             Overwrite existing generated files
-  -h, --help          Show this help";
+  --manifest <path>         Path to laravel.toml (defaults to ./laravel.toml)
+  --out <dir>               Output directory (defaults to <project>/dist/<target>)
+  --component <path>        Override the .wasm component path written into manifests
+  --force                   Overwrite existing generated files
+  --allow-ephemeral-sqlite  Allow packaging SQLite databases for AWS Lambda (ephemeral /tmp storage; dev/testing only)
+  -h, --help                Show this help";
 
 /// Supported deployment packaging targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,8 @@ pub struct PackageOptions {
     pub component_override: Option<String>,
     /// Overwrite existing files if present.
     pub force: bool,
+    /// Explicitly allow ephemeral `/tmp` SQLite databases when packaging for AWS Lambda.
+    pub allow_ephemeral_sqlite: bool,
 }
 
 /// CLI entry point for `laravel-wasi package`.
@@ -131,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut component_override: Option<String> = None;
     let mut force = false;
+    let mut allow_ephemeral_sqlite = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -158,6 +162,7 @@ fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
                 component_override = Some(value.clone());
             }
             "--force" => force = true,
+            "--allow-ephemeral-sqlite" => allow_ephemeral_sqlite = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option `{flag}` for `package`\n\n{USAGE}"));
             }
@@ -180,6 +185,7 @@ fn parse_args(args: &[String]) -> Result<Option<PackageOptions>, String> {
         out_dir,
         component_override,
         force,
+        allow_ephemeral_sqlite,
     }))
 }
 
@@ -193,6 +199,35 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
     let manifest = Manifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
+
+    if opts.target == PackageTarget::Lambda {
+        let mut sqlite_dbs: Vec<&str> = manifest
+            .database
+            .iter()
+            .filter(|(_, spec)| spec.driver == DatabaseDriver::Sqlite)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        sqlite_dbs.sort_unstable();
+        if !sqlite_dbs.is_empty() {
+            if !opts.allow_ephemeral_sqlite {
+                return Err(format!(
+                    "refusing to package `{}` for AWS Lambda with SQLite database connection(s) [{}]: \
+                     AWS Lambda mounts `/app` read-only and `/tmp` is private and ephemeral per execution environment, \
+                     so migrations and writes will not survive instance replacement. \
+                     Configure a durable database (e.g. `driver = \"postgres\"` with RDS/Aurora/Neon) \
+                     or re-run with `--allow-ephemeral-sqlite` for development/testing.",
+                    manifest.app.name,
+                    sqlite_dbs.join(", ")
+                ));
+            }
+            eprintln!(
+                "warning: packaging `{}` for AWS Lambda with ephemeral SQLite connection(s) [{}] under `/tmp/.laravel`; \
+                 migrations and writes will not survive Lambda execution-environment replacement.",
+                manifest.app.name,
+                sqlite_dbs.join(", ")
+            );
+        }
+    }
 
     let out_dir = opts
         .out_dir
@@ -1281,5 +1316,84 @@ route_prefix = "api"
         assert!(lambda_sam.contains("Dockerfile: dist/lambda/Dockerfile"));
         assert!(lambda_sam.contains("DockerContext: ../.."));
         assert!(lambda_sam.contains("# Secret `APP_KEY`"));
+    }
+
+    #[test]
+    fn lambda_packaging_requires_opt_in_for_sqlite_databases() {
+        let dir = std::env::temp_dir().join(format!(
+            "laravel-wasi-lambda-sqlite-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("laravel.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[app]
+name = "sqlite-lambda"
+component = "target/wasm32-wasip2/release/sqlite-lambda.wasm"
+
+[database.default]
+driver = "sqlite"
+"#,
+        )
+        .unwrap();
+
+        let out_dir = dir.join("dist").join("lambda");
+        let base_opts = PackageOptions {
+            target: PackageTarget::Lambda,
+            manifest: Some(manifest_path.clone()),
+            out_dir: Some(out_dir.clone()),
+            component_override: None,
+            force: true,
+            allow_ephemeral_sqlite: false,
+        };
+
+        let err = package_manifest(&base_opts).unwrap_err();
+        assert!(err.contains("--allow-ephemeral-sqlite"), "{err}");
+        assert!(err.contains("default"), "{err}");
+        assert!(
+            !out_dir.exists(),
+            "refused Lambda packaging should not create output directory"
+        );
+
+        let opt_in_opts = PackageOptions {
+            allow_ephemeral_sqlite: true,
+            ..base_opts
+        };
+        let written = package_manifest(&opt_in_opts).unwrap();
+        assert_eq!(written.len(), 3);
+        assert!(out_dir.join("Dockerfile").is_file());
+        assert!(out_dir.join("template.yaml").is_file());
+
+        // Switching to a durable database succeeds without `--allow-ephemeral-sqlite`.
+        fs::write(
+            &manifest_path,
+            r#"
+[app]
+name = "pg-lambda"
+component = "target/wasm32-wasip2/release/pg-lambda.wasm"
+
+[database.default]
+driver = "postgres"
+url_env = "DATABASE_URL"
+"#,
+        )
+        .unwrap();
+        let pg_out = dir.join("dist").join("lambda-pg");
+        let pg_written = package_manifest(&PackageOptions {
+            target: PackageTarget::Lambda,
+            manifest: Some(manifest_path),
+            out_dir: Some(pg_out.clone()),
+            component_override: None,
+            force: true,
+            allow_ephemeral_sqlite: false,
+        })
+        .unwrap();
+        assert_eq!(pg_written.len(), 3);
+        assert!(pg_out.join("Dockerfile").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -55,7 +55,7 @@
 ### Cloud packagers (OCI, EC2, AWS Lambda, Azure Functions, GCP Cloud Run)
 
 - **OCI / GCP Cloud Run:** Packages `laravel-wasi-host` with the compiled `.wasm` component and `laravel.toml`, binding `$PORT` on Cloud Run.
-- **AWS Lambda:** `laravel-wasi package lambda` emits a Lambda Web Adapter `Dockerfile` (`public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1`, `AWS_LWA_READINESS_CHECK_PATH=/up`) and AWS SAM `template.yaml` (smoke-tested in CI via `scripts/smoke-g3.sh`). For sub-millisecond cold start with AOT `.cwasm`, use [`deploy/lambda/`](../deploy/lambda/Dockerfile) with `laravel-wasi-server`.
+- **AWS Lambda:** `laravel-wasi package lambda` emits a Lambda Web Adapter `Dockerfile` (`public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1`, `AWS_LWA_READINESS_CHECK_PATH=/up`) and AWS SAM `template.yaml` (smoke-tested in CI via `scripts/smoke-g3.sh`). Production deployments must configure a durable external database (e.g. Postgres via RDS/Aurora/Neon); packaging manifests that select SQLite is refused unless `--allow-ephemeral-sqlite` is passed explicitly for dev/testing (since Lambda `/tmp` is ephemeral per instance). For sub-millisecond cold start with AOT `.cwasm`, use [`deploy/lambda/`](../deploy/lambda/Dockerfile) with `laravel-wasi-server`.
 - **EC2:** Emits a `systemd` unit running `laravel-wasi-host` against the deployed `laravel.toml` (component upgrades require only updating `app.component` and restarting the unit unless `--component` was pinned).
 - **Azure Functions:** Emits a custom handler (`host.json` + `http/function.json`) launching `laravel-wasi-host` directly with `127.0.0.1:%FUNCTIONS_CUSTOMHANDLER_PORT%`.
 
