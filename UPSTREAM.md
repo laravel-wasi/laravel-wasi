@@ -38,13 +38,14 @@ the new `framework` commit here. A pull request here must point at a commit that
 Use `scripts/rehearse-upstream-sync.py` to verify that every change on `wasi` is listed in `framework/DOORS.md` and to dry-run merging a new upstream tag in a detached worktree:
 
 ```sh
-# Audit DOORS.md against the merged v0.2.0 commit (works immediately after --recurse-submodules):
+# Audit DOORS.md against the merged v0.3.0 commit (works immediately after --recurse-submodules):
 python3 scripts/rehearse-upstream-sync.py
 
 # Dry-run merging a newer upstream release tag:
 git -C framework fetch https://github.com/laravel/rust-framework.git --tags
-python3 scripts/rehearse-upstream-sync.py --base v0.2.0 --target <next-tag>
+python3 scripts/rehearse-upstream-sync.py --base v0.3.0 --target <next-tag>
 ```
 
 - **G4 merge (`v0.1.5` → `v0.1.6`, `7e1ad76a`):** completed with **1 conflict**, solely in `Cargo.toml` (`[workspace.dependencies]` version bump `=0.1.5` → `=0.1.6`, the first door in `DOORS.md`). Native, `wasm32-wasip2`, and `wasm32-unknown-unknown` builds all passed without any door repairs.
-- **Latest merge (`v0.1.6` → `v0.2.0`, `9d3d535f`):** completed with **1 conflict**, solely in `Cargo.toml` (`[workspace.dependencies]` version bump `=0.1.6` → `=0.2.0`). Updated `starter/src/app.rs` and `tests/wasi-app/src/main.rs` for the `v0.2.0` module-level `laravel::db::migrations!(fn migrations = ...)` macro syntax.
+- **Previous merge (`v0.1.6` → `v0.2.0`, `9d3d535f`):** completed with **1 conflict**, solely in `Cargo.toml` (`[workspace.dependencies]` version bump `=0.1.6` → `=0.2.0`). Updated `starter/src/app.rs` and `tests/wasi-app/src/main.rs` for the `v0.2.0` module-level `laravel::db::migrations!(fn migrations = ...)` macro syntax.
+- **Latest merge (`v0.2.0` → `v0.3.0`, `e67594d1`):** ported `database-wasi` onto upstream's new internal driver layer (`crates/database/src/db/driver/wasi.rs`, replacing `sqlx`/`Any*`/`Backend`), updated `starter/`, `tests/wasi-app/`, and `cli/src/make.rs` migrations from `AnyTransaction` to `Transaction`, and updated CSRF checks/docs from `419` to `403`.

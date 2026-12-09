@@ -54,7 +54,7 @@ def is_documented(path: str, documented: set[str]) -> bool:
 
 
 UPSTREAM_URL = "https://github.com/laravel/rust-framework.git"
-DEFAULT_BASE = "9d3d535fdf1b9b3a15ec7de65dffc001a37581f1"  # laravel/rust-framework v0.2.0
+DEFAULT_BASE = "e67594d1f2f941b69cd873c1f20aee96cce907c7"  # laravel/rust-framework v0.3.0
 
 
 def resolve_commit(ref: str) -> str:
@@ -77,7 +77,7 @@ def main() -> int:
     parser.add_argument(
         "--base",
         default=DEFAULT_BASE,
-        help=f"Upstream base commit/tag (default: {DEFAULT_BASE[:8]}, v0.2.0)",
+        help=f"Upstream base commit/tag (default: {DEFAULT_BASE[:8]}, v0.3.0)",
     )
     parser.add_argument("--target", default="", help="Optional upstream ref/tag to dry-run merge")
     args = parser.parse_args()

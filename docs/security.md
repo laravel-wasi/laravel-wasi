@@ -12,8 +12,8 @@ This document records the G2 security audit of `laravel-wasi` across its five v1
 ## 2. CSRF Protection
 
 - **Middleware:** `PreventRequestForgery` runs on all state-changing `web` routes (`POST`, `PUT`, `PATCH`, `DELETE`), validating `Origin` / `Sec-Fetch-Site` or matching the session CSRF token against `_token`, `X-CSRF-TOKEN`, or the decrypted `X-XSRF-TOKEN` header.
-- **Failure mode:** Missing or mismatched tokens return `419` before controller execution.
-- **Cross-runtime verification:** Covered by `tests/wasi-app` (`419` without token, `200` with `X-XSRF-TOKEN`) across `wasmtime serve`, Spin, and `workerd`.
+- **Failure mode:** Missing or mismatched tokens return `403` (`X-CSRF-Error: token-mismatch`) before controller execution.
+- **Cross-runtime verification:** Covered by `tests/wasi-app` (`403` without token, `200` with `X-XSRF-TOKEN`) across `wasmtime serve`, Spin, and `workerd`.
 
 ## 3. Reserved-Route Signing (`/__laravel/*`)
 

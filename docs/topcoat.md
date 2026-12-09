@@ -133,7 +133,7 @@ When you only need Topcoat's browser runtime (without custom compiled CSS/JS bun
 |---|---|---|
 | Enabling Topcoat `"serve"` feature on Wasm | Compile failure on `wasm32-*` (native socket/server deps) | Set `default-features = false` and list only `["asset", "discover", "router", "runtime", "tower", "view"]`. |
 | Using `AssetBundle::load()` in Wasm | Runtime panic / missing asset manifest | Use `laravel_wasi_topcoat::hosted_assets(...)` + host `assets_dir`. |
-| Calling `#[procedure]` in scripts/`curl` without `Sec-Fetch-Site` | `419` CSRF mismatch | Browser same-origin requests send `Sec-Fetch-Site: same-origin` automatically; include `-H "Sec-Fetch-Site: same-origin"` (or an `X-XSRF-TOKEN` cookie/header pair) in non-browser tests. |
+| Calling `#[procedure]` in scripts/`curl` without `Sec-Fetch-Site` | `403` CSRF mismatch | Browser same-origin requests send `Sec-Fetch-Site: same-origin` automatically; include `-H "Sec-Fetch-Site: same-origin"` (or an `X-XSRF-TOKEN` cookie/header pair) in non-browser tests. |
 | Sending JSON object to `#[procedure]` | `400` invalid JSON (`expected a tuple`) | Topcoat procedures expect a typed JSON argument array (e.g. `[{"t":"u32","bits":32,"v":"41"}]`). |
 | Custom Wasm host skipping `_initialize` | `404` on all `#[discover]` routes | Reactor/mailbox hosts must call WASI's optional `_initialize` export before dispatching so `inventory::submit!` constructors run (`laravel-wasi-server` does this automatically). |
 | Using `#[procedure]` for stateless high-QPS endpoints | `~2.5×` lower throughput due to `.web()` session/cookie/CSRF | Move stateless endpoints to Laravel's `.api()` group. |

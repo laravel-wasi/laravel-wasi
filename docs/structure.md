@@ -49,7 +49,7 @@ See [Host Runtime](host.md) for the full `laravel.toml` schema.
 
 | Path | Role |
 |---|---|
-| `framework/` | Fork of `laravel/rust-framework` (`v0.2.0`) with `runtime-native`, `runtime-wasi`, `runtime-workers`, and `host-crypto` modes |
+| `framework/` | Fork of `laravel/rust-framework` (`v0.3.0`) with `runtime-native`, `runtime-wasi`, `runtime-workers`, and `host-crypto` modes |
 | `crates/platform/` | Platform traits and adapters for SQL, KV, blob storage, variables, and outbound HTTP |
 | `crates/manifest/` | `laravel.toml` parser and validator |
 | `wit/` | Frozen WIT world (Spin 2.0 interfaces + `wasi:http`) |

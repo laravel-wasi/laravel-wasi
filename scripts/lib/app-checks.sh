@@ -117,7 +117,7 @@ run_under() {
     jar="$(mktemp)"
     expect "a session starts" "visits=1" -c "${jar}" -b "${jar}" "${site}/visits"
     expect "the session is the same on the next request" "visits=2" -c "${jar}" -b "${jar}" "${site}/visits"
-    expect "a write without the CSRF token is refused" "419" -o /dev/null -w '%{http_code}' \
+    expect "a write without the CSRF token is refused" "403" -o /dev/null -w '%{http_code}' \
         -c "${jar}" -b "${jar}" -X POST "${site}/visits"
     expect "a write with the token goes through" "forgotten" -c "${jar}" -b "${jar}" \
         -H "X-XSRF-TOKEN: $(xsrf_token "${jar}")" -X POST "${site}/visits"

@@ -13,7 +13,7 @@ Pinned interface versions:
 | Interface | Package & Version | Purpose |
 |---|---|---|
 | Incoming HTTP | `wasi:http/incoming-handler@0.2.0` (export) | Entry point for every HTTP request and reserved route |
-| Standard WASI 0.2 | `wasi:cli/imports@0.2.0`, `wasi:sockets@0.2.0`, `wasi:clocks@0.2.0`, `wasi:random@0.2.0` | Tokio current-thread runtime, direct SQLx Postgres, hyper+rustls outbound HTTP/HTTPS |
+| Standard WASI 0.2 | `wasi:cli/imports@0.2.0`, `wasi:sockets@0.2.0`, `wasi:clocks@0.2.0`, `wasi:random@0.2.0` | Tokio current-thread runtime, direct `tokio-postgres` Postgres, hyper+rustls outbound HTTP/HTTPS |
 | Host SQLite | `fermyon:spin/sqlite@2.0.0` | Host-managed SQLite via `sqlx-wasi` (Track C2/C3) |
 | Host Key-Value | `fermyon:spin/key-value@2.0.0` | Cache and session payloads. It has no expiry and no atomic operations, so rate-limit counters, schedule overlap locks and nonces go through SQL |
 | Host Variables | `fermyon:spin/variables@2.0.0` | Config and secret variables (`APP_KEY`, `DATABASE_URL`, etc.) |

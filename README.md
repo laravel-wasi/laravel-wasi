@@ -2,7 +2,7 @@
 
 **Keep your `laravel-rust` app as-is. Run faster than native `laravel-rust`, and deploy anywhere.**
 
-`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.2.0`) paired with a high-throughput Wasmtime server (`host/server` with direct TLS 1.2/1.3 + HTTP/2 + HTTP/3 and AOT `.cwasm`), a `containerd` Wasm shim (`containerd-shim-laravel-v1`), a manifest-driven WASI 0.2/0.3 host (`host/core`), and a single CLI (`laravel-wasi`). Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, AWS Lambda, Cloudflare Workers, Fermyon Spin / SpinKube, Wasmtime, Cloud Run, Azure Functions, or native Linux** without rewriting your application.
+`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.3.0`) paired with a high-throughput Wasmtime server (`host/server` with direct TLS 1.2/1.3 + HTTP/2 + HTTP/3 and AOT `.cwasm`), a `containerd` Wasm shim (`containerd-shim-laravel-v1`), a manifest-driven WASI 0.2/0.3 host (`host/core`), and a single CLI (`laravel-wasi`). Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, AWS Lambda, Cloudflare Workers, Fermyon Spin / SpinKube, Wasmtime, Cloud Run, Azure Functions, or native Linux** without rewriting your application.
 
 ---
 
@@ -179,7 +179,7 @@ Hosts    laravel-wasi-server · laravel-wasi-host · Wasmtime · Spin · Cloudfl
 
 ## Repository Layout
 
-- `framework/` — Fork of `laravel/rust-framework` (`v0.2.0`, `wasi` branch) with WASI/Workers runtime modes and opt-in `host-crypto` acceleration.
+- `framework/` — Fork of `laravel/rust-framework` (`v0.3.0`, `wasi` branch) with WASI/Workers runtime modes and opt-in `host-crypto` acceleration.
 - `host/server/` — `laravel-wasi-server`, the high-throughput thread-pinned Wasmtime server (mailbox ABI, in-RAM static assets, ChaCha20 CSPRNG, AES-NI/SHA-NI host crypto).
 - `host/core/` & `host/providers/` — `laravel-wasi-host`, the manifest-driven WASI 0.2/0.3 HTTP host with SQLite, KV, blob, variables, queue, and scheduler providers.
 - `cli/` — `laravel-wasi` CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`).

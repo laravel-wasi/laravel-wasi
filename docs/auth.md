@@ -10,7 +10,7 @@ WebAssembly targets. This page records what is checked, where, and what password
 | Check | `wasmtime serve` | Spin | workerd |
 |---|---|---|---|
 | A session persists across requests | yes (rows in PostgreSQL) | yes (encrypted cookie) | yes (encrypted cookie) |
-| A write without the CSRF token gets 419; with `X-XSRF-TOKEN` it goes through | yes | yes | yes |
+| A write without the CSRF token gets 403; with `X-XSRF-TOKEN` it goes through | yes | yes | yes |
 | `hash::make` and `hash::check` (bcrypt) | yes | yes | yes |
 | `crypt::encrypt_string` and `decrypt_string` | yes | yes | yes |
 | Register, `/me`, logout, wrong password (422), login | yes | yes | not yet |

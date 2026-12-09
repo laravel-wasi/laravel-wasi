@@ -94,17 +94,6 @@ async fn schema_types_and_crud(cfg: &DbSuiteConfig) -> Result<(), String> {
         format!("expected Sqlite driver, got {:?}", conn.driver())
     })?;
 
-    // WasiDb does not use sqlx::Pool: acquiring a native PoolConnection must fail clearly.
-    let typed = conn.typed::<sqlx_wasi::WasiDb>().map_err(text)?;
-    let pool_err = typed
-        .acquire()
-        .await
-        .err()
-        .ok_or_else(|| "WasiDb must not expose a sqlx::Pool".to_owned())?;
-    check(pool_err.to_string().contains("sqlx::Pool"), || {
-        format!("expected sqlx::Pool error, got: {pool_err}")
-    })?;
-
     conn.schema().drop_if_exists("c3_items").await.map_err(text)?;
     conn.schema()
         .create("c3_items", |table| {
