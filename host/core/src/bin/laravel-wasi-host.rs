@@ -1,6 +1,5 @@
-//! Serves a `wasi:http` component with the laravel-wasi host, or runs one of its application's commands
-//! in it. The `laravel-wasi` command line (task E5) will wrap this; until then it is how the host is
-//! run.
+//! Serves a `wasi:http` (0.2 or 0.3) component with the `laravel-wasi` host, or runs one of its
+//! application's console commands over the signed console bridge.
 
 use std::env::VarError;
 use std::io::Write as _;
@@ -36,6 +35,8 @@ Options:
   --concurrent-per-instance <n>   Max concurrent WASI 0.3 requests per instance [default: 16]
   --concurrent-requests <n>       How many requests are answered at once [default: 64]
   --shutdown-timeout <seconds>  How long requests in flight get to finish on shutdown [default: 30]
+  -h, --help                    Show this help
+  -V, --version                 Show version
 
 Options of `console`:
   --url <site>                  Send the command to the component served at an https:// address,
@@ -325,6 +326,10 @@ async fn main() -> ExitCode {
         .init();
     let read_env = |name: &str| std::env::var(name);
     let mut given = std::env::args().skip(1).peekable();
+    if matches!(given.peek().map(String::as_str), Some("-V" | "--version")) {
+        println!("laravel-wasi-host {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if given.peek().map(String::as_str) == Some("console") {
         let command = match parse_console(given.skip(1), &read_env) {
             Ok(command) => command,

@@ -2,7 +2,7 @@
 
 **Keep your `laravel-rust` app as-is. Run faster than native `laravel-rust`, and deploy anywhere.**
 
-`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.2.0`) paired with a high-throughput Wasmtime server (`host/server` with direct TLS 1.2/1.3 + HTTP/2 and AOT `.cwasm`), a `containerd` Wasm shim (`containerd-shim-laravel-v1`), a manifest-driven WASI 0.2 host (`host/core`), and a single CLI (`laravel-wasi`). Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, AWS Lambda, Cloudflare Workers, Fermyon Spin / SpinKube, Wasmtime, Cloud Run, Azure Functions, or native Linux** without rewriting your application.
+`laravel-wasi` is a WebAssembly-first fork of [Laravel for Rust](https://github.com/laravel/rust-framework) (`v0.2.0`) paired with a high-throughput Wasmtime server (`host/server` with direct TLS 1.2/1.3 + HTTP/2 + HTTP/3 and AOT `.cwasm`), a `containerd` Wasm shim (`containerd-shim-laravel-v1`), a manifest-driven WASI 0.2/0.3 host (`host/core`), and a single CLI (`laravel-wasi`). Write your routes, models, Inertia views, sessions, auth, validation, queues, and migrations once using the standard `laravel::` API — then ship the same codebase to **EC2, Kubernetes, AWS Lambda, Cloudflare Workers, Fermyon Spin / SpinKube, Wasmtime, Cloud Run, Azure Functions, or native Linux** without rewriting your application.
 
 ---
 
@@ -129,6 +129,10 @@ laravel-wasi package ec2       # -> dist/ec2/<app>.service + <app>.env.example
 # Google Cloud Run & Azure Functions
 laravel-wasi package gcp       # -> dist/gcp/Dockerfile + service.yaml
 laravel-wasi package azure     # -> dist/azure/host.json + http/function.json
+
+# Wasmer / Wasmer Edge (WCGI) & WASI Preview 3
+laravel-wasi package wasmer    # -> dist/wasmer/wasmer.toml + app.yaml
+laravel-wasi package wasip3    # -> dist/wasip3/laravel.toml + spin.toml
 ```
 
 For maximum throughput on **EC2, bare metal, or Kubernetes**, serve your compiled guest module with `laravel-wasi-server`:
@@ -177,7 +181,7 @@ Hosts    laravel-wasi-server · laravel-wasi-host · Wasmtime · Spin · Cloudfl
 
 - `framework/` — Fork of `laravel/rust-framework` (`v0.2.0`, `wasi` branch) with WASI/Workers runtime modes and opt-in `host-crypto` acceleration.
 - `host/server/` — `laravel-wasi-server`, the high-throughput thread-pinned Wasmtime server (mailbox ABI, in-RAM static assets, ChaCha20 CSPRNG, AES-NI/SHA-NI host crypto).
-- `host/core/` & `host/providers/` — `laravel-wasi-host`, the manifest-driven WASI 0.2 HTTP host with SQLite, KV, blob, variables, queue, and scheduler providers.
+- `host/core/` & `host/providers/` — `laravel-wasi-host`, the manifest-driven WASI 0.2/0.3 HTTP host with SQLite, KV, blob, variables, queue, and scheduler providers.
 - `cli/` — `laravel-wasi` CLI (`new`, `build`, `serve`, `doctor`, `make:*`, `package`).
 - `crates/platform/` & `crates/manifest/` — Platform traits (`laravel_platform`) and `laravel.toml` manifest validation.
 - `wit/` — Frozen WIT world (Spin 2.0 interfaces + `wasi:http`).
@@ -199,6 +203,7 @@ Hosts    laravel-wasi-server · laravel-wasi-host · Wasmtime · Spin · Cloudfl
 - [Authentication & Sessions](docs/auth.md)
 - [Topcoat Rust SSR Guide](docs/topcoat.md)
 - [WASI Preview 3 Guide](docs/wasip3.md)
+- [Releasing](docs/releasing.md)
 - [Security Review (G2)](docs/security.md)
 
 ---

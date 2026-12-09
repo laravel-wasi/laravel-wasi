@@ -8,7 +8,7 @@ default:
 # Install the portable Rust targets, WASI SDK, and starter frontend dependencies.
 setup:
     rustup toolchain install --no-self-update
-    rustup target add wasm32-wasip2 wasm32-unknown-unknown
+    rustup target add wasm32-wasip1 wasm32-wasip2 wasm32-unknown-unknown
     WASI_SDK_PATH="{{wasi_sdk_dir}}" ./scripts/install-wasi-sdk.sh
     cd starter && npm install
 
