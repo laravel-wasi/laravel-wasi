@@ -173,3 +173,17 @@ Measured on the same 8-vCPU Linux x86_64 host (4 server CPUs `0-3`, 4 client CPU
 | Median Peak RSS | 164.6 MiB | 124.1 MiB | 124.6 MiB | **123.1 MiB** |
 
 With `--concurrent-per-instance 16` and lazy WASI 0.3 body-timeout arming (`monotonic_clock::wait_for` only created when a body read actually blocks), WASI Preview 3 beats WASI Preview 2 on all three full-page/Inertia routes (**+11.5%** `GET /`, **+10.2%** `GET /about`, **+4.9%** Inertia nav) with lower p99 latency and **25.2% lower peak RSS** (`123.1 MiB` vs `164.6 MiB`), while lifting `POST /api/increment_count` to **38,349 req/s** (`3.32 ms` p99, **+27.8%** over unmultiplexed `conc=1`) and `GET /api/hello` by **+12.4%** (`54,718` vs `48,666`). Sub-millisecond API routes still carry ~5–10 µs of Wasmtime 51 P3 async future/stream overhead relative to P2.
+
+## Post-Optimization 3-Way Comparison (Mailbox v2 vs WASI 0.2 vs WASI 0.3)
+
+After landing the middleware, cryptography, WASI adapter, and host hot-path optimizations (`laravel-wasi/rust-framework#31` + `laravel-wasi/laravel-wasi#68` — synchronous `SpoofMethods`, `EncryptCookies`, and read-only `PreventRequestForgery` fast paths; pre-expanded AES key schedules and pre-keyed HMAC-SHA256; zero-`serde_json` cookie payload assembly; 4 KiB Wasm CSPRNG entropy pool; single-pass `QueuedCookies` encryption; sync-first WASI 0.2/0.3 router dispatch; and `host/core` semaphore/timer/peer-header fast paths), measured on the same 8-vCPU host (4 server CPUs `0-3`, 4 client CPUs `4-7`, `oha`, 64 connections, 1 s warmup + 3 s measurement, median of 3 rotated rounds, zero errors / 100% HTTP 200):
+
+| Endpoint | `laravel-wasi-server` (Mailbox v2) | `laravel-wasi-host` WASI 0.2 (`conc=1`) | `laravel-wasi-host` WASI 0.3 (`conc=16`) |
+|---|---:|---:|---:|
+| `GET /` (SSR + session) | **49,052 (2.18 ms)** | 17,216 (7.15 ms) | 21,223 (6.16 ms) |
+| `GET /about` (SSR + session) | **56,116 (1.92 ms)** | 18,424 (6.30 ms) | 18,964 (7.33 ms) |
+| `Inertia nav` (`X-Inertia: true`) | **71,635 (1.26 ms)** | 28,939 (4.64 ms) | 24,248 (5.70 ms) |
+| `POST /api/increment_count` | **209,394 (0.54 ms)** | 62,215 (2.10 ms) | 40,791 (3.20 ms) |
+| `GET /api/hello` | **247,998 (0.48 ms)** | 74,841 (1.71 ms) | 62,864 (2.08 ms) |
+| Median Peak RSS | **92.3 MiB** | 170.8 MiB | 123.6 MiB |
+
