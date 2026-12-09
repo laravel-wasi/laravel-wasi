@@ -31,19 +31,24 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      ref_sha: ${{ steps.meta.outputs.ref_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
 
-      - name: Determine release metadata
+      - name: Determine release metadata and resolve target commit
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-            SHOULD_PUBLISH="$([[ "${{ inputs.dry_run }}" == "true" ]] && echo false || echo true)"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+            SHOULD_PUBLISH="$([[ "$INPUT_DRY_RUN" == "true" ]] && echo false || echo true)"
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="$GITHUB_REF_NAME"
             SHOULD_PUBLISH="true"
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -55,14 +60,39 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then
             PRERELEASE="true"
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if git fetch --quiet origin "refs/tags/${TAG}:refs/tags/${TAG}" 2>/dev/null; then
+              REF_SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+              echo "Resolved remote tag '$TAG' to commit $REF_SHA"
+            elif [[ "$SHOULD_PUBLISH" == "true" ]]; then
+              echo "error: tag '$TAG' does not exist on origin; push the tag before publishing" >&2
+              exit 1
+            else
+              REF_SHA="$GITHUB_SHA"
+              echo "Dry-run rehearsal before tagging: using dispatch commit $REF_SHA"
+            fi
+          else
+            REF_SHA="$GITHUB_SHA"
+          fi
+
+          if [[ "$(git rev-parse HEAD)" != "$REF_SHA" ]]; then
+            git checkout --detach "$REF_SHA"
+            git submodule update --init --recursive
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "prerelease=$PRERELEASE"
+            echo "should_publish=$SHOULD_PUBLISH"
+            echo "ref_sha=$REF_SHA"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Verify workspace, shim, and CHANGELOG versions match tag
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
           WORKSPACE_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           SHIM_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' host/shim/Cargo.toml | head -n 1)"
           if [[ "$WORKSPACE_VER" != "$VERSION" ]]; then
@@ -100,6 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.preflight.outputs.ref_sha }}
           submodules: true
 
       - name: Install the pinned Rust toolchain
@@ -117,10 +148,13 @@ jobs:
             host/shim -> host/shim/target
 
       - name: Build and package release archives
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          RELEASE_TARGET: ${{ matrix.target }}
         run: |
           ./scripts/package-release.sh \
-            --version "${{ needs.preflight.outputs.version }}" \
-            --target "${{ matrix.target }}" \
+            --version "$RELEASE_VERSION" \
+            --target "$RELEASE_TARGET" \
             --out-dir dist/release
 
       - name: Upload target artifacts
@@ -139,6 +173,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.ref_sha }}
 
       - name: Download all release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -155,8 +191,9 @@ jobs:
           sha256sum -c SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          VERSION="${{ needs.preflight.outputs.version }}"
           awk -v ver="$VERSION" '
             index($0, "## [" ver "]") == 1 { in_sec = 1; next }
             index($0, "## [") == 1 && in_sec { exit }
@@ -170,16 +207,18 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
-          TAG="${{ needs.preflight.outputs.tag }}"
           ARGS=(
             "$TAG"
             dist/release/*.tar.gz
             dist/release/SHA256SUMS.txt
+            --verify-tag
             --title "laravel-wasi $TAG"
             --notes-file dist/release-notes.md
           )
-          if [[ "${{ needs.preflight.outputs.prerelease }}" == "true" ]]; then
+          if [[ "$PRERELEASE" == "true" ]]; then
             ARGS+=(--prerelease)
           fi
           gh release create "${ARGS[@]}"

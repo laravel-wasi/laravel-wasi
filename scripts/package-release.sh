@@ -144,13 +144,14 @@ if [[ "$SKIP_SHIM" -eq 0 && "$TARGET" == *"-linux-"* ]]; then
   ARCHIVES+=("$SHIM_ARCHIVE")
 fi
 
-CHECKSUM_FILE="$OUT_DIR/SHA256SUMS-${TARGET}.txt"
+CHECKSUM_NAME="SHA256SUMS-${TARGET}.txt"
+CHECKSUM_FILE="$OUT_DIR/$CHECKSUM_NAME"
 (
   cd "$OUT_DIR"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "${ARCHIVES[@]}" > "$CHECKSUM_FILE"
+    sha256sum "${ARCHIVES[@]}" > "$CHECKSUM_NAME"
   else
-    shasum -a 256 "${ARCHIVES[@]}" > "$CHECKSUM_FILE"
+    shasum -a 256 "${ARCHIVES[@]}" > "$CHECKSUM_NAME"
   fi
 )
 echo "==> Wrote $CHECKSUM_FILE"
