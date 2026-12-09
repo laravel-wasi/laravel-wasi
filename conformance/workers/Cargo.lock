@@ -1647,6 +1647,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http",
+ "hyper-util",
  "inventory",
  "jiff 1.1.0",
  "js-sys",
