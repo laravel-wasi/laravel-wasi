@@ -1,6 +1,5 @@
-//! Serves a `wasi:http` component with the laravel-wasi host, or runs one of its application's commands
-//! in it. The `laravel-wasi` command line (task E5) will wrap this; until then it is how the host is
-//! run.
+//! Serves a `wasi:http` (0.2 or 0.3) component with the `laravel-wasi` host, or runs one of its
+//! application's console commands over the signed console bridge.
 
 use std::env::VarError;
 use std::io::Write as _;
@@ -36,12 +35,16 @@ Options:
   --concurrent-per-instance <n>   Max concurrent WASI 0.3 requests per instance [default: 16]
   --concurrent-requests <n>       How many requests are answered at once [default: 64]
   --shutdown-timeout <seconds>  How long requests in flight get to finish on shutdown [default: 30]
+  -h, --help                    Show this help
+  -V, --version                 Show version
 
 Options of `console`:
   --url <site>                  Send the command to the component served at an https:// address,
                                 or a plain http:// one on loopback
   --allow-plaintext             Allow a plain http:// --url that isn't loopback, though anyone on
                                 the network path can read the command and change its exit code";
+
+const VERSION_MARKER: &str = "\0version";
 
 /// Reads a variable of this process's environment.
 type ReadEnv<'a> = &'a dyn Fn(&str) -> Result<String, VarError>;
@@ -139,6 +142,7 @@ fn given(mut arguments: impl Iterator<Item = String>, read_env: ReadEnv) -> Resu
                 options.limits.shutdown = Duration::from_secs(number(value()?)?)
             }
             "-h" | "--help" => return Err(String::new()),
+            "-V" | "--version" => return Err(VERSION_MARKER.to_owned()),
             option if option.starts_with('-') => return Err(format!("unknown option `{option}`")),
             _ if component.is_none() => component = Some(PathBuf::from(argument)),
             _ => return Err(format!("unexpected argument `{argument}`")),
@@ -260,8 +264,9 @@ fn parse_console(
             "--url" if site.is_some() => return Err("`--url` is given twice".to_owned()),
             "--url" => site = Some(arguments.next().ok_or("`--url` needs a value")?),
             "--allow-plaintext" => allow_plaintext = true,
-            // Only before `--`: after it, `--help` is the command's.
+            // Only before `--`: after it, `--help` / `--version` belong to the command.
             "-h" | "--help" => return Err(String::new()),
+            "-V" | "--version" => return Err(VERSION_MARKER.to_owned()),
             _ => options.push(argument),
         }
     }
@@ -332,6 +337,10 @@ async fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
+            Err(problem) if problem == VERSION_MARKER => {
+                println!("laravel-wasi-host {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             Err(problem) => {
                 eprintln!("error: {problem}\n\n{USAGE}");
                 return ExitCode::from(2);
@@ -356,6 +365,10 @@ async fn main() -> ExitCode {
         Ok(arguments) => arguments,
         Err(problem) if problem.is_empty() => {
             println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(problem) if problem == VERSION_MARKER => {
+            println!("laravel-wasi-host {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         Err(problem) => {
@@ -651,5 +664,47 @@ mod tests {
             unset.contains("`UNSET`") && unset.contains("isn't set"),
             "{unset}"
         );
+    }
+
+    #[test]
+    fn version_flag_works_standalone_after_options_and_respects_console_separator() {
+        assert_eq!(
+            parse(strings(&["--version"]), &no_env).err().as_deref(),
+            Some(VERSION_MARKER)
+        );
+        assert_eq!(
+            parse(strings(&["-V"]), &no_env).err().as_deref(),
+            Some(VERSION_MARKER)
+        );
+        assert_eq!(
+            parse(
+                strings(&["--manifest", "laravel.toml", "--version"]),
+                &no_env
+            )
+            .err()
+            .as_deref(),
+            Some(VERSION_MARKER)
+        );
+        assert_eq!(
+            parse(strings(&["--listen", "127.0.0.1:8000", "-V"]), &no_env)
+                .err()
+                .as_deref(),
+            Some(VERSION_MARKER)
+        );
+        assert_eq!(
+            parse_console(
+                strings(&["--url", "https://example.test", "--version"]),
+                &no_env
+            )
+            .err()
+            .as_deref(),
+            Some(VERSION_MARKER)
+        );
+        let after = parse_console(
+            strings(&["app.wasm", "--", "route:list", "--version"]),
+            &no_env,
+        )
+        .unwrap();
+        assert_eq!(after.argv, ["route:list", "--version"]);
     }
 }

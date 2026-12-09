@@ -386,6 +386,36 @@ async fn help_and_version_succeed() {
 }
 
 #[tokio::test]
+async fn build_accepts_release_and_dev_shorthand_flags() {
+    let dir = temp_dir("build-shorthand");
+    let manifest = dir.join("laravel.toml");
+    fs::write(
+        &manifest,
+        "[app]\nname = \"shorthand-app\"\ncomponent = \"target/wasm32-wasip2/release/shorthand-app.wasm\"\n",
+    )
+    .unwrap();
+
+    for flag in ["--release", "--dev"] {
+        assert_eq!(
+            laravel_wasi_cli::run(&[
+                "build".into(),
+                "--manifest".into(),
+                manifest.to_string_lossy().into_owned(),
+                "--target".into(),
+                "native".into(),
+                flag.into(),
+                "--dry-run".into(),
+            ])
+            .await,
+            ExitCode::SUCCESS,
+            "build {flag} --dry-run should succeed"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn package_generates_all_seven_targets_and_guards_overwrites() {
     let dir = temp_dir("package-all");
     let manifest_path = dir.join("laravel.toml");

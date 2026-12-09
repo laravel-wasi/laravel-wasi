@@ -22,7 +22,7 @@ Commands:
   build                 Build for wasi, workers, or native
   serve                 Build and serve locally with the embedded host (watches for changes)
   doctor                Check Rust, wasm targets, wasi-sdk, Wasmtime, Spin, and Workers tooling
-  package <target>      Generate deployment artifacts (spin, workers, oci, ec2, lambda, azure, gcp, wasmer)
+  package <target>      Generate deployment artifacts (spin, workers, oci, ec2, lambda, azure, gcp, wasmer, wasip3)
   console -- <cmd...>   Run an application command over the signed console bridge
 
 Console shortcuts (forwarded over the console bridge):

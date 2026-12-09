@@ -16,6 +16,8 @@ Builds the Laravel-WASI application for the selected target.
 Options:
   --target <wasi|workers|native>  Target mode [default: laravel.toml build.default_target or wasi]
   --profile <dev|release>         Cargo profile [default: laravel.toml build.profile or release]
+  --release                       Shorthand for --profile release
+  --dev                           Shorthand for --profile dev
   --manifest <path>               Path to laravel.toml [default: ./laravel.toml]
   --features <list>               Comma-separated Cargo features to enable
   --dry-run                       Print the build command without running it
@@ -62,6 +64,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let raw = next(&mut i, "--profile")?;
                 profile_override = Some(parse_profile(&raw)?);
             }
+            "--release" => profile_override = Some(BuildProfile::Release),
+            "--dev" => profile_override = Some(BuildProfile::Dev),
             "--manifest" => manifest_path = Some(PathBuf::from(next(&mut i, "--manifest")?)),
             "--features" => features = Some(next(&mut i, "--features")?),
             "--dry-run" => dry_run = true,

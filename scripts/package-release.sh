@@ -100,7 +100,11 @@ HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ "$TARGET" == "$HOST_TRIPLE" ]]; then
   echo "==> Running binary smoke checks on $HOST_TRIPLE"
   "$STAGE/laravel-wasi" --help >/dev/null
+  "$STAGE/laravel-wasi" --version >/dev/null
   "$STAGE/laravel-wasi-host" --help >/dev/null
+  "$STAGE/laravel-wasi-host" --version >/dev/null
+  "$STAGE/laravel-wasi-server" --help >/dev/null
+  "$STAGE/laravel-wasi-server" --version >/dev/null
 fi
 
 cp "$ROOT/README.md" "$STAGE/README.md"

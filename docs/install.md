@@ -14,7 +14,7 @@ tar -xzf laravel-wasi-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 
 ## Prerequisites
 
-- **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip2` and `wasm32-unknown-unknown` targets.
+- **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip1`, `wasm32-wasip2`, and `wasm32-unknown-unknown` targets.
 - **`wasi-sdk` 25** (used to compile C dependencies such as `ring` when targeting `wasm32-wasip2`).
 - **`just`** (optional task runner for repository workflows).
 - **Runtime tools** (installed on demand by the scripts in `scripts/`):
@@ -30,7 +30,7 @@ From the repository root:
 just setup
 ```
 
-`just setup` adds `wasm32-wasip2` and `wasm32-unknown-unknown` to `rustup`, installs `wasi-sdk` into `${WASI_SDK_PATH:-.wasi-sdk/}`, and installs the starter frontend dependencies. It is portable to the platforms supported by `wasi-sdk` 25.
+`just setup` adds `wasm32-wasip1`, `wasm32-wasip2`, and `wasm32-unknown-unknown` to `rustup`, installs `wasi-sdk` into `${WASI_SDK_PATH:-.wasi-sdk/}`, and installs the starter frontend dependencies. It is portable to the platforms supported by `wasi-sdk` 25.
 
 On Linux x86-64, `just setup-devin` additionally installs the pinned Wasmtime and Spin runtimes into `.wasmtime/` and `.spin/`, exposes them through `~/.local/bin` only when those destinations are free or already point to the same binaries, installs `worker-build` 0.9.0, and installs `sqlite3` on apt-based systems. On Linux machines without `just`, run `./scripts/setup-devin.sh` directly; it is idempotent and preserves unrelated preinstalled binaries.
 
@@ -88,8 +88,11 @@ laravel-wasi package spin      # dist/spin/spin.toml
 laravel-wasi package workers   # dist/workers/wrangler.toml + migrations/
 laravel-wasi package oci       # dist/oci/Dockerfile + .dockerignore
 laravel-wasi package ec2       # dist/ec2/<app>.service + <app>.env.example
+laravel-wasi package lambda    # dist/lambda/Dockerfile + .dockerignore + template.yaml
 laravel-wasi package azure     # dist/azure/host.json + http/function.json
 laravel-wasi package gcp       # dist/gcp/Dockerfile + service.yaml
+laravel-wasi package wasmer    # dist/wasmer/wasmer.toml + app.yaml
+laravel-wasi package wasip3    # dist/wasip3/laravel.toml + spin.toml
 ```
 
 For maximum throughput on EC2, bare-metal Linux, or Kubernetes, you can also serve a compiled Mailbox v2 guest with `laravel-wasi-server`:
