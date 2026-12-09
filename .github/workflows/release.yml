@@ -35,7 +35,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          submodules: true
+          fetch-depth: 0
+          submodules: false
 
       - name: Determine release metadata and resolve target commit
         id: meta
@@ -78,8 +79,8 @@ jobs:
 
           if [[ "$(git rev-parse HEAD)" != "$REF_SHA" ]]; then
             git checkout --detach "$REF_SHA"
-            git submodule update --init --recursive
           fi
+          git submodule update --init --recursive
 
           {
             echo "tag=$TAG"
