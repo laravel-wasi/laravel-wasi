@@ -1635,10 +1635,12 @@ dependencies = [
  "rand_chacha 0.9.0",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "sha2 0.11.3",
  "socket2 0.6.5",
  "tokio",
  "tokio-rustls",
+ "toml 1.2.3+spec-1.1.0",
  "wasmparser 0.263.0",
  "wasmtime",
 ]

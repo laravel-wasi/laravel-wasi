@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to `laravel-wasi` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-09
+
+### Highlights
+
+- **Single `laravel-rust` API across every target**: Preserve upstream `laravel-rust` (`v0.2.0`) application APIs across native Tokio, WASI Preview 2 (`wasm32-wasip2`), WASI Preview 3 (`wasi:http/handler@0.3`), WASI Preview 1 / Wasmer WCGI (`wasm32-wasip1`), and Cloudflare Workers (`wasm32-unknown-unknown`).
+- **Four release binaries**:
+  - `laravel-wasi` — CLI for scaffolding, building, local serving, diagnostics, console commands, and deployment packaging.
+  - `laravel-wasi-host` — Wasmtime 51 standard WASI HTTP (`0.2` and `0.3`) runtime host with `laravel.toml` manifests, providers, and signed console bridge.
+  - `laravel-wasi-server` — High-throughput custom Mailbox v2 Wasmtime server (`SO_REUSEPORT`, AOT `.cwasm`, TLS/H2/H3, SNI multi-tenancy, Kubernetes health/metrics).
+  - `containerd-shim-laravel-v1` (Linux) — `containerd-shim-wasm` (`runwasi`) runtime for `FROM scratch` Wasm OCI images.
+
+### Added
+
+- **Host runtimes (`host/core`, `host/server`, `host/providers`, `host/shim`)**
+  - Dual WASI HTTP `0.2` and `0.3` component serving in `laravel-wasi-host` with `--concurrent-per-instance` multiplexing, `--requests-per-instance` pooling, memory/timeout/concurrency/body limits, outbound host allow-lists, and `laravel.toml` manifest support.
+  - Host capability providers for SQLite (`wasi-sqlite://`), Postgres over WASI sockets, KV, S3/filesystem blob storage, background queues, and scheduled jobs.
+  - Signed `/__laravel/console` administrative bridge (`laravel-wasi-host console`) for running `migrate`, `db:seed`, and `route:list` against local or remote components.
+  - `laravel-wasi-server` Mailbox v2 shared-memory ABI with per-CPU `SO_REUSEPORT` workers, Wasmtime 51 pooling allocator, optional AOT `.cwasm`, native AES-NI/SHA-NI `host-crypto`, precompressed Brotli/gzip static assets, TLS 1.2/1.3 + HTTP/2 + HTTP/3 (QUIC), SNI multi-tenant routing, and `/healthz` + `/metrics`.
+  - `containerd-shim-laravel-v1` (`host/shim`) for running `FROM scratch` Wasm OCI images on Kubernetes / containerd.
+- **Guest adapters & frontend bridges (`crates/`)**
+  - `laravel-wasi-p3` (`crates/wasip3`) adapter for WASI Preview 3 (`wasi:http/handler@0.3`) with lazy body timeouts, `talc` v5 allocator, and `+simd128` support.
+  - `laravel-wasi-topcoat` (`crates/topcoat`) bridge for Topcoat Rust SSR with `.web()`/`.api()` middleware boundaries, `Auth<U>` bridging, CSRF forwarding, and content-hashed Wasm static asset serving.
+  - `laravel-wasi-wcgi` (`crates/wcgi`) adapter for Wasmer / Wasmer Edge WCGI (`wasm32-wasip1`).
+  - `laravel-wasi-manifest` and `laravel-wasi-platform` shared contracts + WIT validation (`crates/wit-check`).
+- **CLI & deployment packagers (`cli/`)**
+  - `laravel-wasi new` with `--frontend inertia|topcoat`, `build`, `serve`, `doctor`, `console`, and `package` for `spin`, `workers`, `oci`, `ec2`, `azure`, `gcp`, `wasmer`, and `wasip3`.
+- **Verification, conformance, and benchmarks**
+  - Multi-target conformance suite (`conformance/`) with generated support matrix (`docs/support-matrix.md`), G1 binary-size/latency budgets (`ci/budgets.json`), and end-to-end smoke suites (`scripts/smoke-g3.sh`, `scripts/smoke-topcoat.sh`, `scripts/smoke-wasip3.sh`).
+  - Cross-runtime throughput benchmarks (`benchmarks/compare`, `benchmarks/topcoat`, `docs/benchmarks.md`).
+- **Release packaging**
+  - Automated multi-platform release workflow (`.github/workflows/release.yml`) and local packager (`scripts/package-release.sh`) producing `.tar.gz` archives and `SHA256SUMS.txt`.
+
+### Performance
+
+- `laravel-wasi-server` (Mailbox v2, 4 CPUs / 64 connections, Inertia): **49,052 req/s** (`GET /`), **56,116 req/s** (`GET /about`), **71,635 req/s** (`Inertia nav`), **209,394 req/s** (`POST /api/increment_count`), **247,998 req/s** (`GET /api/hello`), **92.3 MiB** peak RSS — outperforming native `laravel-rust` across all endpoints.
+- `laravel-wasi-server` + Topcoat Rust SSR: up to **65,749 req/s** (`GET /`), **75,555 req/s** (`GET /about`), and **292,421 req/s** (`GET /api/hello`).
+- `laravel-wasi-host` standard WASI HTTP (4 CPUs / 64 connections): **17,216–74,841 req/s** on WASI 0.2 and **18,964–62,864 req/s** on WASI 0.3 (`conc=16`, **123.6 MiB** peak RSS).
+- Framework and host hot-path optimizations: synchronous `SpoofMethods`, `EncryptCookies`, and read-only `PreventRequestForgery` fast paths; pre-expanded AES key schedules and pre-keyed HMAC-SHA256; zero-`serde_json` cookie payload assembly; 4 KiB Wasm CSPRNG entropy pool; single-pass `QueuedCookies` encryption; sync-first WASI 0.2/0.3 router dispatch; and `host/core` semaphore/timer/peer-header fast paths.

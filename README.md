@@ -9,7 +9,7 @@
 ## Why `laravel-wasi`?
 
 - **Drop-in `laravel-rust` compatibility** — Same `laravel::` API, directory layout, `StartSession`, `EncryptCookies`, Inertia SSR, ORM, and migrations. Zero framework rewrite.
-- **Faster than native `laravel-rust`** — `laravel-wasi` beats native `laravel-rust` v0.2.0 on **all 7/7 benchmarked endpoints** (up to **1.27×** on API routes, **1.14×** on full session + encrypted-cookie HTML routes, and **10.08×** on static assets) with lower p99 latency across the board.
+- **Faster than native `laravel-rust`** — `laravel-wasi-server` (Mailbox v2) reaches **49k–248k req/s** on Inertia (**up to 66k–292k req/s** with Topcoat Rust SSR), outperforming native `laravel-rust` across every benchmarked endpoint with lower p99 latency.
 - **Deploy anywhere from one codebase** — Target **EC2 / bare-metal Linux**, **Kubernetes** (distroless AOT `.cwasm` or `FROM scratch` Wasm OCI via `containerd-shim-laravel-v1`), **AWS Lambda** (Lambda Web Adapter), **Cloudflare Workers** (D1 / KV / R2), **Fermyon Spin / SpinKube**, **Wasmtime**, **Google Cloud Run**, **Azure Functions**, or a plain native binary from a single repo.
 - **Sandboxed by default** — WebAssembly linear-memory isolation, manifest-enforced memory/timeout limits, and explicit outbound-host allow-lists.
 
@@ -17,24 +17,25 @@
 
 ## Benchmarks: Faster Than Native `laravel-rust`
 
-Head-to-head benchmark comparing identical Laravel applications (full `StartSession`, AES-256-CBC `EncryptCookies`, Inertia SSR, JSON APIs, and static assets) running on native `laravel-rust` v0.2.0 vs `laravel-wasi` (`host/server`, 4 pinned CPUs, 3 rotated rounds, median throughput and p99 latency, `--no-epoch --max-instance-reuse-count 0`):
+Latest 3-way rotated median benchmark comparing identical Laravel + Inertia applications (full `StartSession`, AES-256-CBC `EncryptCookies`, Inertia SSR, and JSON/form APIs) on 4 server CPUs (`0-3`), 4 client CPUs (`4-7`), 64 connections, 0 errors / 100% HTTP 200:
 
-| Endpoint | Native `laravel-rust` | `laravel-wasi` | Ratio | Native p99 | `laravel-wasi` p99 |
-|---|---:|---:|---:|---:|---:|
-| `counter` (`GET /`) | 19,241 req/s | **21,466 req/s** | **1.12×** | 6.16 ms | **5.05 ms** |
-| `about` (`GET /about`) | 19,332 req/s | **21,990 req/s** | **1.14×** | 6.21 ms | **5.39 ms** |
-| `inertia_nav` (`GET /about` Inertia) | 29,070 req/s | **30,484 req/s** | **1.05×** | 4.05 ms | **3.71 ms** |
-| `get_count` (`POST /api/get_count`) | 108,915 req/s | **138,282 req/s** | **1.27×** | 1.21 ms | **0.86 ms** |
-| `increment_count` (`POST /api/increment_count`) | 82,745 req/s | **88,803 req/s** | **1.07×** | 1.59 ms | **1.18 ms** |
-| `hello` (`GET /api/hello`) | 122,302 req/s | **154,933 req/s** | **1.27×** | 1.11 ms | **0.83 ms** |
-| `static_js` (`GET /pkg/counter.js`) | 34,490 req/s | **347,603 req/s** | **10.08×** | 3.41 ms | **3.11 ms** |
+| Endpoint | `laravel-wasi-server` (Mailbox v2) | `laravel-wasi-host` WASI 0.2 (`conc=1`) | `laravel-wasi-host` WASI 0.3 (`conc=16`) |
+|---|---:|---:|---:|
+| `GET /` (SSR + session) | **49,052 (2.18 ms)** | 17,216 (7.15 ms) | 21,223 (6.16 ms) |
+| `GET /about` (SSR + session) | **56,116 (1.92 ms)** | 18,424 (6.30 ms) | 18,964 (7.33 ms) |
+| `Inertia nav` (`X-Inertia: true`) | **71,635 (1.26 ms)** | 28,939 (4.64 ms) | 24,248 (5.70 ms) |
+| `POST /api/increment_count` | **209,394 (0.54 ms)** | 62,215 (2.10 ms) | 40,791 (3.20 ms) |
+| `GET /api/hello` | **247,998 (0.48 ms)** | 74,841 (1.71 ms) | 62,864 (2.08 ms) |
+| Median Peak RSS | **92.3 MiB** | 170.8 MiB | 123.6 MiB |
+
+*(For reference on the same 4-CPU host, native `laravel-rust` runs **39,847–224,346 req/s** on Inertia; `laravel-wasi-server` + Topcoat Rust SSR reaches **65,749 req/s** on `GET /`, **75,555 req/s** on `GET /about`, and **292,421 req/s** on `GET /api/hello` with **76.2 MiB** peak RSS.)*
 
 **How it beats native:**
-- **Share-nothing per-core Wasmtime pool (`host/server`)** — Thread-pinned `SO_REUSEPORT` workers with a direct linear-memory mailbox ABI (`!Send` local pools, zero cross-thread lock contention).
-- **Hardware-accelerated host crypto (`host-crypto`)** — Per-guest OS-seeded ChaCha20 CSPRNG and native AES-NI / SHA-NI host imports for Laravel's `EncryptCookies` and `StartSession` hot path (with automatic pure-Rust fallback on Spin and Cloudflare Workers).
-- **In-RAM static asset serving** — Pre-loaded static assets served directly from the host HTTP loop without touching a Wasm guest (**10×** native).
+- **Share-nothing per-core Wasmtime pool (`host/server`)** — Thread-pinned `SO_REUSEPORT` workers with a direct linear-memory Mailbox v2 ABI (`!Send` local pools, zero cross-thread lock contention).
+- **Synchronous middleware & crypto fast paths** — Sync-first `SpoofMethods`, `EncryptCookies`, and read-only `PreventRequestForgery`, pre-expanded AES/HMAC key schedules, zero-`serde_json` cookie payload assembly, 4 KiB Wasm CSPRNG entropy pool, and opt-in native AES-NI / SHA-NI `host-crypto` imports (with automatic pure-Rust fallback on Spin and Cloudflare Workers).
+- **In-RAM static asset serving** — Pre-loaded compressed static assets served directly from the host HTTP loop without touching a Wasm guest (**10×** native).
 
-See [docs/benchmarks.md](docs/benchmarks.md) and [`benchmarks/compare/`](benchmarks/compare/) for methodology and reproduction scripts.
+See [docs/benchmarks.md](docs/benchmarks.md) and [`benchmarks/compare/`](benchmarks/compare/) for full cross-runtime tables, Topcoat vs Inertia numbers, methodology, and reproduction scripts.
 
 ---
 

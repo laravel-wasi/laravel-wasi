@@ -19,4 +19,5 @@
 - [WASI Preview 3 (`wasi:http/handler@0.3`)](wasip3.md) — `laravel-wasi-p3` guest adapter, dual P2/P3 `laravel-wasi-host`, `laravel-wasi package wasip3`, and Spin 4.3+ usage.
 - [Security Review (G2)](security.md) — audit of cookies, CSRF, reserved-route signing, outbound allow-lists, and host limits.
 - [Benchmarks & Budgets](benchmarks.md) — CI latency/size budgets and native `laravel-rust` vs `laravel-wasi` / `wasmtime` / `spin-p3` / `workerd` throughput results.
+- [Releasing](releasing.md) — release artifacts, local dry-run packaging (`scripts/package-release.sh`), and tagging workflow.
 - [Wasmer / WASIX Assessment (G-W)](wasmer-wasix.md) — empirical evaluation and blocking crate list for `wasm32-wasmer-wasi`.
