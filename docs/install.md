@@ -1,5 +1,17 @@
 # Installation & Quick Start
 
+## Prebuilt Binaries (GitHub Releases)
+
+Tagged releases publish prebuilt archives for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` containing `laravel-wasi`, `laravel-wasi-host`, and `laravel-wasi-server` (plus a separate `containerd-shim-laravel-v1` archive on Linux), along with `SHA256SUMS.txt`:
+
+```sh
+# Example for Linux x86_64 (replace v0.1.0 with the desired release tag):
+curl -fsSLO https://github.com/laravel-wasi/laravel-wasi/releases/download/v0.1.0/laravel-wasi-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/laravel-wasi/laravel-wasi/releases/download/v0.1.0/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+tar -xzf laravel-wasi-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
 ## Prerequisites
 
 - **Rust** pinned in `rust-toolchain.toml` (`1.100.1`), with `wasm32-wasip2` and `wasm32-unknown-unknown` targets.
