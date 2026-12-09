@@ -41,19 +41,112 @@ Options:
   -h, --help                        Show this help
   -V, --version                     Show version";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaFlag {
+    Help,
+    Version,
+}
+
+fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--listen"
+            | "--addr"
+            | "--threads"
+            | "--instances-per-thread"
+            | "--max-instance-reuse-count"
+            | "--max-memory-mib"
+            | "--max-body-mib"
+            | "--timeout-ms"
+            | "--read-timeout-ms"
+            | "--idle-timeout-ms"
+            | "--shutdown-timeout-ms"
+            | "--admin-addr"
+            | "--log-format"
+            | "--tenant"
+            | "--precompile"
+            | "--target"
+            | "--assets-dir"
+            | "--assets"
+            | "--assets-cache-control"
+            | "--epoch-path"
+            | "--env"
+            | "--tls-cert"
+            | "--tls-key"
+            | "--tls-reload-secs"
+            | "--http3-alt-svc-port"
+    )
+}
+
+fn detect_meta_flag(args: &[String]) -> Option<MetaFlag> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Some(MetaFlag::Help),
+            "-V" | "--version" => return Some(MetaFlag::Version),
+            flag if takes_value(flag) => {
+                let _ = iter.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("-h" | "--help") => {
+    match detect_meta_flag(&args) {
+        Some(MetaFlag::Help) => {
             println!("{USAGE}");
             return Ok(());
         }
-        Some("-V" | "--version") => {
+        Some(MetaFlag::Version) => {
             println!("laravel-wasi-server {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        _ => {}
+        None => {}
     }
     let config = laravel_wasi_server::ServerConfig::from_args(args)?;
     laravel_wasi_server::run(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn detects_help_and_version_standalone_and_after_options() {
+        assert_eq!(detect_meta_flag(&args(&["--help"])), Some(MetaFlag::Help));
+        assert_eq!(detect_meta_flag(&args(&["-h"])), Some(MetaFlag::Help));
+        assert_eq!(
+            detect_meta_flag(&args(&["--version"])),
+            Some(MetaFlag::Version)
+        );
+        assert_eq!(detect_meta_flag(&args(&["-V"])), Some(MetaFlag::Version));
+        assert_eq!(
+            detect_meta_flag(&args(&["--listen", "127.0.0.1:18180", "--help"])),
+            Some(MetaFlag::Help)
+        );
+        assert_eq!(
+            detect_meta_flag(&args(&["--no-epoch", "--threads", "4", "--version"])),
+            Some(MetaFlag::Version)
+        );
+    }
+
+    #[test]
+    fn ignores_help_and_version_when_consumed_as_option_values() {
+        assert_eq!(
+            detect_meta_flag(&args(&["--assets-cache-control", "--help", "app.wasm"])),
+            None
+        );
+        assert_eq!(
+            detect_meta_flag(&args(&["--env", "--version", "app.wasm"])),
+            None
+        );
+        assert_eq!(detect_meta_flag(&args(&[])), None);
+    }
 }
