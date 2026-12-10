@@ -4,6 +4,23 @@ All notable changes to `laravel-wasi` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-10
+
+### Highlights
+
+- **Version aligned with upstream `laravel-rust` `v0.3.0`**: Jumped `laravel-wasi` to `v0.3.0` to match the underlying `laravel-rust` `v0.3.0` release across native Tokio, WASI Preview 2 (`wasm32-wasip2`), WASI Preview 3 (`wasi:http/handler@0.3`), WASI Preview 1 / Wasmer WCGI (`wasm32-wasip1`), and Cloudflare Workers (`wasm32-unknown-unknown`).
+- **New `laravel-rust` v0.3.0 database driver layer across WASI & Workers**: Ported `database-wasi` and WASI Postgres to upstream's internal driver layer (`Driver`/`Connection`/`Pool` replacing SQLx), retaining SQLite (`wasi-sqlite://`), Postgres over WASI sockets, and Cloudflare D1 transaction/savepoint coverage.
+- **Multi-method fallback routing for Topcoat**: Added `Router::fallback_on` in `laravel-rust-http` and switched `laravel-wasi-topcoat`'s `routes` / `routes_with_auth` to `fallback_on(&[GET, HEAD, POST], ...)`, preserving explicit Laravel `GET /` routes, `public/` static file serving, `/api` JSON 404s, browser navigation history, and immutable cached runtime scripts.
+
+### Fixed
+
+- **PostgreSQL schema tools (`pg_dump`, `psql`, `pg_restore`)**:
+  - Preserved writer-host targeting for address-only and mixed writer lists (`PGHOSTADDR`).
+  - Defaulted implicit database names to the PostgreSQL username and preserved client mTLS certificate/key paths (`PGSSLCERT`, `PGSSLKEY`).
+  - Suppressed libpq's fallback root CA check in `sslmode=prefer`/`require` using a static null-device path (compatible with read-only `/tmp`), while continuing to forward configured `PGSSLROOTCERT` in `verify-ca`/`verify-full`.
+- **Topcoat runtime POST routing under Laravel v0.3.0**:
+  - Restored Topcoat shard and page-rerun `POST` dispatch alongside explicit Laravel web and API routes without claiming `GET /` or a catch-all wildcard.
+
 ## [0.1.0] - 2026-12-09
 
 ### Highlights

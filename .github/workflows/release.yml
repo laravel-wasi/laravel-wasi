@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (e.g. v0.1.0)'
+        description: 'Release tag to build (e.g. v0.3.0)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.3.0'
       dry_run:
         description: 'Build and upload artifacts only (skip publishing GitHub Release)'
         type: boolean
