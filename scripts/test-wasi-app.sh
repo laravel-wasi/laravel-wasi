@@ -95,7 +95,7 @@ auth_checks() {
 
     expect "a guest is told to log in" "401" -o /dev/null -w '%{http_code}' -H "Accept: application/json" "${site}/me"
     curl -s -o /dev/null -c "${jar}" -b "${jar}" "${site}/visits"
-    expect "registering without the CSRF token is refused" "419" -o /dev/null -w '%{http_code}' \
+    expect "registering without the CSRF token is refused" "403" -o /dev/null -w '%{http_code}' \
         -c "${jar}" -b "${jar}" -H "Accept: application/json" \
         -d "name=Taylor" -d "email=${email}" -d "password=a-long-password" "${site}/register"
     expect_as "${jar}" "a user registers" "registered ${email}" \

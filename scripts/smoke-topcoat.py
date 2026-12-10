@@ -7,7 +7,7 @@ Verifies:
   3. Topcoat #[procedure] POST under Laravel .web() middleware:
      - same-origin Fetch Metadata (Sec-Fetch-Site: same-origin) -> 200
      - plain HTTP LAN CSRF cookie + X-XSRF-TOKEN header (no Sec-Fetch-Site) -> 200
-     - cross-site POST without CSRF token -> 419
+     - cross-site POST without CSRF token -> 403
   4. Stateless .api() routes (POST /api/increment_count and GET /api/hello) -> 200.
   5. Custom host-served static assets under /_topcoat/assets/ (ETag + 304, fingerprinted immutable,
      and path-traversal rejection) on laravel-wasi-host and laravel-wasi-server.
@@ -152,7 +152,7 @@ def verify_target(label: str, port: int, check_custom_assets: bool) -> None:
         f"[{label}] plain HTTP LAN X-XSRF-TOKEN procedure POST failed: {status} {lan_body!r}"
     )
 
-    # 6. Cross-site POST without CSRF token must be rejected with 419
+    # 6. Cross-site POST without CSRF token must be rejected with 403
     status, _, _, _ = http_request(
         port,
         "POST",
@@ -163,7 +163,7 @@ def verify_target(label: str, port: int, check_custom_assets: bool) -> None:
             "Sec-Fetch-Site": "cross-site",
         },
     )
-    assert status == 419, f"[{label}] cross-site procedure POST expected 419, got {status}"
+    assert status == 403, f"[{label}] cross-site procedure POST expected 403, got {status}"
 
     # 7. Stateless .api() routes
     status, _, _, api_inc = http_request(

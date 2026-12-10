@@ -53,7 +53,7 @@ When `--network` is not enabled on `laravel-wasi-host`, `wasi:sockets@0.3` is in
 
 ## Verification
 
-Run the end-to-end WASI Preview 3 smoke suite (migrations via signed `console`, SSR, SQLite, static assets, CSRF `419`, and 24 concurrent async requests):
+Run the end-to-end WASI Preview 3 smoke suite (migrations via signed `console`, SSR, SQLite, static assets, CSRF `403`, and 24 concurrent async requests):
 
 ```bash
 ./scripts/smoke-wasip3.sh

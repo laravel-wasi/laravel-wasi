@@ -1,6 +1,6 @@
 # WASI and Cloudflare D1 Database Transports
 
-`laravel-wasi` runs `laravel-rust-database` on Wasm targets through the `sqlx-wasi` driver (`WasiDb`), which implements `sqlx_core::database::Database` with SQLite SQL semantics over a pluggable `SqlTransport` without `sqlx::Pool`.
+`laravel-wasi` runs `laravel-rust-database` on Wasm targets through the `database-wasi` internal driver (`crates/database/src/db/driver/wasi.rs`), which implements SQLite SQL semantics over a pluggable `sqlx_wasi::SqlTransport` without native `rusqlite`.
 
 ## Spin and `laravel-wasi` Host SQLite
 

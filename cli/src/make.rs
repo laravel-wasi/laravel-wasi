@@ -258,8 +258,8 @@ fn make_migration(
     };
 
     let content = format!(
-        "use laravel::db::AnyTransaction;\n\n\
-         pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {{\n\
+        "use laravel::db::Transaction;\n\n\
+         pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {{\n\
          {body}}}\n"
     );
 

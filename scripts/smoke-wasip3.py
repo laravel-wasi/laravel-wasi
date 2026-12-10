@@ -218,7 +218,7 @@ CACHE_STORE = "memory"
             assert "no-cache" in headers.get("cache-control", ""), headers
             assert "immutable" not in headers.get("cache-control", ""), headers
 
-            # 5. Cross-site POST rejected by Laravel CSRF middleware (419).
+            # 5. Cross-site POST rejected by Laravel CSRF middleware (403).
             status, _, _ = http_req(
                 f"{base}/posts",
                 method="POST",
@@ -228,7 +228,7 @@ CACHE_STORE = "memory"
                 },
                 body=b"title=blocked&body=csrf",
             )
-            assert status == 419, f"expected 419 CSRF rejection, got {status}"
+            assert status == 403, f"expected 403 CSRF rejection, got {status}"
 
             # 6. 24 concurrent requests over WASI 0.3 async.
             def hit(_: int) -> int:

@@ -308,13 +308,7 @@ fn topcoat_files(
              \x20       routing\n\
              \x20           .health(\"/up\")\n\
              \x20           .api(routes::api::routes)\n\
-             \x20           .web(|route| {\n\
-             \x20               route.get(\n\
-             \x20                   laravel_wasi_topcoat::RUNTIME_SCRIPT_PATH,\n\
-             \x20                   laravel_wasi_topcoat::runtime_script,\n\
-             \x20               );\n\
-             \x20               route.fallback(laravel_wasi_topcoat::fallback);\n\
-             \x20           });\n\
+             \x20           .web(laravel_wasi_topcoat::routes);\n\
              \x20   })\n\
              }\n"
             .to_owned(),

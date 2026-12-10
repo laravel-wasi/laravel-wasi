@@ -121,7 +121,7 @@ fn new_scaffolds_valid_manifest_and_layout() {
             assert!(web_mod.contains("topcoat::runtime::SCRIPT"));
             assert!(web_mod.contains("runtime_assets"));
             let app_rs = fs::read_to_string(dir.join("src/app.rs")).unwrap();
-            assert!(app_rs.contains("laravel_wasi_topcoat::runtime_script"));
+            assert!(app_rs.contains("laravel_wasi_topcoat::routes"));
             dir.join("Cargo.toml")
         } else {
             let vite = fs::read_to_string(dir.join("vite.config.ts")).unwrap();
