@@ -30,24 +30,13 @@
         method !== "HEAD" &&
         method !== "OPTIONS"
       ) {
-        const headers = new Headers(init?.headers || (req ? req.headers : undefined));
-        let changed = false;
         const token = readXsrfCookie();
-        if (token && !headers.has("X-XSRF-TOKEN") && !headers.has("X-CSRF-TOKEN")) {
-          headers.set("X-XSRF-TOKEN", token);
-          changed = true;
-        }
-        if (
-          method === "POST" &&
-          headers.get("X-Topcoat-Runtime") === "true" &&
-          !url.pathname.startsWith("/_topcoat/runtime/")
-        ) {
-          headers.set("X-Topcoat-Rerun-Url", url.pathname + url.search);
-          const rerunInput = req ? new Request("/_topcoat/runtime/rerun", req) : "/_topcoat/runtime/rerun";
-          return origFetch(rerunInput, { ...init, method: "POST", headers });
-        }
-        if (changed) {
-          return origFetch(input, { ...init, headers });
+        if (token) {
+          const headers = new Headers(init?.headers || (req ? req.headers : undefined));
+          if (!headers.has("X-XSRF-TOKEN") && !headers.has("X-CSRF-TOKEN")) {
+            headers.set("X-XSRF-TOKEN", token);
+            return origFetch(input, { ...init, headers });
+          }
         }
       }
     } catch {

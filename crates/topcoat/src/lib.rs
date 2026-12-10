@@ -43,19 +43,6 @@ pub const PROCEDURE_ROUTE_PATH: &str = "/_topcoat/runtime/procedures/{*path}";
 /// Wildcard route path for Topcoat `#[shard]` `POST` endpoints.
 pub const SHARD_ROUTE_PATH: &str = "/_topcoat/runtime/shards/{*path}";
 
-/// Dedicated `POST` endpoint for Topcoat same-URL page reruns and navigations.
-///
-/// Laravel `v0.3.0+` restricts `route.fallback(...)` to `GET` and `HEAD`, so the
-/// embedded Topcoat browser runtime forwards `X-Topcoat-Runtime: true` `POST`
-/// requests here with the target page path in [`RERUN_URL_HEADER`]. This avoids
-/// registering a catch-all wildcard that would shadow Laravel's `GET /`, `public/`
-/// static file server, or `/api` JSON `404` fallback.
-pub const RERUN_ROUTE_PATH: &str = "/_topcoat/runtime/rerun";
-
-/// Request header carrying the original relative page URL (`path` + optional query)
-/// when a Topcoat page rerun `POST` is forwarded to [`RERUN_ROUTE_PATH`].
-pub const RERUN_URL_HEADER: &str = "x-topcoat-rerun-url";
-
 /// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`) prefixed with a
 /// same-origin Laravel `X-XSRF-TOKEN` header forwarder for plain HTTP LAN origins.
 ///
@@ -116,34 +103,6 @@ impl TopcoatBridge {
         self.dispatch_http(request).await
     }
 
-    /// Rewrites a forwarded page-rerun request's URI from [`RERUN_URL_HEADER`] and
-    /// dispatches it into the Topcoat router.
-    pub async fn dispatch_rerun(&self, request: Request) -> Response {
-        let mut request = request.into_http();
-        if let Err(response) = rewrite_rerun_uri(&mut request) {
-            return response;
-        }
-        self.dispatch_http(request).await
-    }
-
-    /// Attaches Laravel's [`Auth<U>`] handle, rewrites a forwarded page-rerun request's
-    /// URI from [`RERUN_URL_HEADER`], and dispatches it into the Topcoat router.
-    pub async fn dispatch_rerun_with_auth<U>(
-        &self,
-        auth_guard: Auth<U>,
-        request: Request,
-    ) -> Response
-    where
-        U: Authenticatable + Send + Sync + 'static,
-    {
-        let mut request = request.into_http();
-        if let Err(response) = rewrite_rerun_uri(&mut request) {
-            return response;
-        }
-        request.extensions_mut().insert(LaravelAuth(auth_guard));
-        self.dispatch_http(request).await
-    }
-
     async fn dispatch_http(&self, request: axum::http::Request<axum::body::Body>) -> Response {
         match self.service.clone().oneshot(request).await {
             Ok(response) => response.map(axum::body::Body::new),
@@ -171,100 +130,40 @@ pub fn global() -> Option<&'static TopcoatBridge> {
     TOPCOAT.get()
 }
 
-/// Mounts Topcoat's runtime script, runtime `POST` endpoints (procedures, shards,
-/// and page reruns), and `GET`/`HEAD` page fallback onto a Laravel `.web()` router.
+/// Mounts Topcoat's runtime script and a `GET`/`HEAD`/`POST` fallback onto a Laravel
+/// `.web()` router for pages, `#[shard]` updates, `#[procedure]` calls, and page reruns.
 ///
-/// Leaving page `GET`/`HEAD` handling on `route.fallback(...)` preserves existing
-/// Laravel `GET /` routes, Laravel's `public/` static file server, and `/api` JSON
-/// `404` responses.
+/// Using `route.fallback_on(...)` keeps Topcoat behind explicit Laravel routes (such as
+/// an existing `GET /`), Laravel's `public/` static file server, and `/api` JSON `404`
+/// fallbacks while still accepting Topcoat's `POST` endpoints directly at their real URLs.
 pub fn routes(route: &mut laravel::routing::Router) {
     route.get(RUNTIME_SCRIPT_PATH, runtime_script);
-    route.post(PROCEDURE_ROUTE_PATH, fallback);
-    route.post(SHARD_ROUTE_PATH, fallback);
-    route.post(RERUN_ROUTE_PATH, rerun);
-    route.fallback(fallback);
+    route.fallback_on(
+        &[
+            axum::http::Method::GET,
+            axum::http::Method::HEAD,
+            axum::http::Method::POST,
+        ],
+        fallback,
+    );
 }
 
-/// Mounts Topcoat's runtime script, authenticated runtime `POST` endpoints (procedures,
-/// shards, and page reruns), and authenticated `GET`/`HEAD` page fallback onto a
-/// Laravel `.web()` router.
+/// Mounts Topcoat's runtime script and an authenticated `GET`/`HEAD`/`POST` fallback onto
+/// a Laravel `.web()` router for pages, `#[shard]` updates, `#[procedure]` calls, and
+/// page reruns.
 pub fn routes_with_auth<U>(route: &mut laravel::routing::Router)
 where
     U: Authenticatable + Send + Sync + 'static,
 {
     route.get(RUNTIME_SCRIPT_PATH, runtime_script);
-    route.post(PROCEDURE_ROUTE_PATH, fallback_with_auth::<U>);
-    route.post(SHARD_ROUTE_PATH, fallback_with_auth::<U>);
-    route.post(RERUN_ROUTE_PATH, rerun_with_auth::<U>);
-    route.fallback(fallback_with_auth::<U>);
-}
-
-/// Laravel `web` handler for [`RERUN_ROUTE_PATH`] on public/unauthenticated Topcoat apps.
-///
-/// # Panics
-///
-/// Panics if [`install`] or [`install_once`] was not called before the first request.
-pub async fn rerun(request: Request) -> Response {
-    TOPCOAT
-        .get()
-        .expect("laravel_wasi_topcoat::install() must be called before handling requests")
-        .dispatch_rerun(request)
-        .await
-}
-
-/// Laravel `web` handler for [`RERUN_ROUTE_PATH`] that forwards Laravel's [`Auth<U>`] guard
-/// into Topcoat page rerun handlers.
-///
-/// # Panics
-///
-/// Panics if [`install`] or [`install_once`] was not called before the first request.
-pub async fn rerun_with_auth<U>(auth_guard: Auth<U>, request: Request) -> Response
-where
-    U: Authenticatable + Send + Sync + 'static,
-{
-    TOPCOAT
-        .get()
-        .expect("laravel_wasi_topcoat::install() must be called before handling requests")
-        .dispatch_rerun_with_auth(auth_guard, request)
-        .await
-}
-
-#[allow(clippy::result_large_err)]
-fn rewrite_rerun_uri(request: &mut axum::http::Request<axum::body::Body>) -> Result<(), Response> {
-    let Some(raw) = request
-        .headers_mut()
-        .remove(RERUN_URL_HEADER)
-        .and_then(|value| value.to_str().ok().map(str::to_owned))
-    else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "missing x-topcoat-rerun-url header",
-        )
-            .into_response());
-    };
-    if !raw.starts_with('/') || raw.starts_with("//") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid x-topcoat-rerun-url header",
-        )
-            .into_response());
-    }
-    let Ok(uri) = raw.parse::<axum::http::Uri>() else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid x-topcoat-rerun-url header",
-        )
-            .into_response());
-    };
-    if uri.scheme().is_some() || uri.authority().is_some() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid x-topcoat-rerun-url header",
-        )
-            .into_response());
-    }
-    *request.uri_mut() = uri;
-    Ok(())
+    route.fallback_on(
+        &[
+            axum::http::Method::GET,
+            axum::http::Method::HEAD,
+            axum::http::Method::POST,
+        ],
+        fallback_with_auth::<U>,
+    );
 }
 
 /// Laravel `web` fallback handler for public/unauthenticated Topcoat applications.
@@ -724,42 +623,22 @@ content_type = "text/javascript; charset=utf-8"
         assert_eq!(shard_status, StatusCode::OK, "body={shard_body}");
         assert!(shard_body.contains("<span>updated</span>"), "{shard_body}");
 
-        // Page rerun POST through RERUN_ROUTE_PATH rewrites URI and re-renders the page.
+        // Page rerun POST / reaches Topcoat directly at the page URL (no URL rewrite).
         let rerun_res = router
             .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
-                    .uri(RERUN_ROUTE_PATH)
+                    .uri("/")
                     .header("content-type", "application/json")
                     .header("sec-fetch-site", "same-origin")
                     .header("x-topcoat-runtime", "true")
-                    .header(RERUN_URL_HEADER, "/")
                     .body(axum::body::Body::from("{}"))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(rerun_res.status(), StatusCode::OK);
-
-        // Rerun rejects missing or non-relative target URLs with 400 Bad Request.
-        for bad_target in [None, Some("//evil.example/"), Some("https://evil.example/")] {
-            let mut req = axum::http::Request::builder()
-                .method("POST")
-                .uri(RERUN_ROUTE_PATH)
-                .header("content-type", "application/json")
-                .header("sec-fetch-site", "same-origin")
-                .header("x-topcoat-runtime", "true");
-            if let Some(target) = bad_target {
-                req = req.header(RERUN_URL_HEADER, target);
-            }
-            let bad_res = router
-                .clone()
-                .oneshot(req.body(axum::body::Body::from("{}")).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
-        }
 
         // Explicit static POST route still works.
         let custom_res = router
