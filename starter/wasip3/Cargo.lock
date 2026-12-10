@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-p3"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-platform"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
