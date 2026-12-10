@@ -149,12 +149,6 @@ pub fn configure() -> ApplicationBuilder {
         routing
             .health("/up")
             .api(api_routes)
-            .web(|route| {
-                route.get(
-                    laravel_wasi_topcoat::RUNTIME_SCRIPT_PATH,
-                    laravel_wasi_topcoat::runtime_script,
-                );
-                route.fallback(laravel_wasi_topcoat::fallback);
-            });
+            .web(laravel_wasi_topcoat::routes);
     })
 }

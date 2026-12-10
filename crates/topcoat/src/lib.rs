@@ -37,6 +37,13 @@ pub const RUNTIME_SCRIPT_FILE: &str = "topcoat-6769e191.js";
 /// Default content-hashed route path serving Topcoat's browser runtime ES module.
 pub const RUNTIME_SCRIPT_PATH: &str = "/_topcoat/assets/topcoat-6769e191.js";
 
+/// Wildcard route path for Topcoat `#[procedure]` `POST` endpoints.
+///
+/// Laravel `v0.3.0+` restricts `route.fallback(...)` to `GET` and `HEAD`, so Topcoat
+/// procedures must be mounted explicitly on `POST` (which [`routes`] and
+/// [`routes_with_auth`] do automatically).
+pub const PROCEDURE_ROUTE_PATH: &str = "/_topcoat/runtime/procedures/{*path}";
+
 /// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`) prefixed with a
 /// same-origin Laravel `X-XSRF-TOKEN` header forwarder for plain HTTP LAN origins.
 ///
@@ -122,6 +129,25 @@ pub fn install_once(build: impl FnOnce() -> Router) -> &'static TopcoatBridge {
 #[must_use]
 pub fn global() -> Option<&'static TopcoatBridge> {
     TOPCOAT.get()
+}
+
+/// Mounts Topcoat's runtime script, `#[procedure]` `POST` handler, and `GET`/`HEAD`
+/// page fallback onto a Laravel `.web()` router.
+pub fn routes(route: &mut laravel::routing::Router) {
+    route.get(RUNTIME_SCRIPT_PATH, runtime_script);
+    route.post(PROCEDURE_ROUTE_PATH, fallback);
+    route.fallback(fallback);
+}
+
+/// Mounts Topcoat's runtime script, authenticated `#[procedure]` `POST` handler, and
+/// authenticated `GET`/`HEAD` page fallback onto a Laravel `.web()` router.
+pub fn routes_with_auth<U>(route: &mut laravel::routing::Router)
+where
+    U: Authenticatable + Send + Sync + 'static,
+{
+    route.get(RUNTIME_SCRIPT_PATH, runtime_script);
+    route.post(PROCEDURE_ROUTE_PATH, fallback_with_auth::<U>);
+    route.fallback(fallback_with_auth::<U>);
 }
 
 /// Laravel `web` fallback handler for public/unauthenticated Topcoat applications.

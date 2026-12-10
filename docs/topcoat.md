@@ -41,15 +41,7 @@ pub fn configure() -> ApplicationBuilder {
         routing
             .health("/up")
             .api(api_routes) // stateless JSON/API endpoints (no session/cookie/CSRF overhead)
-            .web(|route| {
-                // Serve Topcoat's browser runtime ES module for #[shard] / #[procedure] interactivity
-                route.get(
-                    laravel_wasi_topcoat::RUNTIME_SCRIPT_PATH,
-                    laravel_wasi_topcoat::runtime_script,
-                );
-                // Pages, shards, and #[procedure] calls inherit Laravel's web middleware
-                route.fallback(laravel_wasi_topcoat::fallback);
-            });
+            .web(laravel_wasi_topcoat::routes);
     })
 }
 ```
@@ -72,12 +64,10 @@ The most common performance mistake when combining Laravel and Topcoat is puttin
 
 ## Bridging Laravel `Auth<U>` into Topcoat
 
-Use `fallback_with_auth::<User>` when Topcoat pages, shards, or procedures need the authenticated Laravel user:
+Use `routes_with_auth::<User>` when Topcoat pages, shards, or procedures need the authenticated Laravel user:
 
 ```rust
-routing.web(|route| {
-    route.fallback(laravel_wasi_topcoat::fallback_with_auth::<User>);
-});
+routing.web(laravel_wasi_topcoat::routes_with_auth::<User>);
 ```
 
 Inside any Topcoat `#[page]`, `#[layout]`, `#[shard]`, or `#[procedure]`:
