@@ -38,11 +38,10 @@ pub const RUNTIME_SCRIPT_FILE: &str = "topcoat-6769e191.js";
 pub const RUNTIME_SCRIPT_PATH: &str = "/_topcoat/assets/topcoat-6769e191.js";
 
 /// Wildcard route path for Topcoat `#[procedure]` `POST` endpoints.
-///
-/// Laravel `v0.3.0+` restricts `route.fallback(...)` to `GET` and `HEAD`, so Topcoat
-/// procedures must be mounted explicitly on `POST` (which [`routes`] and
-/// [`routes_with_auth`] do automatically).
 pub const PROCEDURE_ROUTE_PATH: &str = "/_topcoat/runtime/procedures/{*path}";
+
+/// Wildcard route path for Topcoat `#[shard]` `POST` endpoints.
+pub const SHARD_ROUTE_PATH: &str = "/_topcoat/runtime/shards/{*path}";
 
 /// Embedded Topcoat browser runtime ES module (from `topcoat-runtime`) prefixed with a
 /// same-origin Laravel `X-XSRF-TOKEN` header forwarder for plain HTTP LAN origins.
@@ -131,22 +130,33 @@ pub fn global() -> Option<&'static TopcoatBridge> {
     TOPCOAT.get()
 }
 
-/// Mounts Topcoat's runtime script, `#[procedure]` `POST` handler, and `GET`/`HEAD`
-/// page fallback onto a Laravel `.web()` router.
+/// Mounts Topcoat's runtime script, `POST` endpoints (procedures, shards, and page
+/// reruns/navigations), and `GET`/`HEAD` page fallback onto a Laravel `.web()` router.
+///
+/// Laravel `v0.3.0+` restricts `route.fallback(...)` to `GET` and `HEAD`, so `POST /`
+/// and `POST /{*path}` are mounted explicitly; more specific `POST` routes registered
+/// on the same router still take precedence.
 pub fn routes(route: &mut laravel::routing::Router) {
     route.get(RUNTIME_SCRIPT_PATH, runtime_script);
-    route.post(PROCEDURE_ROUTE_PATH, fallback);
+    route.get("/", fallback);
+    route.post("/", fallback);
+    route.get("/{*path}", fallback);
+    route.post("/{*path}", fallback);
     route.fallback(fallback);
 }
 
-/// Mounts Topcoat's runtime script, authenticated `#[procedure]` `POST` handler, and
-/// authenticated `GET`/`HEAD` page fallback onto a Laravel `.web()` router.
+/// Mounts Topcoat's runtime script, authenticated `POST` endpoints (procedures, shards,
+/// and page reruns/navigations), and authenticated `GET`/`HEAD` page fallback onto a
+/// Laravel `.web()` router.
 pub fn routes_with_auth<U>(route: &mut laravel::routing::Router)
 where
     U: Authenticatable + Send + Sync + 'static,
 {
     route.get(RUNTIME_SCRIPT_PATH, runtime_script);
-    route.post(PROCEDURE_ROUTE_PATH, fallback_with_auth::<U>);
+    route.get("/", fallback_with_auth::<U>);
+    route.post("/", fallback_with_auth::<U>);
+    route.get("/{*path}", fallback_with_auth::<U>);
+    route.post("/{*path}", fallback_with_auth::<U>);
     route.fallback(fallback_with_auth::<U>);
 }
 
@@ -325,8 +335,14 @@ mod tests {
     use http_body_util::BodyExt as _;
     use topcoat::asset::RouterBuilderAssetExt as _;
     use topcoat::router::{RouterBuilderDiscoverExt as _, module_router, page};
-    use topcoat::runtime::RuntimeLayer;
+    use topcoat::runtime::{RuntimeLayer, shard};
     use topcoat::view::{View, view};
+
+    #[shard]
+    async fn counter(cx: &Cx, label: String) -> topcoat::Result<impl View> {
+        let _ = cx;
+        Ok(view! { <span>(label)</span> })
+    }
 
     #[page]
     async fn home(cx: &Cx) -> topcoat::Result<impl View> {
@@ -336,7 +352,7 @@ mod tests {
                 <head>
                     <script type="module" src=(topcoat::runtime::SCRIPT)></script>
                 </head>
-                <body><main><h1>"Hello Topcoat"</h1></main></body>
+                <body><main><h1>"Hello Topcoat"</h1>counter(label: String::from("initial"))</main></body>
             </html>
         })
     }
@@ -445,5 +461,153 @@ content_type = "text/javascript; charset=utf-8"
             "stale runtime entries should have been replaced: {html}"
         );
         assert!(hosted_assets_with_runtime(DEFAULT_ASSET_BASE_URL, "bad = [").is_err());
+    }
+
+    #[tokio::test]
+    async fn routes_forwards_page_shard_and_procedure_posts_while_preserving_custom_post() {
+        install_once(|| {
+            module_router!()
+                .discover()
+                .assets(runtime_assets(DEFAULT_ASSET_BASE_URL))
+                .layer(RuntimeLayer::new())
+                .build()
+        });
+
+        let app = laravel::Application::configure()
+            .with_config(|config, _| {
+                config.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
+            })
+            .with_routing(|routing, _| {
+                routing.web(|route| {
+                    route.post("/custom", || async { "custom-ok" });
+                    routes(route);
+                });
+            })
+            .create();
+        let router = app.into_router();
+
+        // Discover the generated shard & procedure paths from GET /.
+        let get_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            get_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let shard_start = html
+            .find("::topcoat::shard::start(")
+            .expect("shard marker in rendered HTML");
+        let mut marker_parts = html[shard_start..].split('"');
+        let shard_path = marker_parts.nth(1).expect("shard path").to_owned();
+        let shard_identity = marker_parts.nth(1).expect("shard identity").to_owned();
+        assert!(shard_path.starts_with("/_topcoat/runtime/shards/"));
+
+        // Runtime script GET still hits the dedicated handler (not the wildcard).
+        let script_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(RUNTIME_SCRIPT_PATH)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(script_res.status(), StatusCode::OK);
+
+        // Unknown GET path reaches Topcoat (404, not 405 from a POST-only wildcard).
+        let missing_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/does-not-exist")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+
+        // Shard POST reaches Topcoat and re-renders the shard with the new argument.
+        let shard_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&shard_path)
+                    .header("content-type", "application/json")
+                    .header("accept", "text/html")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(topcoat::router::request::IDENTITY_HEADER, &shard_identity)
+                    .body(axum::body::Body::from(
+                        r#"{"args":["updated"],"signals":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let shard_status = shard_res.status();
+        let shard_body = String::from_utf8(
+            shard_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(shard_status, StatusCode::OK, "body={shard_body}");
+        assert!(shard_body.contains("<span>updated</span>"), "{shard_body}");
+
+        // Page rerun POST / reaches Topcoat and re-renders the page.
+        let page_post_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("x-topcoat-runtime", "true")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page_post_res.status(), StatusCode::OK);
+
+        // Explicit static POST route still takes precedence over POST /{*path}.
+        let custom_res = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/custom")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_res.status(), StatusCode::OK);
+        let custom_body = custom_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&custom_body[..], b"custom-ok");
     }
 }
