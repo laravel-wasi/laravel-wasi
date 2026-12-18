@@ -9,11 +9,13 @@
 refresh_database::postgres_cache_and_its_locks_work_inside_an_application_transaction
 refresh_database::postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_queries
 refresh_database::postgres_pinned_connection_reports_stale_plan_instead_of_aborted_transaction
+refresh_database::postgres_pinned_connection_rolls_back_a_dropped_transaction
 seeders::postgres_seed_once_seeds_databases_named_after_the_seeder
 seeders::postgres_seed_once_shortens_long_seeder_names
 
 # A schema dump runs `pg_dump` and `psql`, and a WebAssembly guest can't start a process.
 schema_dump::postgres_dumps_and_loads_a_schema
+schema_dump::postgres_dumps_log_in_with_the_provided_password
 
 # This catches a panic to assert on it. A panic aborts a WebAssembly guest instead of unwinding.
 testing_database::postgres_assertions_compare_each_kind_of_value
