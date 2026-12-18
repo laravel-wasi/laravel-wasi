@@ -272,9 +272,15 @@ pub extern "C" fn laravel_mailbox_handle() -> u32 {
 
     // Fast path: poll the router future synchronously with Waker::noop() first to avoid
     // entering Tokio's block_on for synchronous handlers (Inertia, JSON, static).
+    // Enter the runtime context so `tokio::time::timeout` (e.g. body-read deadlines)
+    // has a timer driver when polled synchronously, then drop the guard before `block_on`.
     let mut fut = router.clone().oneshot(req);
     let mut cx = Context::from_waker(Waker::noop());
-    let response = match Pin::new(&mut fut).poll(&mut cx) {
+    let fast = {
+        let _guard = runtime().enter();
+        Pin::new(&mut fut).poll(&mut cx)
+    };
+    let response = match fast {
         Poll::Ready(Ok(resp)) => resp,
         Poll::Ready(Err(never)) => match never {},
         Poll::Pending => runtime()

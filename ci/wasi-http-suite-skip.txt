@@ -5,6 +5,7 @@
 # One exact test name per line.
 
 # These catch a panic to assert on it. A panic aborts a WebAssembly guest instead of unwinding.
+authentication::failing_and_panicking_listeners_are_reported_without_failing_the_login_or_logout
 authentication::responses_assert_who_the_session_logged_in
 authentication::verification_pages_and_the_derive_need_each_other_to_serve_requests
 head::head_assertions_read_only_the_head_of_an_html_document

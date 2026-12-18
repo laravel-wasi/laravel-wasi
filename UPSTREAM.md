@@ -27,25 +27,27 @@ the new `framework` commit here. A pull request here must point at a commit that
 
 ## Moving to a new upstream release
 
-1. In `framework/`: `git fetch upstream --tags`, then `git rebase --onto <new tag> <old tag> wasi`. Conflicts can only
-   be in the door files.
-2. Drop any carried fix the release already contains, update `DOORS.md`, and push `wasi`.
-3. Here: `git add framework`, open a pull request. CI runs upstream's native suite and the WASI and Workers checks
-   against the new commit; a failure there is the list of doors to repair.
+1. In `framework/`: `git fetch upstream --tags`, create a staging branch from `wasi`, and run `git merge --no-ff <new tag>`.
+   Conflicts can only be in the door files.
+2. Drop any carried fix the release already contains, update `DOORS.md`, validate locally across all targets and runtimes,
+   and fast-forward `wasi` (no force-push).
+3. Here: `git add framework`, refresh affected `Cargo.lock` files, and open a pull request. CI runs upstream's native suite
+   and the WASI and Workers checks against the new commit; a failure there is the list of doors to repair.
 
 ## G4 Sync Rehearsal Record
 
 Use `scripts/rehearse-upstream-sync.py` to verify that every change on `wasi` is listed in `framework/DOORS.md` and to dry-run merging a new upstream tag in a detached worktree:
 
 ```sh
-# Audit DOORS.md against the merged v0.3.0 commit (works immediately after --recurse-submodules):
+# Audit DOORS.md against the merged v0.4.0 commit (works immediately after --recurse-submodules):
 python3 scripts/rehearse-upstream-sync.py
 
 # Dry-run merging a newer upstream release tag:
 git -C framework fetch https://github.com/laravel/rust-framework.git --tags
-python3 scripts/rehearse-upstream-sync.py --base v0.3.0 --target <next-tag>
+python3 scripts/rehearse-upstream-sync.py --base v0.4.0 --target <next-tag>
 ```
 
 - **G4 merge (`v0.1.5` → `v0.1.6`, `7e1ad76a`):** completed with **1 conflict**, solely in `Cargo.toml` (`[workspace.dependencies]` version bump `=0.1.5` → `=0.1.6`, the first door in `DOORS.md`). Native, `wasm32-wasip2`, and `wasm32-unknown-unknown` builds all passed without any door repairs.
 - **Previous merge (`v0.1.6` → `v0.2.0`, `9d3d535f`):** completed with **1 conflict**, solely in `Cargo.toml` (`[workspace.dependencies]` version bump `=0.1.6` → `=0.2.0`). Updated `starter/src/app.rs` and `tests/wasi-app/src/main.rs` for the `v0.2.0` module-level `laravel::db::migrations!(fn migrations = ...)` macro syntax.
-- **Latest merge (`v0.2.0` → `v0.3.0`, `e67594d1`):** ported `database-wasi` onto upstream's new internal driver layer (`crates/database/src/db/driver/wasi.rs`, replacing `sqlx`/`Any*`/`Backend`), updated `starter/`, `tests/wasi-app/`, and `cli/src/make.rs` migrations from `AnyTransaction` to `Transaction`, and updated CSRF checks/docs from `419` to `403`.
+- **Previous merge (`v0.2.0` → `v0.3.0`, `e67594d1`):** ported `database-wasi` onto upstream's new internal driver layer (`crates/database/src/db/driver/wasi.rs`, replacing `sqlx`/`Any*`/`Backend`), updated `starter/`, `tests/wasi-app/`, and `cli/src/make.rs` migrations from `AnyTransaction` to `Transaction`, and updated CSRF checks/docs from `419` to `403`.
+- **Latest merge (`v0.3.0` → `v0.4.0`, `4271251a`):** merged upstream `v0.4.0` via `--no-ff` merge commit (`0e6549bc`), kept `aws-lc-rs` + `prefer-post-quantum` natively while using `ring` on `wasm32-wasip2` (avoiding an `aws-lc-sys` release-build ECDHE trap), routed `within_body_timeout` and database pool clocks through `laravel_rt`, added `Disk::path` parity and fail-closed `WasiConn::transaction_active`, and updated `UPSTREAM.md`/`DOORS.md` to the merge-commit workflow.
