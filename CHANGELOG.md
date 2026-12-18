@@ -4,6 +4,21 @@ All notable changes to `laravel-wasi` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Highlights
+
+- **Version aligned with upstream `laravel-rust` `v0.4.0`**: Upgraded the `framework/` submodule to upstream `laravel/rust-framework` `v0.4.0` (`--no-ff` merge commit on `laravel-wasi/rust-framework`'s `wasi` branch) across native Tokio, WASI Preview 2 (`wasm32-wasip2`), WASI Preview 3 (`wasi:http/handler@0.3`), WASI Preview 1 / Wasmer WCGI (`wasm32-wasip1`), and Cloudflare Workers (`wasm32-unknown-unknown`).
+- **Target-split TLS crypto providers**: Native builds adopt upstream `aws-lc-rs` with `prefer-post-quantum`, `wasm32-wasip2` uses `ring` (avoiding an `aws-lc-sys` out-of-bounds memory trap during classical ECDHE in WASI release builds), and Cloudflare Workers remains TLS-free.
+- **WASI & Workers runtime parity for `v0.4.0`**:
+  - Routed `v0.4.0`'s HTTP body-read deadline (`within_body_timeout`) and database pool clocks/deadlines through `laravel_rt` so Workers does not trap on `tokio::time`.
+  - Added `WasiConn::transaction_active()` backed by `SqlTransport::is_autocommit()` (failing closed when a transport cannot prove an open backend transaction) and `Disk::path` parity on WebAssembly.
+  - Updated `laravel-wasi` mailbox fast paths (`benchmarks/{compare,topcoat}/mailbox`) to enter Tokio's runtime context around the synchronous `Waker::noop()` poll so `within_body_timeout` has a timer driver.
+
+### Upgrade Notes
+
+- **Remember-me cookies**: Upstream `laravel-rust` `v0.4.0` updated remember-me cookie handling; existing pre-`0.4.0` remember-me cookies will require users to sign in again once their active sessions expire.
+
 ## [0.3.0] - 2026-12-10
 
 ### Highlights
