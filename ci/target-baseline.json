@@ -66,6 +66,11 @@
       "wasm32-wasip2": "pass",
       "wasm32-unknown-unknown": "pass"
     },
+    "laravel-rust-ai": {
+      "native": "pass",
+      "wasm32-wasip2": "pass",
+      "wasm32-unknown-unknown": "pass"
+    },
     "laravel-rust-console": {
       "native": "pass",
       "wasm32-wasip2": "pass",

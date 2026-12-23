@@ -16,8 +16,21 @@
 | Queues | In-process worker / DB / Redis | DB queue + host `[queue]` poller or signed `/__laravel/queue/work` | DB queue + signed `/__laravel/queue/work` | DB queue + Workers Queue consumer / Cron / signed `/__laravel/queue/work` |
 | Scheduler | In-process cron loop | Host `[schedule]` trigger or signed `/__laravel/schedule/run` | External cron → signed `/__laravel/schedule/run` | Workers `scheduled` Cron Trigger → `/__laravel/schedule/run` |
 | Outbound HTTP | Unrestricted | Manifest `outbound_hosts` allow-list | `allowed_outbound_hosts` in `spin.toml` | `fetch()` API |
+| Translations | `lang/` directory | Compiled in with `embed!` | Compiled in with `embed!` | Compiled in with `embed!` |
 
 ## Per-target limits and caveats
+
+### All WebAssembly targets
+
+- **Translations are compiled in:** an application is packaged without its `lang/` directory, and nothing reports that it is missing: text just stays untranslated. Register the files where the application is configured:
+
+  ```rust
+  .with_services(|app| {
+      app.translations(laravel::embed!("lang"));
+  })
+  ```
+
+  Laravel treats compiled-in languages as a package's, so `request.preferred_locale()` never picks one from `Accept-Language`. Choose the language yourself with `lang::set_locale`.
 
 ### `laravel-wasi-server` (High-throughput Wasmtime server)
 
