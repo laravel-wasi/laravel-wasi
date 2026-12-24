@@ -493,6 +493,14 @@ fn make_generators_create_expected_files() {
         let refused = make::run(command, &[name.into(), "--path".into(), path_str.clone()]);
         assert!(refused.is_err(), "{command} {name}");
     }
+    // A policy's file is named after more than that.
+    make::run(
+        "make:policy",
+        &["Self".into(), "--path".into(), path_str.clone()],
+    )
+    .unwrap();
+    let policy = fs::read_to_string(dir.join("src/policies/self_policy.rs")).unwrap();
+    assert!(policy.contains("pub struct SelfPolicy"), "{policy}");
 
     // Refuses to overwrite without --force.
     assert!(

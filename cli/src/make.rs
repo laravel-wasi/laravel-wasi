@@ -141,7 +141,7 @@ fn make_model(
     with_policy: bool,
     force: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let type_name = to_pascal_case(raw_name)?;
+    let type_name = module_type_name(raw_name)?;
     let module_name = to_snake_case(&type_name);
     let mut out = Vec::new();
 
@@ -203,7 +203,7 @@ fn make_handler(
     resource: bool,
     force: bool,
 ) -> Result<PathBuf, String> {
-    let pascal = to_pascal_case(raw_name)?;
+    let pascal = module_type_name(raw_name)?;
     let module_name = to_snake_case(&pascal);
     let content = if resource {
         format!(
@@ -288,7 +288,7 @@ fn make_migration(
 }
 
 fn make_job(root: &Path, raw_name: &str, force: bool) -> Result<PathBuf, String> {
-    let type_name = to_pascal_case(raw_name)?;
+    let type_name = module_type_name(raw_name)?;
     if type_name == "Queueable" {
         return Err("`Queueable` is what a job derives, so it can't be a job's name".into());
     }
@@ -337,7 +337,7 @@ fn make_policy(
     }
     let module_name = to_snake_case(&type_name);
     let model = match model_name {
-        Some(name) => Some(to_pascal_case(name)?),
+        Some(name) => Some(module_type_name(name)?),
         None => type_name
             .strip_suffix("Policy")
             .filter(|name| {
@@ -499,13 +499,19 @@ fn to_pascal_case(input: &str) -> Result<String, String> {
     if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return Err(format!("`{input}` is not a valid Rust identifier"));
     }
+    Ok(out)
+}
+
+/// The name of a type whose module is named after it.
+fn module_type_name(raw_name: &str) -> Result<String, String> {
+    let name = to_pascal_case(raw_name)?;
     // Other keywords can name a module as `r#match`, which these can't.
-    if ["Crate", "Self", "Super"].contains(&out.as_str()) {
+    if ["Crate", "Self", "Super"].contains(&name.as_str()) {
         return Err(format!(
-            "`{input}` is a Rust keyword that can't name a module"
+            "`{raw_name}` is a Rust keyword that can't name a module"
         ));
     }
-    Ok(out)
+    Ok(name)
 }
 
 /// The name of a generated function, which is also its file's.
