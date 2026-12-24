@@ -87,7 +87,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{k}={v:?}");
         }
         if spec.dir != plan.project_dir {
-            println!("cd {}", spec.dir.display());
+            println!("cd {:?}", spec.dir);
         }
         println!("{} {}", spec.program, spec.args.join(" "));
         return Ok(());
