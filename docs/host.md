@@ -225,10 +225,10 @@ tick_interval_secs = 60
 - **Queue polling** sends signed `POST /__laravel/queue/work` ticks directly to the component,
   draining immediately when `remaining_hint` is `true` and jobs were processed, and sleeping
   `poll_interval_ms` when idle.
-- `max_time_ms` limits how long a tick runs jobs: one still running at its end is stopped. The tick's
-  first job then counts as timed out, and a later one goes back to the queue. Set it above the time
-  your longest job takes, but well below `limits.request_timeout_ms`: a job that fails for good then
-  runs its `failed` hook, for up to as long again.
+- `max_time_ms` limits how long a tick runs jobs. A job still running at its end is stopped: if it's
+  the first job the tick ran, it counts as timed out, and otherwise it goes back to the queue for the
+  next tick. Set it above the time your longest job takes, but well below `limits.request_timeout_ms`:
+  a job that fails for good then runs its `failed` hook, for up to as long again.
 - **Schedule ticks** send signed `POST /__laravel/schedule/run` ticks every `tick_interval_secs`
   (with missed ticks skipped).
 - Both sign with `LARAVEL_WASI_INTERNAL_KEY` (or a key derived from `APP_KEY`), the same as

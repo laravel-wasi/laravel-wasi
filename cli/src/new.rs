@@ -175,7 +175,7 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
     let (mut files, compiled) = match opts.frontend {
         Frontend::Topcoat => (
             topcoat_files(&bin_name, &app_key, &crates),
-            &["src", "database"][..],
+            &["src", "database", "public/_topcoat"][..],
         ),
         inertia_frontend => (
             inertia_files(&bin_name, &app_key, &crates, inertia_frontend),

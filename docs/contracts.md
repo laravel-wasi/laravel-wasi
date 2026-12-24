@@ -78,7 +78,7 @@ Runs one bounded queue worker tick and returns before the platform's request tim
   }
   ```
   All fields are optional and fall back to app defaults (`max_jobs = 10`, `max_time_ms = 20000`).
-  `max_time_ms` limits how long the tick runs jobs: one still running at its end is stopped. The tick's first job then counts as timed out, and a later one goes back to the queue. Allow more than the longest job takes, but stay well below the platform's request timeout: a job that fails for good then runs its `failed` hook, for up to as long again.
+  `max_time_ms` limits how long the tick runs jobs. A job still running at its end is stopped: if it's the first job the tick ran, it counts as timed out, and otherwise it goes back to the queue for the next tick. Allow more than the longest job takes, but stay well below the platform's request timeout: a job that fails for good then runs its `failed` hook, for up to as long again.
 - **Response (`200 OK`, `application/json`):**
   ```json
   {

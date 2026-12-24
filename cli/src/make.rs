@@ -372,8 +372,7 @@ fn make_policy(
     if let Some(model) = model.filter(|name| name != USER && !models_export(root, name)) {
         eprintln!(
             "note: the policy imports `crate::models::{model}`, so it doesn't compile until \
-             src/models/mod.rs exports that model, as in `pub use {}::{model};`",
-            to_snake_case(&model)
+             src/models/mod.rs exports that model"
         );
     }
     Ok(path)
