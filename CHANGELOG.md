@@ -4,6 +4,24 @@ All notable changes to `laravel-wasi` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-24
+
+### Highlights
+
+- **Version aligned with upstream `laravel-rust` `v0.5.0`**: Upgraded the `framework/` submodule to upstream `laravel/rust-framework` `v0.5.0` across native Tokio, WASI Preview 2 (`wasm32-wasip2`), WASI Preview 3 (`wasi:http/handler@0.3`), WASI Preview 1 / Wasmer WCGI (`wasm32-wasip1`), and Cloudflare Workers (`wasm32-unknown-unknown`).
+- **AI SDK on WebAssembly**: Upstream's new `ai` feature also builds for WASI and Workers. Its test suite passes on WASI, except two tests that need a temporary directory. On Workers it compiles but hasn't been run yet.
+- **Translations**: Applications can now be shown in other languages, with each language's own plural rules. On WebAssembly, translations have to be compiled in with `embed!`, and nothing reports it when they're missing: see [All WebAssembly targets](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/targets.md#all-webassembly-targets).
+- **Default disk on WebAssembly**: `storage::put`, `storage::get`, and the other module functions that use the default disk now exist on WASI and Workers too.
+
+### Upgrade Notes
+
+Applications created with `laravel-wasi new` get this version on their next `cargo update`. The framework's [upgrade guide](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/upgrade.md#v0-5-0) shows what to change.
+
+- **Job dispatch results**: `queue::dispatch` returns `Option<JobId>`, `queue::bulk` returns `Vec<Option<JobId>>`, and `queue::chain` returns `Option<ChainDispatched>`. `None` means a unique job was skipped because another dispatch held its lock.
+- **Lost database connections**: `retry_on_lost_connection()` is gone. Reads and writes are now retried once on a new connection, except cursors and queries inside transactions. If the database had already committed a write, the retry can apply it twice, so protect writes that must not repeat with a unique index.
+- **`config::app::App`**: It has two new fields, `locale` and `fallback_locale`. A struct literal that lists every field no longer compiles without them.
+- **IPv6 rate limits**: Guest limits and login throttling now count all addresses in an IPv6 `/64` network together. IPv4 limits still apply per address.
+
 ## [0.4.0] - 2026-12-18
 
 ### Highlights
