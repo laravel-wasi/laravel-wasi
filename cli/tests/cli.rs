@@ -581,13 +581,17 @@ fn build_plan_builds_correct_command_specs() {
     // on those that are the application's.
     let worker_manifest = project.join("workers/Cargo.toml");
     let mut worker = fs::read_to_string(&worker_manifest).unwrap();
-    worker.push_str("\n[features]\nown = []\n");
+    worker.push_str("\n[features]\nown = []\nshared = []\n");
     fs::write(&worker_manifest, worker).unwrap();
-    let features = Some("extra,own".to_owned());
+    let application_manifest = project.join("Cargo.toml");
+    let mut application = fs::read_to_string(&application_manifest).unwrap();
+    application.push_str("\n[features]\nextra = []\nshared = []\n");
+    fs::write(&application_manifest, application).unwrap();
+    let features = Some("extra,own,shared".to_owned());
     for (target, passed) in [
-        (TargetKind::Wasi, "extra,own"),
-        (TargetKind::Workers, "app/extra,own"),
-        (TargetKind::Native, "extra,own"),
+        (TargetKind::Wasi, "extra,own,shared"),
+        (TargetKind::Workers, "app/extra,own,shared,app/shared"),
+        (TargetKind::Native, "extra,own,shared"),
     ] {
         let plan =
             build::resolve_plan(Some(&manifest), Some(target), None, features.clone()).unwrap();

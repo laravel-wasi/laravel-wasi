@@ -136,7 +136,7 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
 fn has_authenticatable_user(root: &Path) -> bool {
     let file = format!("{}.rs", to_snake_case(USER));
     fs::read_to_string(root.join("src/models").join(file))
-        .is_ok_and(|model| model.contains("Authenticatable"))
+        .is_ok_and(|model| code(&model).any(|line| line.contains("Authenticatable")))
         && models_export(root, USER)
 }
 
@@ -387,15 +387,19 @@ fn models_export(root: &Path, name: &str) -> bool {
 
 /// Whether the source of a module seems to define or export `name`.
 fn exports(module: &str, name: &str) -> bool {
-    module
+    code(module).any(|line| {
+        line.contains("::*")
+            || line
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == name)
+    })
+}
+
+/// The lines of `source` without their `//` comments.
+fn code(source: &str) -> impl Iterator<Item = &str> {
+    source
         .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .any(|line| {
-            line.contains("::*")
-                || line
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|word| word == name)
-        })
+        .map(|line| line.split("//").next().unwrap_or_default())
 }
 
 /// A policy struct and the abilities of the usual actions, on `model` when it is for one. They deny
@@ -664,6 +668,7 @@ mod tests {
             ("pub struct Post;", true),
             ("pub mod post;", false),
             ("pub mod post;\npub use post::PostPolicy;", false),
+            ("pub mod post; // Post comes later", false),
             ("// Add models here, e.g. `make:model Post`.", false),
             ("", false),
         ] {

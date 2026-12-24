@@ -250,32 +250,38 @@ fn is_worker(dir: &Path) -> bool {
 }
 
 /// `features` as the `workers/` crate takes them. One it doesn't have is the application's, which it
-/// depends on.
+/// depends on, and one that both have goes to both.
 fn worker_features(workers: &Path, features: &str) -> String {
     let manifest = read_cargo_manifest(workers).unwrap_or_default();
-    let table = |key: &str| manifest.get(key).and_then(toml::Value::as_table);
-    let application = table("dependencies").and_then(|dependencies| {
-        dependencies.iter().find_map(|(name, dependency)| {
-            let path = dependency.get("path")?.as_str()?;
-            (path.trim_end_matches('/') == "..").then_some(name)
-        })
-    });
+    let application = manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .and_then(|dependencies| {
+            dependencies.iter().find_map(|(name, dependency)| {
+                let path = dependency.get("path")?.as_str()?;
+                (path.trim_end_matches('/') == "..").then_some(name)
+            })
+        });
     let Some(application) = application else {
         return features.to_owned();
     };
-    let own = table("features");
-    features
-        .split([',', ' '])
-        .filter(|feature| !feature.is_empty())
-        .map(|feature| {
-            if feature.contains('/') || own.is_some_and(|own| own.contains_key(feature)) {
-                feature.to_owned()
-            } else {
-                format!("{application}/{feature}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    let project = read_cargo_manifest(&workers.join("..")).unwrap_or_default();
+    let has = |manifest: &toml::Table, feature: &str| {
+        manifest
+            .get("features")
+            .is_some_and(|features| features.get(feature).is_some())
+    };
+    let mut passed = Vec::new();
+    for feature in features.split([',', ' ']).filter(|name| !name.is_empty()) {
+        let own = feature.contains('/') || has(&manifest, feature);
+        if own {
+            passed.push(feature.to_owned());
+        }
+        if !own || has(&project, feature) {
+            passed.push(format!("{application}/{feature}"));
+        }
+    }
+    passed.join(",")
 }
 
 /// A resolved external build command, the directory it runs in, and its environment overrides.

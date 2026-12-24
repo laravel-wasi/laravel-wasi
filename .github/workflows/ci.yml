@@ -553,6 +553,15 @@ jobs:
           WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
         run: ./scripts/smoke-new-app.sh
 
+      # The applications above use this checkout's crates. One made without `--framework-path` gets them
+      # from the default branch, which has this commit only once it's pushed there.
+      - name: An application with the default branch's crates
+        if: github.event_name == 'push'
+        run: |
+          cargo run -p laravel-wasi-cli -- new from-main --frontend topcoat --path "$RUNNER_TEMP"
+          cargo check --manifest-path "$RUNNER_TEMP/from-main/Cargo.toml"
+          cargo check --manifest-path "$RUNNER_TEMP/from-main/workers/Cargo.toml" --target wasm32-unknown-unknown
+
   wasip3-smoke:
     name: WASI Preview 3 Smoke (laravel-wasi-host)
     needs: preflight
