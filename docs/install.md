@@ -49,6 +49,8 @@ cargo run -p laravel-wasi-cli -- new my-app
 cd my-app
 ```
 
+The project takes the framework and `laravel-wasi`'s other crates from this repository's default branch. Its `Cargo.lock` files keep the commit of the first build until you run `cargo update`, in the project and in its `workers/` directory. To build on a local checkout instead, pass its `framework/` directory as `--framework-path`.
+
 Start the development server with automatic watch/rebuild:
 
 ```sh

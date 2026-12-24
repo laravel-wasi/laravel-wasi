@@ -179,6 +179,17 @@ fn new_projects_take_every_crate_from_one_place() {
     let repository = "https://github.com/laravel-wasi/laravel-wasi";
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
 
+    // Another checkout of the framework, next to the one that a checkout of this repository builds on.
+    let around = parent.join("checkout");
+    for name in ["platform", "topcoat"] {
+        let dir = around.join("crates").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), "").unwrap();
+    }
+    for name in ["framework", "fork"] {
+        fs::create_dir_all(around.join(name)).unwrap();
+    }
+
     for frontend in [new::Frontend::InertiaReact, new::Frontend::Topcoat] {
         let project = scaffold(&format!("remote-{frontend}"), frontend, None);
         assert_eq!(
@@ -197,23 +208,37 @@ fn new_projects_take_every_crate_from_one_place() {
         }
 
         // A checkout of the framework alone replaces the one this repository's crates come with.
+        for (name, framework) in [("alone", "../framework"), ("beside", "../checkout/fork")] {
+            let project = scaffold(
+                &format!("{name}-{frontend}"),
+                frontend,
+                Some(PathBuf::from(framework)),
+            );
+            assert_eq!(
+                sources(&project),
+                BTreeSet::from([
+                    "..".to_owned(),
+                    repository.to_owned(),
+                    framework.to_owned(),
+                    format!("../{framework}"),
+                    format!("../{framework}/crates/workers"),
+                ])
+            );
+            let worker: toml::Table = fs::read_to_string(project.join("workers/Cargo.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                worker["patch"][repository]["sqlx-wasi"]["path"].as_str(),
+                Some(format!("../{framework}/crates/sqlx-wasi").as_str())
+            );
+        }
         let project = scaffold(
-            &format!("alone-{frontend}"),
+            &format!("submodule-{frontend}"),
             frontend,
-            Some(PathBuf::from("../framework")),
+            Some(PathBuf::from("../checkout/framework")),
         );
-        let worker: toml::Table = fs::read_to_string(project.join("workers/Cargo.toml"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            worker["dependencies"]["laravel"]["path"].as_str(),
-            Some("../../framework")
-        );
-        assert_eq!(
-            worker["patch"][repository]["sqlx-wasi"]["path"].as_str(),
-            Some("../../framework/crates/sqlx-wasi")
-        );
+        assert!(!sources(&project).contains(repository));
     }
 
     let _ = fs::remove_dir_all(&parent);
@@ -581,6 +606,15 @@ fn build_plan_builds_correct_command_specs() {
     assert!(refused.contains("`--features`"), "{refused}");
     custom.features = None;
     assert_eq!(build::build_command_spec(&custom).unwrap().program, "sh");
+
+    // It runs in the project, so it may leave a Worker there.
+    let mut custom =
+        build::resolve_plan(Some(&manifest), Some(TargetKind::Workers), None, None).unwrap();
+    custom.custom_command = Some("mkdir build && touch build/index.js".into());
+    assert_eq!(
+        build::execute(&custom).unwrap(),
+        Some(project.join("build/index.js"))
+    );
 
     // Neither a `workers/` crate of another kind nor the application of a project made before `new`
     // added that crate is one a Worker is built from.

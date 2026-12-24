@@ -426,7 +426,13 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         ));
     }
 
-    Ok(plan.expected_artifact.clone().filter(|path| path.is_file()))
+    // A `build.command` runs in the project, not in `workers/`, and may leave the Worker in either.
+    let in_project = (plan.target == TargetKind::Workers && plan.custom_command.is_some())
+        .then(|| plan.project_dir.join("build/index.js"));
+    Ok(in_project
+        .into_iter()
+        .chain(plan.expected_artifact.clone())
+        .find(|path| path.is_file()))
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {

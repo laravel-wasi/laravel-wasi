@@ -367,7 +367,33 @@ fn make_policy(
     );
     let path = root.join("src/policies").join(format!("{module_name}.rs"));
     write_file(&path, &content, force)?;
+
+    if let Some(model) = model.filter(|name| name != USER) {
+        let models = fs::read_to_string(root.join("src/models/mod.rs"))
+            .or_else(|_| fs::read_to_string(root.join("src/models.rs")))
+            .unwrap_or_default();
+        if !exports(&models, &model) {
+            eprintln!(
+                "note: the policy imports `crate::models::{model}`, so it doesn't compile until \
+                 src/models/mod.rs exports that model, as in `pub use {}::{model};`",
+                to_snake_case(&model)
+            );
+        }
+    }
     Ok(path)
+}
+
+/// Whether the source of a module seems to define or export `name`.
+fn exports(module: &str, name: &str) -> bool {
+    module
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .any(|line| {
+            line.contains("::*")
+                || line
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == name)
+        })
 }
 
 /// A policy struct and the abilities of the usual actions, on `model` when it is for one. They deny
@@ -599,7 +625,8 @@ fn migration_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        model_table_name, to_pascal_case, to_snake_case, validate_signature, validate_table_name,
+        exports, model_table_name, to_pascal_case, to_snake_case, validate_signature,
+        validate_table_name,
     };
 
     #[test]
@@ -623,6 +650,22 @@ mod tests {
             "two words",
         ] {
             assert!(validate_signature(signature).is_err(), "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_models_export_is_told_from_its_module() {
+        for (module, exported) in [
+            ("pub mod post;\npub use post::Post;", true),
+            ("pub mod post;\npub use post::{Post, PostPolicy};", true),
+            ("mod post;\npub use post::*;", true),
+            ("pub struct Post;", true),
+            ("pub mod post;", false),
+            ("pub mod post;\npub use post::PostPolicy;", false),
+            ("// Add models here, e.g. `make:model Post`.", false),
+            ("", false),
+        ] {
+            assert_eq!(exports(module, "Post"), exported, "{module}");
         }
     }
 

@@ -226,15 +226,22 @@ struct Crates {
 impl Crates {
     /// `project` is the project's directory, which a relative `framework` starts from.
     fn new(project: &Path, framework: Option<&Path>) -> Self {
+        // Its crates build on its submodule, so another framework next to them doesn't count.
+        let is_submodule_of = |around: &Path| {
+            let submodule = project.join(around).join("framework").canonicalize();
+            let given = framework.map(|framework| project.join(framework).canonicalize());
+            matches!((submodule, given), (Ok(submodule), Some(Ok(given))) if submodule == given)
+        };
         Self {
             framework: framework.map(Path::to_path_buf),
             laravel_wasi: framework
                 .and_then(Path::parent)
                 .filter(|around| {
-                    project
-                        .join(around)
-                        .join("crates/platform/Cargo.toml")
-                        .is_file()
+                    let crates = project.join(around).join("crates");
+                    is_submodule_of(around)
+                        && ["platform", "topcoat"]
+                            .iter()
+                            .all(|name| crates.join(name).join("Cargo.toml").is_file())
                 })
                 .map(Path::to_path_buf),
         }
