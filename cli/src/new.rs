@@ -170,7 +170,11 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
     let app_key = generate_app_key()?;
     let bin_name = opts.name.clone();
     fs::create_dir_all(&dir).map_err(|e| format!("couldn't create `{}`: {e}", dir.display()))?;
-    let crates = Crates::new(&dir, opts.framework_path.as_deref());
+    let needed = match opts.frontend {
+        Frontend::Topcoat => &["platform", "topcoat"][..],
+        _ => &["platform"][..],
+    };
+    let crates = Crates::new(&dir, opts.framework_path.as_deref(), needed);
 
     let (mut files, compiled) = match opts.frontend {
         Frontend::Topcoat => (
@@ -224,8 +228,9 @@ struct Crates {
 }
 
 impl Crates {
-    /// `project` is the project's directory, which a relative `framework` starts from.
-    fn new(project: &Path, framework: Option<&Path>) -> Self {
+    /// `project` is the project's directory, which a relative `framework` starts from, and `needed`
+    /// are the crates of `laravel-wasi` that it depends on.
+    fn new(project: &Path, framework: Option<&Path>, needed: &[&str]) -> Self {
         // Its crates build on its submodule, so another framework next to them doesn't count.
         let is_submodule_of = |around: &Path| {
             let submodule = project.join(around).join("framework").canonicalize();
@@ -239,7 +244,7 @@ impl Crates {
                 .filter(|around| {
                     let crates = project.join(around).join("crates");
                     is_submodule_of(around)
-                        && ["platform", "topcoat"]
+                        && needed
                             .iter()
                             .all(|name| crates.join(name).join("Cargo.toml").is_file())
                 })

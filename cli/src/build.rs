@@ -84,10 +84,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if dry_run {
         let spec = build_command_spec(&plan)?;
         for (k, v) in &spec.env {
-            println!("{k}={v:?}");
+            println!("{k}={}", shell_quoted(v));
         }
         if spec.dir != plan.project_dir {
-            println!("cd {:?}", spec.dir);
+            println!("cd {}", shell_quoted(&spec.dir.display().to_string()));
         }
         println!("{} {}", spec.program, spec.args.join(" "));
         return Ok(());
@@ -103,6 +103,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("Build succeeded ({:?}).", plan.target);
     }
     Ok(())
+}
+
+/// `text` as a shell reads it back.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Resolves a [`BuildPlan`] from `laravel.toml` (when present) and CLI overrides.

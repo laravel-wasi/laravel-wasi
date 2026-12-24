@@ -387,8 +387,9 @@ fn models_export(root: &Path, name: &str) -> bool {
 
 /// Whether the source of a module seems to define or export `name`.
 fn exports(module: &str, name: &str) -> bool {
+    let glob = format!("{}::*", to_snake_case(name));
     code(module).any(|line| {
-        line.contains("::*")
+        line.contains(&glob)
             || line
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|word| word == name)
@@ -665,6 +666,7 @@ mod tests {
             ("pub mod post;\npub use post::Post;", true),
             ("pub mod post;\npub use post::{Post, PostPolicy};", true),
             ("mod post;\npub use post::*;", true),
+            ("pub mod post;\npub use crate::legacy::*;", false),
             ("pub struct Post;", true),
             ("pub mod post;", false),
             ("pub mod post;\npub use post::PostPolicy;", false),
