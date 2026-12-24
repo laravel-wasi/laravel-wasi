@@ -76,6 +76,8 @@ impl FromStr for Frontend {
 pub struct NewOptions {
     pub name: String,
     pub parent_dir: PathBuf,
+    /// A checkout of the framework to build on. A relative path starts from the project's directory,
+    /// while the one given to `--framework-path` starts from the current directory.
     pub framework_path: Option<PathBuf>,
     pub frontend: Frontend,
     pub force: bool,
@@ -171,10 +173,13 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
     let crates = Crates::new(&dir, opts.framework_path.as_deref());
 
     let (mut files, compiled) = match opts.frontend {
-        Frontend::Topcoat => (topcoat_files(&bin_name, &app_key, &crates), &["src"][..]),
+        Frontend::Topcoat => (
+            topcoat_files(&bin_name, &app_key, &crates),
+            &["src", "database"][..],
+        ),
         inertia_frontend => (
             inertia_files(&bin_name, &app_key, &crates, inertia_frontend),
-            &["src", "resources/views", "public/build"][..],
+            &["src", "database", "resources/views", "public/build"][..],
         ),
     };
     files.extend(workers_files(&bin_name, &crates, compiled));

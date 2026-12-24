@@ -204,7 +204,7 @@ def check_served(cmd: list[str], cwd: Path, port: int, check: Callable[[int], No
             try:
                 status, body = request(port, "GET", "/api/health")
                 break
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 if proc.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("the application was never served") from None
                 time.sleep(0.5)

@@ -257,7 +257,9 @@ fn new_projects_have_a_worker() {
     assert_eq!(packaged["name"], config["name"]);
     for watched in config["build"]["watch_dir"].as_array().unwrap() {
         let directory = project.join("workers").join(watched.as_str().unwrap());
-        assert!(directory.is_dir(), "{}", directory.display());
+        // `make:migration` creates this one, and Wrangler watches it from then on.
+        let later = directory.ends_with("../database");
+        assert!(later || directory.is_dir(), "{}", directory.display());
     }
     for (dir, config) in [("workers", config), ("dist/workers", packaged)] {
         let assets = config["assets"]["directory"].as_str().unwrap();
