@@ -251,7 +251,7 @@ fn is_worker(dir: &Path) -> bool {
 
 /// `features` as the `workers/` crate takes them. One it doesn't have is the application's, which it
 /// depends on, and one that both have goes to both.
-fn worker_features(workers: &Path, features: &str) -> String {
+fn worker_features(workers: &Path, features: &str) -> Result<String, String> {
     let manifest = read_cargo_manifest(workers).unwrap_or_default();
     let application = manifest
         .get("dependencies")
@@ -263,7 +263,7 @@ fn worker_features(workers: &Path, features: &str) -> String {
             })
         });
     let Some(application) = application else {
-        return features.to_owned();
+        return Ok(features.to_owned());
     };
     let project = read_cargo_manifest(&workers.join("..")).unwrap_or_default();
     let has = |manifest: &toml::Table, feature: &str| {
@@ -271,8 +271,22 @@ fn worker_features(workers: &Path, features: &str) -> String {
             .get("features")
             .is_some_and(|features| features.get(feature).is_some())
     };
+    let depends = |manifest: &toml::Table, name: &str| {
+        manifest
+            .get("dependencies")
+            .is_some_and(|dependencies| dependencies.get(name).is_some())
+    };
     let mut passed = Vec::new();
     for feature in features.split([',', ' ']).filter(|name| !name.is_empty()) {
+        if let Some((dependency, _)) = feature.split_once('/') {
+            let dependency = dependency.trim_end_matches('?');
+            if depends(&project, dependency) && !depends(&manifest, dependency) {
+                return Err(format!(
+                    "`{feature}` can't be passed to a Worker's build, since only the application depends on \
+                     `{dependency}`; give the application a feature that enables it, and pass that one"
+                ));
+            }
+        }
         let own = feature.contains('/') || has(&manifest, feature);
         if own {
             passed.push(feature.to_owned());
@@ -281,7 +295,7 @@ fn worker_features(workers: &Path, features: &str) -> String {
             passed.push(format!("{application}/{feature}"));
         }
     }
-    passed.join(",")
+    Ok(passed.join(","))
 }
 
 /// A resolved external build command, the directory it runs in, and its environment overrides.
@@ -360,7 +374,7 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
             // worker-build passes what follows its own options to `cargo build`.
             if let Some(features) = &plan.features {
                 args.push("--features".to_owned());
-                args.push(worker_features(&dir, features));
+                args.push(worker_features(&dir, features)?);
             }
             let rustflags = append_rustflag(
                 std::env::var("RUSTFLAGS").ok().as_deref(),

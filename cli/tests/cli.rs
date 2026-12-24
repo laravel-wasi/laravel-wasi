@@ -585,6 +585,10 @@ fn build_plan_builds_correct_command_specs() {
     fs::write(&worker_manifest, worker).unwrap();
     let application_manifest = project.join("Cargo.toml");
     let mut application = fs::read_to_string(&application_manifest).unwrap();
+    application = application.replace(
+        "[dependencies]\n",
+        "[dependencies]\nmailer = { path = \"mailer\" }\n",
+    );
     application.push_str("\n[features]\nextra = []\nshared = []\n");
     fs::write(&application_manifest, application).unwrap();
     let features = Some("extra,own,shared".to_owned());
@@ -604,6 +608,13 @@ fn build_plan_builds_correct_command_specs() {
             spec.args
         );
     }
+    // A crate can't name a feature of its dependency's dependency.
+    let nested = Some("mailer/smtp".to_owned());
+    let plan =
+        build::resolve_plan(Some(&manifest), Some(TargetKind::Workers), None, nested).unwrap();
+    let refused = build::build_command_spec(&plan).unwrap_err();
+    assert!(refused.contains("`mailer/smtp`"), "{refused}");
+
     let mut custom = build::resolve_plan(Some(&manifest), None, None, features).unwrap();
     custom.custom_command = Some("make component".into());
     let refused = build::build_command_spec(&custom).unwrap_err();

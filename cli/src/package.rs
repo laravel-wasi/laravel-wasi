@@ -242,6 +242,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         }
     }
 
+    // The packaged `wrangler.toml` runs `worker-build`, even in a project with a `build.command`.
     if opts.target == PackageTarget::Workers {
         check_worker(&project_dir)?;
     }
