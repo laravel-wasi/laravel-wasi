@@ -124,20 +124,13 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
     for path in created {
         println!("created {}", path.display());
     }
-    if has_policy && !has_authenticatable_user(&root) {
-        eprintln!(
-            "note: a policy checks the application's users, so it doesn't compile without a `{USER}` \
-             model that derives `laravel::auth::Authenticatable`, exported from src/models/mod.rs"
+    if has_policy {
+        println!(
+            "The policy uses `crate::models::{USER}`, and its own model if it has one. Export both from \
+             src/models/mod.rs, and derive `laravel::auth::Authenticatable` for `{USER}`."
         );
     }
     Ok(())
-}
-
-fn has_authenticatable_user(root: &Path) -> bool {
-    let file = format!("{}.rs", to_snake_case(USER));
-    fs::read_to_string(root.join("src/models").join(file))
-        .is_ok_and(|model| code(&model).any(|line| line.contains("Authenticatable")))
-        && models_export(root, USER)
 }
 
 fn make_model(
@@ -369,38 +362,7 @@ fn make_policy(
     let path = root.join("src/policies").join(format!("{module_name}.rs"));
     write_file(&path, &content, force)?;
 
-    if let Some(model) = model.filter(|name| name != USER && !models_export(root, name)) {
-        eprintln!(
-            "note: the policy imports `crate::models::{model}`, so it doesn't compile until \
-             src/models/mod.rs exports that model"
-        );
-    }
     Ok(path)
-}
-
-/// Whether the application seems to have `crate::models::{name}`.
-fn models_export(root: &Path, name: &str) -> bool {
-    fs::read_to_string(root.join("src/models/mod.rs"))
-        .or_else(|_| fs::read_to_string(root.join("src/models.rs")))
-        .is_ok_and(|models| exports(&models, name))
-}
-
-/// Whether the source of a module seems to define or export `name`.
-fn exports(module: &str, name: &str) -> bool {
-    let glob = format!("{}::*", to_snake_case(name));
-    code(module).any(|line| {
-        line.contains(&glob)
-            || line
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|word| word == name)
-    })
-}
-
-/// The lines of `source` without their `//` comments.
-fn code(source: &str) -> impl Iterator<Item = &str> {
-    source
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or_default())
 }
 
 /// A policy struct and the abilities of the usual actions, on `model` when it is for one. They deny
@@ -632,8 +594,7 @@ fn migration_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        exports, model_table_name, to_pascal_case, to_snake_case, validate_signature,
-        validate_table_name,
+        model_table_name, to_pascal_case, to_snake_case, validate_signature, validate_table_name,
     };
 
     #[test]
@@ -657,24 +618,6 @@ mod tests {
             "two words",
         ] {
             assert!(validate_signature(signature).is_err(), "{signature}");
-        }
-    }
-
-    #[test]
-    fn a_models_export_is_told_from_its_module() {
-        for (module, exported) in [
-            ("pub mod post;\npub use post::Post;", true),
-            ("pub mod post;\npub use post::{Post, PostPolicy};", true),
-            ("mod post;\npub use post::*;", true),
-            ("pub mod post;\npub use crate::legacy::*;", false),
-            ("pub struct Post;", true),
-            ("pub mod post;", false),
-            ("pub mod post;\npub use post::PostPolicy;", false),
-            ("pub mod post; // Post comes later", false),
-            ("// Add models here, e.g. `make:model Post`.", false),
-            ("", false),
-        ] {
-            assert_eq!(exports(module, "Post"), exported, "{module}");
         }
     }
 

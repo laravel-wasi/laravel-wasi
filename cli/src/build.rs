@@ -83,13 +83,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     if dry_run {
         let spec = build_command_spec(&plan)?;
-        for (k, v) in &spec.env {
-            println!("{k}={}", shell_quoted(v));
-        }
         if spec.dir != plan.project_dir {
             println!("cd {}", shell_quoted(&spec.dir.display().to_string()));
         }
-        println!("{} {}", spec.program, spec.args.join(" "));
+        let env = spec
+            .env
+            .iter()
+            .map(|(key, value)| format!("{key}={}", shell_quoted(value)));
+        let command = std::iter::once(&spec.program).chain(&spec.args);
+        let line: Vec<String> = env.chain(command.map(|word| shell_quoted(word))).collect();
+        println!("{}", line.join(" "));
         return Ok(());
     }
 
@@ -105,8 +108,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `text` as a shell reads it back.
+/// `text` as a shell reads it back, quoted only when it needs to be.
 fn shell_quoted(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=,@+".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.to_owned();
+    }
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -495,6 +502,20 @@ fn append_rustflag(existing: Option<&str>, flag: &str) -> String {
 mod tests {
     use super::{append_rustflag, parse_profile, parse_target};
     use laravel_wasi_manifest::{BuildProfile, TargetKind};
+
+    #[test]
+    fn a_dry_run_quotes_what_a_shell_would_change() {
+        for (text, quoted) in [
+            ("--release", "--release"),
+            ("app/extra,own", "app/extra,own"),
+            ("", "''"),
+            ("make component", "'make component'"),
+            ("/a/$b", "'/a/$b'"),
+            ("it's", r"'it'\''s'"),
+        ] {
+            assert_eq!(super::shell_quoted(text), quoted);
+        }
+    }
 
     #[test]
     fn parses_targets_and_profiles() {
