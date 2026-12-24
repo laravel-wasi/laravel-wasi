@@ -42,8 +42,11 @@ fn configure() -> ApplicationBuilder {
             triggers::register_schedule(schedule);
         });
     application
-        // Neither a component nor a Worker is deployed with `resources` or `public`: the views and
-        // Vite's manifest are compiled in, and the host serves the built files.
+        // Neither a component nor a Worker is deployed with `resources` or `public`: the translations,
+        // the views and Vite's manifest are compiled in, and the host serves the built files.
+        .with_services(|app| {
+            app.translations(laravel::embed!("resources/lang"));
+        })
         .with_views(|views, _| {
             views
                 .embed(laravel::embed!("resources/views"))
@@ -174,6 +177,15 @@ fn routes(routing: &mut laravel::routing::Routing, _: &laravel::config::Config) 
                 "slept"
             });
             route.get("/name", || async { laravel::config().app.name.clone() });
+            // Czech has a plural of its own for two to four.
+            route.get("/translated", || async {
+                laravel::lang::set_locale("cs");
+                format!(
+                    "{}: {}",
+                    laravel::lang::get!("Dashboard"),
+                    laravel::lang::choice!(3, ":count comment", ":count comments"),
+                )
+            });
             // What a host's limits are for: a handler that never stops computing, one that never
             // stops waiting, one that takes more memory than it is allowed, a stream that outlasts them, and a slow one.
             #[cfg(target_os = "wasi")]

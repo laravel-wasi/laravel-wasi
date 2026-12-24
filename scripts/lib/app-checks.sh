@@ -112,6 +112,9 @@ run_under() {
     expect_match "an Inertia visit gets the page as JSON" '^\{"component":"Welcome","props":\{.*"laravelVersion":' \
         -H "X-Inertia: true" -H "X-Inertia-Version: 7f3d80646f24e6e0" "${site}/"
 
+    # So are the translations: there is no `lang` directory either.
+    expect "text and a plural are translated from embedded files" "Nástěnka: 3 komentáře" "${BASE}/translated"
+
     # A session kept across requests, in whichever store the host was given.
     local jar
     jar="$(mktemp)"

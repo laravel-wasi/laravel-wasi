@@ -1,0 +1,8 @@
+{
+    "Dashboard": "Nástěnka",
+    ":count comments": {
+        "one": ":count komentář",
+        "few": ":count komentáře",
+        "other": ":count komentářů"
+    }
+}
