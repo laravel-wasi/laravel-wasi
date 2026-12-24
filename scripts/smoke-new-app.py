@@ -175,6 +175,21 @@ def request(port: int, method: str, path: str, body: str = "", headers: dict[str
         conn.close()
 
 
+def stop(proc: subprocess.Popen[bytes]) -> None:
+    """Stops a server and everything it started, which is in its process group."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            # Nothing of it is left. macOS says so with either.
+            break
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            continue
+    proc.wait()
+
+
 def check_served(cmd: list[str], cwd: Path, port: int, check: Callable[[int], None]) -> None:
     """Runs a server and calls `check` once the application answers on `port`."""
     print(f"+ {' '.join(cmd)}", flush=True)
@@ -199,12 +214,7 @@ def check_served(cmd: list[str], cwd: Path, port: int, check: Callable[[int], No
         print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
         raise
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+        stop(proc)
 
 
 def serve_wasi(cli: Path, app: Path, check: Callable[[int], None]) -> None:

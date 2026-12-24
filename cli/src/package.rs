@@ -633,6 +633,15 @@ fn component_id(app_name: &str) -> String {
     }
 }
 
+/// The name of the application's Worker. It's part of its `workers.dev` address, so it takes no
+/// underscores or uppercase letters, no dash at either end, and at most 63 characters.
+pub(crate) fn worker_name(app_name: &str) -> String {
+    let mut name = component_id(app_name);
+    name.truncate(63);
+    name.truncate(name.trim_end_matches('-').len());
+    name
+}
+
 fn binding_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
@@ -776,8 +785,7 @@ pub fn render_wrangler_toml(
         out,
         "# Deploy from the project root: `wrangler deploy --config <this-file>`"
     );
-    // Wrangler takes no uppercase letters in a Worker's name.
-    let name = manifest.app.name.to_ascii_lowercase();
+    let name = worker_name(&manifest.app.name);
     let _ = writeln!(out, "name = {}", toml_string(&name));
     let _ = writeln!(out, "main = {}", toml_string(&main_path));
     let _ = writeln!(out, "compatibility_date = {}", toml_string(compat_date));
@@ -1551,6 +1559,20 @@ route_prefix = "api"
         assert!(spin.contains("APP_NAME = \"Demo App\""));
         assert!(spin.contains("APP_ENV = \"production\""));
         assert!(spin.contains("# APP_KEY ="));
+    }
+
+    #[test]
+    fn worker_names_fit_a_workers_dev_address() {
+        let long = "a".repeat(62);
+        for (app, worker) in [
+            ("shop", "shop"),
+            ("My_Shop-2", "my-shop-2"),
+            ("_shop-", "shop"),
+            ("__", "app"),
+            (&format!("{long}_b"), &long),
+        ] {
+            assert_eq!(worker_name(app), worker, "{app}");
+        }
     }
 
     #[test]

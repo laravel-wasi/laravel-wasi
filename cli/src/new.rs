@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use base64::Engine as _;
 
-use crate::package::toml_string;
+use crate::package::{toml_string, worker_name};
 
 const USAGE: &str = "\
 Usage: laravel-wasi new <name> [options]
@@ -299,8 +299,7 @@ fn workers_files(
     let entry = crates.framework("..", "crates/workers");
     let platform = crates.laravel_wasi("..", "crates/platform");
     let patch = crates.patch("..");
-    // Wrangler takes no uppercase letters in a Worker's name.
-    let worker_name = bin_name.to_ascii_lowercase();
+    let worker_name = worker_name(bin_name);
     let watched: String = compiled
         .iter()
         .map(|directory| format!(", \"../{directory}\""))

@@ -429,9 +429,10 @@ async fn batches_count_their_jobs(cfg: &QueueSuiteConfig) -> Result<(), String> 
         })
         .await
         .map_err(text)?;
-        check(tick.processed == 101 && tick.failed == 0 && !tick.remaining_hint, || {
-            format!("unexpected batch tick: {tick:?}")
-        })?;
+        check(
+            tick.processed == 101 && tick.failed == 0 && !tick.remaining_hint,
+            || format!("unexpected batch tick: {tick:?}"),
+        )?;
         check_batch(id, "after every job", (102, 0, 0, true)).await?;
 
         let mut entries = log.all();

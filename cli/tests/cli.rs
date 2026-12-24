@@ -243,8 +243,8 @@ fn new_projects_have_a_worker() {
     let config: toml::Table = wrangler.parse().unwrap();
     assert_eq!(
         config["name"].as_str(),
-        Some("demo_app"),
-        "Wrangler refuses uppercase letters"
+        Some("demo-app"),
+        "a `workers.dev` address takes no underscores or uppercase letters"
     );
     assert_eq!(config["main"].as_str(), Some("build/index.js"));
     assert!(!wrangler.contains("base64:"), "APP_KEY stays in .env");
