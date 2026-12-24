@@ -137,6 +137,7 @@ fn has_authenticatable_user(root: &Path) -> bool {
     let file = format!("{}.rs", to_snake_case(USER));
     fs::read_to_string(root.join("src/models").join(file))
         .is_ok_and(|model| model.contains("Authenticatable"))
+        && models_export(root, USER)
 }
 
 fn make_model(
@@ -368,19 +369,21 @@ fn make_policy(
     let path = root.join("src/policies").join(format!("{module_name}.rs"));
     write_file(&path, &content, force)?;
 
-    if let Some(model) = model.filter(|name| name != USER) {
-        let models = fs::read_to_string(root.join("src/models/mod.rs"))
-            .or_else(|_| fs::read_to_string(root.join("src/models.rs")))
-            .unwrap_or_default();
-        if !exports(&models, &model) {
-            eprintln!(
-                "note: the policy imports `crate::models::{model}`, so it doesn't compile until \
-                 src/models/mod.rs exports that model, as in `pub use {}::{model};`",
-                to_snake_case(&model)
-            );
-        }
+    if let Some(model) = model.filter(|name| name != USER && !models_export(root, name)) {
+        eprintln!(
+            "note: the policy imports `crate::models::{model}`, so it doesn't compile until \
+             src/models/mod.rs exports that model, as in `pub use {}::{model};`",
+            to_snake_case(&model)
+        );
     }
     Ok(path)
+}
+
+/// Whether the application seems to have `crate::models::{name}`.
+fn models_export(root: &Path, name: &str) -> bool {
+    fs::read_to_string(root.join("src/models/mod.rs"))
+        .or_else(|_| fs::read_to_string(root.join("src/models.rs")))
+        .is_ok_and(|models| exports(&models, name))
 }
 
 /// Whether the source of a module seems to define or export `name`.

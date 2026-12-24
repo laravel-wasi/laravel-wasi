@@ -607,14 +607,16 @@ fn build_plan_builds_correct_command_specs() {
     custom.features = None;
     assert_eq!(build::build_command_spec(&custom).unwrap().program, "sh");
 
-    // It runs in the project, so it may leave a Worker there.
+    // It runs in the project, so it may leave a Worker there as well as in `workers/`.
     let mut custom =
         build::resolve_plan(Some(&manifest), Some(TargetKind::Workers), None, None).unwrap();
-    custom.custom_command = Some("mkdir build && touch build/index.js".into());
-    assert_eq!(
-        build::execute(&custom).unwrap(),
-        Some(project.join("build/index.js"))
-    );
+    for dir in ["build", "workers/build"] {
+        custom.custom_command = Some(format!("mkdir {dir} && touch {dir}/index.js"));
+        assert_eq!(
+            build::execute(&custom).unwrap(),
+            Some(project.join(dir).join("index.js"))
+        );
+    }
 
     // Neither a `workers/` crate of another kind nor the application of a project made before `new`
     // added that crate is one a Worker is built from.

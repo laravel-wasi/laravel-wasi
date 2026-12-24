@@ -296,9 +296,10 @@ fn crate_source(checkout: Option<&Path>, from: &str, name: &str) -> String {
     format!("path = {}", toml_string(&path.display().to_string()))
 }
 
-/// What building, running and configuring the Worker leaves in the project that isn't its source.
+/// What building, running and configuring the Worker leaves in the project that isn't its source. A
+/// `build.command` may build it in `/build`.
 const WORKERS_IGNORED: &str =
-    "/workers/target\n/workers/build\n/workers/.wrangler\n/workers/.dev.vars\n";
+    "/build\n/workers/target\n/workers/build\n/workers/.wrangler\n/workers/.dev.vars\n";
 
 /// The crate that wraps the application for Cloudflare Workers. `compiled` lists the application's
 /// directories that are compiled into it, so that `wrangler dev` builds it again when they change.

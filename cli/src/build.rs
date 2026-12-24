@@ -427,12 +427,14 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
     }
 
     // A `build.command` runs in the project, not in `workers/`, and may leave the Worker in either.
+    // The newer one is the one it just built.
     let in_project = (plan.target == TargetKind::Workers && plan.custom_command.is_some())
         .then(|| plan.project_dir.join("build/index.js"));
     Ok(in_project
         .into_iter()
         .chain(plan.expected_artifact.clone())
-        .find(|path| path.is_file()))
+        .filter(|path| path.is_file())
+        .max_by_key(|path| fs::metadata(path).and_then(|file| file.modified()).ok()))
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {
