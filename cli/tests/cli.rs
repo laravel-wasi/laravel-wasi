@@ -459,6 +459,9 @@ fn make_generators_create_expected_files() {
     // Refuses a name that its file couldn't compile with.
     for (command, name) in [
         ("make:job", "Queueable"),
+        ("make:job", "Self"),
+        ("make:model", "super"),
+        ("make:handler", "crate"),
         ("make:middleware", "Match"),
         ("make:command", "try"),
     ] {

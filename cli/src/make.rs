@@ -504,6 +504,12 @@ fn to_pascal_case(input: &str) -> Result<String, String> {
     if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return Err(format!("`{input}` is not a valid Rust identifier"));
     }
+    // Other keywords can name a module as `r#match`, which these can't.
+    if ["Crate", "Self", "Super"].contains(&out.as_str()) {
+        return Err(format!(
+            "`{input}` is a Rust keyword that can't name a module"
+        ));
+    }
     Ok(out)
 }
 
