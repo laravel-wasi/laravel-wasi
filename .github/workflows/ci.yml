@@ -513,6 +513,46 @@ jobs:
           WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
         run: ./scripts/smoke-topcoat.sh
 
+  new-app-smoke:
+    name: New App Smoke (native, WASI, workerd)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache wasi-sdk 25
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .wasi-sdk
+          key: ${{ runner.os }}-wasi-sdk-${{ hashFiles('scripts/install-wasi-sdk.sh') }}
+
+      - name: Cache worker-build and its wasm-bindgen/wasm-opt binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/bin/worker-build
+            ~/.cache/worker-build
+          key: ${{ runner.os }}-worker-build-0.9.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: new-app-smoke
+
+      - name: Install wasi-sdk 25 and worker-build
+        run: |
+          ./scripts/install-wasi-sdk.sh
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked --force
+
+      - name: Applications made by laravel-wasi new and its generators (native, WASI, workerd)
+        env:
+          WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
+        run: ./scripts/smoke-new-app.sh
+
   wasip3-smoke:
     name: WASI Preview 3 Smoke (laravel-wasi-host)
     needs: preflight

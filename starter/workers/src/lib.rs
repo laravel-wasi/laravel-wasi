@@ -1,4 +1,4 @@
-//! Cloudflare Workers entrypoint for `starter/`.
+//! The application as a Cloudflare Worker.
 
 use worker::wasm_bindgen::prelude::wasm_bindgen;
 
@@ -12,7 +12,7 @@ pub async fn fetch(
     env: worker::Env,
     context: worker::worker_sys::Context,
 ) -> Result<worker::wasm_bindgen::JsValue, worker::wasm_bindgen::JsValue> {
-    // Register the D1 binding `"DB"` so `DATABASE_URL = "d1://DB"` resolves through `sqlx-wasi`.
+    // `DATABASE_URL = "d1://DB"` is the D1 database that `wrangler.toml` binds as `DB`, if it does.
     let _ = laravel_platform::sql_transport::register_d1(&env, "DB");
 
     std::panic::AssertUnwindSafe(async move {
@@ -21,9 +21,7 @@ pub async fn fetch(
                 request,
                 env,
                 context,
-                |variables| {
-                    laravel::__workers::router(app::app::configure().with_envs(variables))
-                },
+                |variables| laravel::__workers::router(app::app::configure().with_envs(variables)),
                 laravel::__workers::connect,
             )
             .await,

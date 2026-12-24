@@ -4,6 +4,7 @@ compatibility_date = "2026-11-01"
 
 [build]
 command = "worker-build --release"
+watch_dir = ["src", "../src", "../database", "../resources/views", "../public/build"]
 
 [assets]
 directory = "../public"

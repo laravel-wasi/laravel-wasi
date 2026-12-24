@@ -86,6 +86,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         for (k, v) in &spec.env {
             println!("{k}={v:?}");
         }
+        if spec.dir != plan.project_dir {
+            println!("cd {}", spec.dir.display());
+        }
         println!("{} {}", spec.program, spec.args.join(" "));
         return Ok(());
     }
@@ -183,7 +186,7 @@ pub fn resolve_plan(
                 .join(profile_dir)
                 .join(&m.app.name)
         }),
-        TargetKind::Workers => Some(project_dir.join("build/index.js")),
+        TargetKind::Workers => Some(workers_dir(&project_dir).join("build/index.js")),
     };
 
     Ok(BuildPlan {
@@ -196,9 +199,89 @@ pub fn resolve_plan(
     })
 }
 
-/// A resolved external build command and its environment overrides.
+/// Where a project's Worker is built: in its `workers/` crate, which wraps the application for
+/// Cloudflare Workers, or in the project itself when it has none.
+pub(crate) fn workers_dir(project_dir: &Path) -> PathBuf {
+    let workers = project_dir.join("workers");
+    if workers.join("Cargo.toml").is_file() && is_worker(&workers) {
+        workers
+    } else {
+        project_dir.to_path_buf()
+    }
+}
+
+/// Refuses a project without a crate that a Worker can be built from.
+pub(crate) fn check_worker(project_dir: &Path) -> Result<(), String> {
+    if is_worker(&workers_dir(project_dir)) {
+        return Ok(());
+    }
+    let workers = project_dir.join("workers/Cargo.toml");
+    if workers.is_file() {
+        return Err(format!(
+            "no Worker can be built from `{}`: its `[lib]` needs `crate-type = [\"cdylib\"]`",
+            workers.display()
+        ));
+    }
+    Err(format!(
+        "`{}` has no `workers/` crate, which runs the application on Cloudflare Workers. \
+         `laravel-wasi new` creates one: make a project of the same name in another directory, \
+         then copy its `workers/` and the `laravel` dependencies of its Cargo.toml",
+        project_dir.display()
+    ))
+}
+
+fn read_cargo_manifest(dir: &Path) -> Option<toml::Table> {
+    let text = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    toml::from_str(&text).ok()
+}
+
+/// Whether the crate in `dir` is a library `worker-build` can build. One whose `Cargo.toml` can't be
+/// read counts, which leaves it to `worker-build` to say what is wrong.
+fn is_worker(dir: &Path) -> bool {
+    let Some(manifest) = read_cargo_manifest(dir) else {
+        return true;
+    };
+    ["crate-type", "crate_type"].iter().any(|key| {
+        manifest
+            .get("lib")
+            .and_then(|lib| lib.get(key)?.as_array())
+            .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("cdylib")))
+    })
+}
+
+/// `features` as the `workers/` crate takes them. One it doesn't have is the application's, which it
+/// depends on.
+fn worker_features(workers: &Path, features: &str) -> String {
+    let manifest = read_cargo_manifest(workers).unwrap_or_default();
+    let table = |key: &str| manifest.get(key).and_then(toml::Value::as_table);
+    let application = table("dependencies").and_then(|dependencies| {
+        dependencies.iter().find_map(|(name, dependency)| {
+            let path = dependency.get("path")?.as_str()?;
+            (path.trim_end_matches('/') == "..").then_some(name)
+        })
+    });
+    let Some(application) = application else {
+        return features.to_owned();
+    };
+    let own = table("features");
+    features
+        .split([',', ' '])
+        .filter(|feature| !feature.is_empty())
+        .map(|feature| {
+            if feature.contains('/') || own.is_some_and(|own| own.contains_key(feature)) {
+                feature.to_owned()
+            } else {
+                format!("{application}/{feature}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A resolved external build command, the directory it runs in, and its environment overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
+    pub dir: PathBuf,
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -215,6 +298,7 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
             );
         }
         return Ok(CommandSpec {
+            dir: plan.project_dir.clone(),
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), custom.clone()],
             env: Vec::new(),
@@ -254,12 +338,14 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
                 ));
             }
             Ok(CommandSpec {
+                dir: plan.project_dir.clone(),
                 program: "cargo".to_owned(),
                 args,
                 env: env_vars,
             })
         }
         TargetKind::Workers => {
+            let dir = workers_dir(&plan.project_dir);
             let mut args = Vec::new();
             match plan.profile {
                 BuildProfile::Release => args.push("--release".to_owned()),
@@ -268,7 +354,7 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
             // worker-build passes what follows its own options to `cargo build`.
             if let Some(features) = &plan.features {
                 args.push("--features".to_owned());
-                args.push(features.clone());
+                args.push(worker_features(&dir, features));
             }
             let rustflags = append_rustflag(
                 std::env::var("RUSTFLAGS").ok().as_deref(),
@@ -276,6 +362,7 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
             );
             env_vars.push(("RUSTFLAGS".to_owned(), rustflags));
             Ok(CommandSpec {
+                dir,
                 program: "worker-build".to_owned(),
                 args,
                 env: env_vars,
@@ -291,6 +378,7 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
                 args.push(features.clone());
             }
             Ok(CommandSpec {
+                dir: plan.project_dir.clone(),
                 program: "cargo".to_owned(),
                 args,
                 env: env_vars,
@@ -302,6 +390,9 @@ pub fn build_command_spec(plan: &BuildPlan) -> Result<CommandSpec, String> {
 /// Executes `plan` and returns the expected artifact path if it exists.
 pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
     let spec = build_command_spec(plan)?;
+    if spec.program == "worker-build" {
+        check_worker(&plan.project_dir)?;
+    }
     // Found by looking, not named with `WASI_SDK_PATH`: say which, since it compiles the C code.
     if let Some((_, compiler)) = spec
         .env
@@ -313,7 +404,7 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
     }
 
     let mut cmd = Command::new(&spec.program);
-    cmd.current_dir(&plan.project_dir).args(&spec.args);
+    cmd.current_dir(&spec.dir).args(&spec.args);
     for (k, v) in spec.env {
         cmd.env(k, v);
     }

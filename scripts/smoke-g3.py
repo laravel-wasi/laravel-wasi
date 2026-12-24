@@ -257,6 +257,9 @@ def smoke_workerd(cli_bin: Path, tmp: Path) -> str:
         base = f"http://127.0.0.1:{port}"
         wait_ready(f"{base}/up", timeout=45.0, proc=proc)
         exercise_starter(base)
+        st, _ = http_get(f"{base}/build/manifest.json")
+        if st != 200:
+            raise RuntimeError(f"GET /build/manifest.json expected 200, got {st}")
         return "packaged wrangler.toml + D1 migrations served starter on workerd"
     finally:
         stop_proc(proc)

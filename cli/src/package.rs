@@ -19,6 +19,7 @@ use laravel_wasi_manifest::{
     AllowedHost, DatabaseDriver, DiskDriver, Manifest, QueueDriver, VariableSpec,
 };
 
+use crate::build::{check_worker, workers_dir};
 use crate::find_manifest;
 
 const USAGE: &str = "\
@@ -241,6 +242,10 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         }
     }
 
+    if opts.target == PackageTarget::Workers {
+        check_worker(&project_dir)?;
+    }
+
     let out_dir = opts
         .out_dir
         .clone()
@@ -270,15 +275,16 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
             )?);
         }
         PackageTarget::Workers => {
-            let has_workers_subdir = project_dir.join("workers").join("Cargo.toml").is_file();
-            let workers_root = if has_workers_subdir {
-                project_dir.join("workers")
-            } else {
-                project_dir.clone()
-            };
+            let workers_root = workers_dir(&project_dir);
             let main_rel = relative_dir(&out_dir, &workers_root);
-            let build_cwd = has_workers_subdir.then_some("workers");
-            let content = render_wrangler_toml(&manifest, main_rel.as_deref(), build_cwd);
+            let build_cwd = (workers_root != project_dir).then_some("workers");
+            let public = project_dir.join("public");
+            let assets = public
+                .is_dir()
+                .then(|| relative_dir(&out_dir, &public))
+                .flatten();
+            let content =
+                render_wrangler_toml(&manifest, main_rel.as_deref(), build_cwd, assets.as_deref());
             written.push(write_file(
                 &out_dir.join("wrangler.toml"),
                 &content,
@@ -589,7 +595,7 @@ fn systemd_quote(arg: &str) -> String {
     out
 }
 
-fn toml_string(s: &str) -> String {
+pub(crate) fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -747,11 +753,14 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
 /// directory (Wrangler resolves `main` relative to `wrangler.toml`), while
 /// `build_cwd` is resolved by Wrangler relative to the caller's working
 /// directory (the project root when running `wrangler deploy --config ...`).
+/// `assets` is the project's `public` directory, relative like `main`:
+/// Cloudflare serves its files, which the Worker doesn't have.
 #[must_use]
 pub fn render_wrangler_toml(
     manifest: &Manifest,
     main_rel: Option<&str>,
     build_cwd: Option<&str>,
+    assets: Option<&str>,
 ) -> String {
     let cf = manifest.deploy.cloudflare.as_ref();
     let compat_date = cf
@@ -767,13 +776,19 @@ pub fn render_wrangler_toml(
         out,
         "# Deploy from the project root: `wrangler deploy --config <this-file>`"
     );
-    let _ = writeln!(out, "name = {}", toml_string(&manifest.app.name));
+    // Wrangler takes no uppercase letters in a Worker's name.
+    let name = manifest.app.name.to_ascii_lowercase();
+    let _ = writeln!(out, "name = {}", toml_string(&name));
     let _ = writeln!(out, "main = {}", toml_string(&main_path));
     let _ = writeln!(out, "compatibility_date = {}", toml_string(compat_date));
     let _ = writeln!(out, "\n[build]");
     let _ = writeln!(out, "command = \"worker-build --release\"");
     if let Some(cwd) = build_cwd {
         let _ = writeln!(out, "cwd = {}", toml_string(cwd));
+    }
+    if let Some(assets) = assets {
+        let _ = writeln!(out, "\n[assets]");
+        let _ = writeln!(out, "directory = {}", toml_string(assets));
     }
 
     let (plain, secrets) = split_variables(manifest);
@@ -1541,9 +1556,15 @@ route_prefix = "api"
     #[test]
     fn workers_packager_renders_d1_kv_r2_queues_and_crons() {
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
-        let wrangler = render_wrangler_toml(&manifest, Some("../../workers"), Some("workers"));
+        let wrangler = render_wrangler_toml(
+            &manifest,
+            Some("../../workers"),
+            Some("workers"),
+            Some("../../public"),
+        );
         assert!(wrangler.contains("main = \"../../workers/build/worker/shim.mjs\""));
         assert!(wrangler.contains("cwd = \"workers\""));
+        assert!(wrangler.contains("[assets]\ndirectory = \"../../public\""));
         assert!(wrangler.contains("compatibility_date = \"2026-06-01\""));
         assert!(wrangler.contains("[[d1_databases]]"));
         assert!(wrangler.contains("database_id = \"11111111-2222-3333-4444-555555555555\""));

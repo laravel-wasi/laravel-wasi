@@ -1,8 +1,9 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use laravel_wasi_cli::{build, doctor, make, new};
+use laravel_wasi_cli::{build, doctor, make, new, package};
 use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -139,6 +140,136 @@ fn new_scaffolds_valid_manifest_and_layout() {
     let _ = fs::remove_dir_all(&parent);
 }
 
+/// The `git` and `path` sources of the dependencies in a project's two manifests.
+fn sources(project: &Path) -> BTreeSet<String> {
+    ["Cargo.toml", "workers/Cargo.toml"]
+        .iter()
+        .flat_map(|file| {
+            let manifest: toml::Table = fs::read_to_string(project.join(file))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let by_target = manifest.get("target").and_then(toml::Value::as_table);
+            by_target
+                .into_iter()
+                .flat_map(|targets| targets.values().map(|target| &target["dependencies"]))
+                .chain([&manifest["dependencies"]])
+                .flat_map(|dependencies| dependencies.as_table().unwrap().values())
+                .filter_map(|dependency| dependency.get("git").or_else(|| dependency.get("path")))
+                .map(|source| source.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Cargo treats one crate from two places as two crates, and a type of one isn't the other's.
+#[test]
+fn new_projects_take_every_crate_from_one_place() {
+    let parent = temp_dir("sources");
+    let scaffold = |name: &str, frontend, framework_path: Option<PathBuf>| {
+        new::scaffold(&new::NewOptions {
+            name: name.into(),
+            parent_dir: parent.clone(),
+            framework_path,
+            frontend,
+            force: false,
+        })
+        .unwrap()
+    };
+    let repository = "https://github.com/laravel-wasi/laravel-wasi";
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+
+    for frontend in [new::Frontend::InertiaReact, new::Frontend::Topcoat] {
+        let project = scaffold(&format!("remote-{frontend}"), frontend, None);
+        assert_eq!(
+            sources(&project),
+            BTreeSet::from(["..".to_owned(), repository.to_owned()])
+        );
+
+        // The framework in a checkout of this repository: its other crates are next to it.
+        let local = Some(checkout.join("framework"));
+        let project = scaffold(&format!("local-{frontend}"), frontend, local);
+        for source in sources(&project) {
+            assert!(
+                source == ".." || Path::new(&source).starts_with(checkout),
+                "{source}"
+            );
+        }
+
+        // A checkout of the framework alone replaces the one this repository's crates come with.
+        let project = scaffold(
+            &format!("alone-{frontend}"),
+            frontend,
+            Some(PathBuf::from("../framework")),
+        );
+        let worker: toml::Table = fs::read_to_string(project.join("workers/Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            worker["dependencies"]["laravel"]["path"].as_str(),
+            Some("../../framework")
+        );
+        assert_eq!(
+            worker["patch"][repository]["sqlx-wasi"]["path"].as_str(),
+            Some("../../framework/crates/sqlx-wasi")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn new_projects_have_a_worker() {
+    let parent = temp_dir("worker");
+    let project = new::scaffold(&new::NewOptions {
+        name: "Demo_App".into(),
+        parent_dir: parent.clone(),
+        framework_path: None,
+        frontend: new::Frontend::default(),
+        force: false,
+    })
+    .unwrap();
+
+    let read = |file: &str| fs::read_to_string(project.join(file)).unwrap();
+    let manifest: toml::Table = read("workers/Cargo.toml").parse().unwrap();
+    assert_eq!(
+        manifest["dependencies"]["app"]["package"].as_str(),
+        Some("Demo_App")
+    );
+    assert!(read("workers/src/lib.rs").contains("app::app::configure()"));
+
+    let wrangler = read("workers/wrangler.toml");
+    let config: toml::Table = wrangler.parse().unwrap();
+    assert_eq!(
+        config["name"].as_str(),
+        Some("demo_app"),
+        "Wrangler refuses uppercase letters"
+    );
+    assert_eq!(config["main"].as_str(), Some("build/index.js"));
+    assert!(!wrangler.contains("base64:"), "APP_KEY stays in .env");
+    assert!(read(".gitignore").contains("/workers/.dev.vars"));
+
+    // Its package has the scripts and styles of its pages too, from the same directory.
+    let manifest = project.join("laravel.toml").display().to_string();
+    package::run(&["workers".into(), "--manifest".into(), manifest]).unwrap();
+    let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
+    assert_eq!(packaged["name"], config["name"]);
+    for watched in config["build"]["watch_dir"].as_array().unwrap() {
+        let directory = project.join("workers").join(watched.as_str().unwrap());
+        assert!(directory.is_dir(), "{}", directory.display());
+    }
+    for (dir, config) in [("workers", config), ("dist/workers", packaged)] {
+        let assets = config["assets"]["directory"].as_str().unwrap();
+        assert_eq!(
+            fs::canonicalize(project.join(dir).join(assets)).unwrap(),
+            fs::canonicalize(project.join("public")).unwrap()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
 #[test]
 fn make_generators_create_expected_files() {
     let dir = temp_dir("make");
@@ -159,7 +290,9 @@ fn make_generators_create_expected_files() {
     let model = fs::read_to_string(dir.join("src/models/blog_post.rs")).unwrap();
     assert!(model.contains("pub struct BlogPost"));
     assert!(model.contains("#[factory(BlogPost)]"));
-    assert!(model.contains("#[policy]"));
+    assert!(model.contains("use crate::models::User;"));
+    assert!(model.contains("#[policy]\nimpl BlogPostPolicy {"));
+    assert!(model.contains("pub fn update(_user: &User, _blog_post: &BlogPost) -> bool"));
 
     let migrations: Vec<_> = fs::read_dir(dir.join("database/migrations"))
         .unwrap()
@@ -228,14 +361,17 @@ fn make_generators_create_expected_files() {
         &["SendReceipt".into(), "--path".into(), path_str.clone()],
     )
     .unwrap();
-    assert!(dir.join("src/jobs/send_receipt.rs").is_file());
+    let job = fs::read_to_string(dir.join("src/jobs/send_receipt.rs")).unwrap();
+    assert!(job.contains("#[derive(Queueable)]\npub struct SendReceipt;"));
+    assert!(job.contains("#[job]\nimpl SendReceipt {"));
 
     make::run(
         "make:middleware",
         &["EnsureAdmin".into(), "--path".into(), path_str.clone()],
     )
     .unwrap();
-    assert!(dir.join("src/http/middleware/ensure_admin.rs").is_file());
+    let middleware = fs::read_to_string(dir.join("src/http/middleware/ensure_admin.rs")).unwrap();
+    assert!(middleware.contains("#[middleware]\npub async fn ensure_admin("));
 
     make::run(
         "make:policy",
@@ -249,7 +385,60 @@ fn make_generators_create_expected_files() {
     )
     .unwrap();
     let policy = fs::read_to_string(dir.join("src/policies/post_policy.rs")).unwrap();
-    assert!(policy.contains("pub struct PostPolicy"));
+    assert!(policy.contains("use crate::models::{Post, User};"));
+    assert!(policy.contains("pub struct PostPolicy;\n\n#[policy]\nimpl PostPolicy {"));
+    assert!(policy.contains("pub fn view_any(_user: &User) -> bool"));
+    assert!(policy.contains("pub fn view(_user: &User, _post: &Post) -> bool"));
+    assert!(!policy.contains("true"), "a new policy denies everything");
+
+    // Without `--model`, a policy is for the model of its name, if the project has it.
+    for (name, file, imports, view) in [
+        (
+            "BlogPost",
+            "blog_post_policy.rs",
+            "use crate::models::{BlogPost, User};",
+            Some("pub fn view(_user: &User, _blog_post: &BlogPost) -> bool"),
+        ),
+        (
+            "AdminPolicy",
+            "admin_policy.rs",
+            "use crate::models::User;",
+            None,
+        ),
+    ] {
+        make::run(
+            "make:policy",
+            &[name.into(), "--path".into(), path_str.clone()],
+        )
+        .unwrap();
+        let policy = fs::read_to_string(dir.join("src/policies").join(file)).unwrap();
+        assert!(policy.contains(imports), "{policy}");
+        match view {
+            Some(view) => assert!(policy.contains(view), "{policy}"),
+            None => assert!(!policy.contains("fn view("), "{policy}"),
+        }
+    }
+
+    // A policy for users names its two users apart.
+    for (model, imports) in [("User", "User"), ("USER", "{USER, User}")] {
+        make::run(
+            "make:policy",
+            &[
+                "User".into(),
+                "--model".into(),
+                model.into(),
+                "--force".into(),
+                "--path".into(),
+                path_str.clone(),
+            ],
+        )
+        .unwrap();
+        let policy = fs::read_to_string(dir.join("src/policies/user_policy.rs")).unwrap();
+        assert!(policy.contains(&format!("use crate::models::{imports};")));
+        assert!(policy.contains(&format!(
+            "pub fn view(_user: &User, _model: &{model}) -> bool"
+        )));
+    }
 
     make::run(
         "make:command",
@@ -264,6 +453,16 @@ fn make_generators_create_expected_files() {
     .unwrap();
     let cmd = fs::read_to_string(dir.join("src/console/sync_stats.rs")).unwrap();
     assert!(cmd.contains("#[command(\"stats:sync\")]"));
+
+    // Refuses a name that its file couldn't compile with.
+    for (command, name) in [
+        ("make:job", "Queueable"),
+        ("make:middleware", "Match"),
+        ("make:command", "try"),
+    ] {
+        let refused = make::run(command, &[name.into(), "--path".into(), path_str.clone()]);
+        assert!(refused.is_err(), "{command} {name}");
+    }
 
     // Refuses to overwrite without --force.
     assert!(
@@ -331,6 +530,11 @@ fn build_plan_builds_correct_command_specs() {
     let spec = build::build_command_spec(&workers).unwrap();
     assert_eq!(spec.program, "worker-build");
     assert_eq!(spec.args, vec!["--dev"]);
+    assert_eq!(spec.dir, project.join("workers"));
+    assert_eq!(
+        workers.expected_artifact,
+        Some(project.join("workers/build/index.js"))
+    );
     assert!(
         spec.env
             .iter()
@@ -343,16 +547,25 @@ fn build_plan_builds_correct_command_specs() {
     assert_eq!(spec.program, "cargo");
     assert_eq!(spec.args, vec!["build", "--release"]);
 
-    // Features reach every target's build, or are refused: never dropped.
-    let features = Some("extra".to_owned());
-    for target in [TargetKind::Wasi, TargetKind::Workers, TargetKind::Native] {
+    // Features reach every target's build, or are refused: never dropped. The `workers/` crate passes
+    // on those that are the application's.
+    let worker_manifest = project.join("workers/Cargo.toml");
+    let mut worker = fs::read_to_string(&worker_manifest).unwrap();
+    worker.push_str("\n[features]\nown = []\n");
+    fs::write(&worker_manifest, worker).unwrap();
+    let features = Some("extra,own".to_owned());
+    for (target, passed) in [
+        (TargetKind::Wasi, "extra,own"),
+        (TargetKind::Workers, "app/extra,own"),
+        (TargetKind::Native, "extra,own"),
+    ] {
         let plan =
             build::resolve_plan(Some(&manifest), Some(target), None, features.clone()).unwrap();
         let spec = build::build_command_spec(&plan).unwrap();
         assert!(
             spec.args
                 .windows(2)
-                .any(|pair| pair == ["--features", "extra"]),
+                .any(|pair| pair == ["--features", passed]),
             "{target:?}: {:?}",
             spec.args
         );
@@ -363,6 +576,36 @@ fn build_plan_builds_correct_command_specs() {
     assert!(refused.contains("`--features`"), "{refused}");
     custom.features = None;
     assert_eq!(build::build_command_spec(&custom).unwrap().program, "sh");
+
+    // Neither a `workers/` crate of another kind nor the application of a project made before `new`
+    // added that crate is one a Worker is built from.
+    let package_workers = [
+        "workers".to_owned(),
+        "--manifest".to_owned(),
+        manifest.display().to_string(),
+    ];
+    for reason in ["crate-type", "has no `workers/` crate"] {
+        if reason == "crate-type" {
+            fs::write(&worker_manifest, "[package]\nname = \"mail-workers\"\n").unwrap();
+        } else {
+            fs::remove_dir_all(project.join("workers")).unwrap();
+        }
+        let plan =
+            build::resolve_plan(Some(&manifest), Some(TargetKind::Workers), None, None).unwrap();
+        assert_eq!(build::build_command_spec(&plan).unwrap().dir, project);
+        let refused = build::execute(&plan).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+        let refused = package::run(&package_workers).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+        assert!(!project.join("dist").exists());
+    }
+
+    // A project that is a Worker itself builds as one, whatever its `workers/` crate is.
+    let mut application = fs::read_to_string(project.join("Cargo.toml")).unwrap();
+    application = application.replace("[lib]\n", "[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n");
+    fs::write(project.join("Cargo.toml"), application).unwrap();
+    package::run(&package_workers).unwrap();
+    assert!(project.join("dist/workers/wrangler.toml").is_file());
 
     let _ = fs::remove_dir_all(&dir);
 }

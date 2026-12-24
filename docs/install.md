@@ -63,6 +63,12 @@ laravel-wasi build --target workers --release
 laravel-wasi build --target native --release
 ```
 
+The Workers build is made from the application's `workers/` crate. To run it on your machine with the settings of your `.env`, and build it again when you change the application:
+
+```sh
+(cd workers && npx wrangler dev --env-file ../.env)
+```
+
 ## 3. Run console commands and migrations
 
 Against a local manifest or a remote component URL (Spin / `wasmtime serve`):
@@ -72,11 +78,10 @@ laravel-wasi-host console --manifest laravel.toml -- migrate --force
 laravel-wasi-host console --manifest laravel.toml -- route:list
 ```
 
-For Cloudflare Workers (D1), apply SQL migrations with Wrangler:
+For Cloudflare Workers (D1), apply SQL migrations with Wrangler. A new application has no database until you uncomment `[[d1_databases]]` in `workers/wrangler.toml` and add `DATABASE_URL = "d1://DB"` to its `[vars]`; the SQL files go in `workers/migrations/`.
 
 ```sh
-cd workers
-npx wrangler d1 migrations apply DB --local
+(cd workers && npx wrangler d1 migrations apply DB --local)
 ```
 
 ## 4. Package for deployment
