@@ -19,7 +19,7 @@ use laravel_wasi_manifest::{
     AllowedHost, DatabaseDriver, DiskDriver, Manifest, QueueDriver, VariableSpec,
 };
 
-use crate::build::{check_worker, workers_dir};
+use crate::build::{check_worker, warn_if_outdated, workers_dir};
 use crate::find_manifest;
 
 const USAGE: &str = "\
@@ -259,6 +259,17 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         .clone()
         .or_else(|| manifest.app.component.clone())
         .unwrap_or_else(|| format!("target/wasm32-wasip2/release/{}.wasm", manifest.app.name));
+    // The other targets don't take this component.
+    if matches!(
+        opts.target,
+        PackageTarget::Spin
+            | PackageTarget::Oci
+            | PackageTarget::Ec2
+            | PackageTarget::Lambda
+            | PackageTarget::Gcp
+    ) {
+        warn_if_outdated(&project_dir.join(&component));
+    }
 
     let mut written = Vec::new();
     match opts.target {

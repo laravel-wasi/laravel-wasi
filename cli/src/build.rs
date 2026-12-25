@@ -1,8 +1,11 @@
 //! `laravel-wasi build` — compiles an application for `wasi`, `workers`, or `native`.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
 
@@ -437,11 +440,20 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
 
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&spec.dir).args(&spec.args);
-    for (k, v) in spec.env {
+    for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    let artifact = plan.expected_artifact.as_deref();
+    let in_target_dir = artifact
+        .filter(|_| spec.program == "cargo")
+        .and_then(|artifact| within_target_dir(&plan.project_dir, artifact));
+    if in_target_dir.is_some() {
+        // Cargo then lists the files it makes on stdout, and prints everything else as it always does.
+        cmd.arg("--message-format=json-render-diagnostics")
+            .stdout(Stdio::piped());
+    }
 
-    let status = cmd.status().map_err(|e| {
+    let mut build = cmd.spawn().map_err(|e| {
         if plan.target == TargetKind::Workers && e.kind() == std::io::ErrorKind::NotFound {
             "couldn't find `worker-build`; install it with `cargo install worker-build --version 0.9.0 --locked`"
                 .to_owned()
@@ -449,6 +461,11 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
             format!("couldn't run `{}`: {e}", spec.program)
         }
     })?;
+    let messages = in_target_dir.zip(build.stdout.take());
+    let built = messages.map(|(path, stdout)| made_by_cargo(BufReader::new(stdout), path));
+    let status = build
+        .wait()
+        .map_err(|e| format!("couldn't run `{}`: {e}", spec.program))?;
 
     if !status.success() {
         return Err(format!(
@@ -456,6 +473,25 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
             spec.program,
             spec.args.join(" ")
         ));
+    }
+
+    match (artifact, built) {
+        (Some(artifact), Some(Some(built))) => {
+            // The build itself succeeded, and its result is there to use, even in a read-only project.
+            if let Err(e) = collect_artifact(&built, artifact) {
+                eprintln!(
+                    "Warning: couldn't copy `{}` to `{}`, where the other commands look for it: {e}",
+                    built.display(),
+                    artifact.display()
+                );
+                return Ok(Some(built));
+            }
+        }
+        (Some(artifact), Some(None)) if artifact.is_file() => eprintln!(
+            "Warning: this build didn't make `{}`, which is from an earlier one",
+            artifact.display()
+        ),
+        _ => {}
     }
 
     // A `build.command` runs in the project, not in `workers/`, and may leave the Worker in either.
@@ -467,6 +503,112 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         .chain(plan.expected_artifact.clone())
         .filter(|path| path.is_file())
         .max_by_key(|path| fs::metadata(path).and_then(|file| file.modified()).ok()))
+}
+
+/// Copies what Cargo built to `artifact`, where `laravel.toml` has it and every other command and host
+/// looks for it. Cargo builds elsewhere when `CARGO_TARGET_DIR`, its configuration or a workspace moves
+/// its target directory.
+fn collect_artifact(built: &Path, artifact: &Path) -> std::io::Result<()> {
+    // Its own directory, however each path names it. A copy would empty the file.
+    if let (Ok(built), Ok(artifact)) = (built.canonicalize(), artifact.canonicalize())
+        && built == artifact
+    {
+        let _ = fs::remove_file(source_note(&artifact));
+        return Ok(());
+    }
+
+    if let Some(dir) = artifact.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // Renamed into place, so nobody reads half a file, under a name that no build running at the same
+    // time uses. The time alone won't do: two copies can start within one tick of the clock.
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut partial = artifact.as_os_str().to_owned();
+    partial.push(format!(
+        ".{}-{}-{}.partial",
+        std::process::id(),
+        since_epoch.as_nanos(),
+        COPIES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let version = version(built)?;
+    let copied = fs::copy(built, &partial).and_then(|_| fs::rename(&partial, artifact));
+    if copied.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    copied?;
+
+    fs::write(
+        source_note(artifact),
+        format!("{}\n{version}", built.display()),
+    )
+}
+
+/// What tells one build of a file from another. That it's newer won't do: Cargo can bring back an earlier
+/// build, with the time from back then.
+fn version(file: &Path) -> std::io::Result<String> {
+    let file = fs::metadata(file)?;
+    let modified = file.modified()?.duration_since(UNIX_EPOCH);
+    Ok(format!(
+        "{} {}",
+        modified.unwrap_or_default().as_nanos(),
+        file.len()
+    ))
+}
+
+/// The file next to a copied artifact that says which file it's a copy of, and which version of that.
+fn source_note(artifact: &Path) -> PathBuf {
+    let mut note = artifact.as_os_str().to_owned();
+    note.push(".copied-from");
+    note.into()
+}
+
+/// Warns when Cargo has built `artifact` again since it was copied, such as with `cargo build`, which
+/// doesn't know of the copy.
+pub(crate) fn warn_if_outdated(artifact: &Path) {
+    let note = fs::read_to_string(source_note(artifact)).unwrap_or_default();
+    let Some((built, copied)) = note.rsplit_once('\n') else {
+        return;
+    };
+    if version(Path::new(built)).is_ok_and(|version| version != copied) {
+        eprintln!(
+            "Warning: `{built}` has changed since it was copied to `{}`, which this command uses; \
+             `laravel-wasi build` updates the copy",
+            artifact.display()
+        );
+    }
+}
+
+/// The part of an artifact's path below the `target/` of the project or of its workspace, or `None` for
+/// one that isn't there, which something else than Cargo puts in its place.
+fn within_target_dir<'a>(project_dir: &Path, artifact: &'a Path) -> Option<&'a Path> {
+    let mut path = artifact.strip_prefix(project_dir).ok()?;
+    while let Ok(rest) = path.strip_prefix("..") {
+        path = rest;
+    }
+
+    // Cargo puts nothing right into its target directory.
+    path.strip_prefix("target")
+        .ok()
+        .filter(|path| path.components().count() > 1)
+}
+
+/// The file at `path` in Cargo's target directory, wherever that is, if Cargo's `messages` say that this
+/// build made it. One that's only there can be from an earlier build, or from another project.
+fn made_by_cargo(messages: impl BufRead, path: &Path) -> Option<PathBuf> {
+    let mut made: Vec<PathBuf> = messages
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
+        .flat_map(|message| message["filenames"].as_array().cloned().unwrap_or_default())
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .filter(|file| file.ends_with(path))
+        .collect();
+    made.dedup();
+    // It can be configured to build for several platforms at once. Then none of the files is the one at `path`...
+    made.pop().filter(|_| made.is_empty())
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {
@@ -500,8 +642,109 @@ fn append_rustflag(existing: Option<&str>, flag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_rustflag, parse_profile, parse_target};
+    use std::fs;
+    use std::path::Path;
+
+    use super::{
+        append_rustflag, collect_artifact, made_by_cargo, parse_profile, parse_target,
+        within_target_dir,
+    };
     use laravel_wasi_manifest::{BuildProfile, TargetKind};
+
+    #[test]
+    fn what_cargo_builds_elsewhere_is_copied_to_where_the_manifest_has_it() {
+        let dir = std::env::temp_dir().join(format!("laravel-wasi-target-{}", std::process::id()));
+        let path = "wasm32-wasip2/release/app.wasm";
+        let artifact = dir.join("app/target").join(path);
+        let build = |target_dir: &str, contents: &str| {
+            let built = dir.join("app").join(target_dir).join(path);
+            fs::create_dir_all(built.parent().unwrap()).unwrap();
+            fs::write(&built, contents).unwrap();
+            collect_artifact(&built, &artifact).unwrap();
+            fs::read_to_string(&artifact).unwrap()
+        };
+
+        fs::create_dir_all(dir.join("app")).unwrap();
+        assert_eq!(build("../shared", "first"), "first");
+        assert_eq!(build("../shared", "second"), "second");
+        assert_eq!(build("target", "in place"), "in place");
+        assert_eq!(build("../app/target", "in place"), "in place");
+
+        // Two builds at once: whichever ends last, the file is whole.
+        let contents = ["a".repeat(1 << 20), "b".repeat(1 << 21)];
+        std::thread::scope(|scope| {
+            for (index, contents) in contents.iter().enumerate() {
+                let built = dir.join(format!("built-{index}"));
+                fs::write(&built, contents).unwrap();
+                let artifact = &artifact;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        collect_artifact(&built, artifact).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(contents.contains(&fs::read_to_string(&artifact).unwrap()));
+
+        // One that can't be put in place leaves nothing behind either.
+        fs::create_dir_all(artifact.with_file_name("taken/by-a-directory")).unwrap();
+        let taken = artifact.with_file_name("taken");
+        assert!(collect_artifact(&dir.join("built-0"), &taken).is_err());
+        let mut left: Vec<_> = fs::read_dir(artifact.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["app.wasm", "app.wasm.copied-from", "taken"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_paths_in_a_target_directory_are_cargos() {
+        let project = Path::new("/home/target/app");
+        for (component, within) in [
+            ("target/release/app.wasm", Some("release/app.wasm")),
+            ("../../target/release/app.wasm", Some("release/app.wasm")),
+            ("target/app.wasm", None),
+            ("dist/app.wasm", None),
+            ("dist/target/app.wasm", None),
+            ("/srv/target/app.wasm", None),
+        ] {
+            assert_eq!(
+                within_target_dir(project, &project.join(component)),
+                within.map(Path::new),
+                "{component}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_made_the_one_file_that_cargo_lists_for_the_path() {
+        let path = Path::new("release/app");
+        for (files, made) in [
+            (
+                &["/t/release/app", "/t/release/app"][..],
+                Some("/t/release/app"),
+            ),
+            (
+                &["/t/release/build-script", "/t/linux/release/app"],
+                Some("/t/linux/release/app"),
+            ),
+            (&["/t/linux/release/app", "/t/darwin/release/app"], None),
+            (&["/t/debug/app", "/t/release/my-app"], None),
+        ] {
+            let messages: String = files
+                .iter()
+                .map(|file| format!("{{\"filenames\":[\"{file}\"]}}\nnot a message\n"))
+                .collect();
+            assert_eq!(
+                made_by_cargo(messages.as_bytes(), path).as_deref(),
+                made.map(Path::new),
+                "{files:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_dry_run_quotes_what_a_shell_would_change() {

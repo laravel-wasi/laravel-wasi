@@ -24,6 +24,7 @@ getrandom = "0.4"
 laravel-wasi-host-core = { path = "../host/core" }
 laravel-wasi-manifest = { path = "../crates/manifest" }
 pluralizer = "0.6"
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
 tracing = "0.1"
