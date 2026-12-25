@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
 
@@ -461,8 +462,16 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
     if let (Some(artifact), "cargo") = (&plan.expected_artifact, spec.program.as_str()) {
         let built = within_target_dir(&plan.project_dir, artifact)
             .and_then(|path| Some(cargo_target_dir(&plan.project_dir)?.join(path)));
-        if let Some(built) = built.filter(|built| built.is_file()) {
-            collect_artifact(&built, artifact)?;
+        // The build itself succeeded, and its result is there to use, even in a read-only project.
+        if let Some(built) = built.filter(|built| built.is_file())
+            && let Err(e) = collect_artifact(&built, artifact)
+        {
+            eprintln!(
+                "Warning: couldn't copy `{}` to `{}`, where the other commands look for it: {e}",
+                built.display(),
+                artifact.display()
+            );
+            return Ok(Some(built));
         }
     }
 
@@ -480,7 +489,7 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
 /// Copies what Cargo built to `artifact`, where `laravel.toml` has it and every other command and host
 /// looks for it. Cargo builds elsewhere when `CARGO_TARGET_DIR`, its configuration or a workspace moves
 /// its target directory.
-fn collect_artifact(built: &Path, artifact: &Path) -> Result<(), String> {
+fn collect_artifact(built: &Path, artifact: &Path) -> std::io::Result<()> {
     // Its own directory, however each path names it. A copy would empty the file.
     if let (Ok(built), Ok(artifact)) = (built.canonicalize(), artifact.canonicalize())
         && built == artifact
@@ -488,21 +497,25 @@ fn collect_artifact(built: &Path, artifact: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    // Renamed into place, so a host that is running the last build keeps the file it has open.
+    if let Some(dir) = artifact.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // Renamed into place, so nobody reads half a file, under a name that no build running at the same
+    // time uses.
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let mut partial = artifact.as_os_str().to_owned();
-    partial.push(".partial");
-    artifact
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::copy(built, &partial))
-        .and_then(|_| fs::rename(&partial, artifact))
-        .map_err(|e| {
-            format!(
-                "couldn't copy `{}` to `{}`: {e}",
-                built.display(),
-                artifact.display()
-            )
-        })
+    partial.push(format!(
+        ".{}-{}.partial",
+        std::process::id(),
+        since_epoch.as_nanos()
+    ));
+    let copied = fs::copy(built, &partial).and_then(|_| fs::rename(&partial, artifact));
+    if copied.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    copied
 }
 
 /// The part of an artifact's path below the `target/` of the project or of its workspace, or `None` for
@@ -586,11 +599,33 @@ mod tests {
         assert_eq!(build("../shared", "second"), "second");
         assert_eq!(build("target", "in place"), "in place");
         assert_eq!(build("../app/target", "in place"), "in place");
-        assert_eq!(
-            fs::read_dir(artifact.parent().unwrap()).unwrap().count(),
-            1,
-            "no partial copy is left"
-        );
+
+        // Two builds at once: whichever ends last, the file is whole.
+        let contents = ["a".repeat(1 << 20), "b".repeat(1 << 21)];
+        std::thread::scope(|scope| {
+            for (index, contents) in contents.iter().enumerate() {
+                let built = dir.join(format!("built-{index}"));
+                fs::write(&built, contents).unwrap();
+                let artifact = &artifact;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        collect_artifact(&built, artifact).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(contents.contains(&fs::read_to_string(&artifact).unwrap()));
+
+        // One that can't be put in place leaves nothing behind either.
+        fs::create_dir_all(artifact.with_file_name("taken/by-a-directory")).unwrap();
+        let taken = artifact.with_file_name("taken");
+        assert!(collect_artifact(&dir.join("built-0"), &taken).is_err());
+        let mut left: Vec<_> = fs::read_dir(artifact.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["app.wasm", "taken"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
