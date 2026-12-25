@@ -598,14 +598,17 @@ fn within_target_dir<'a>(project_dir: &Path, artifact: &'a Path) -> Option<&'a P
 /// The file at `path` in Cargo's target directory, wherever that is, if Cargo's `messages` say that this
 /// build made it. One that's only there can be from an earlier build, or from another project.
 fn made_by_cargo(messages: impl BufRead, path: &Path) -> Option<PathBuf> {
-    messages
+    let mut made: Vec<PathBuf> = messages
         .split(b'\n')
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
         .flat_map(|message| message["filenames"].as_array().cloned().unwrap_or_default())
         .filter_map(|file| file.as_str().map(PathBuf::from))
         .filter(|file| file.ends_with(path))
-        .last()
+        .collect();
+    made.dedup();
+    // It can be configured to build for several platforms at once. Then none of the files is the one at `path`...
+    made.pop().filter(|_| made.is_empty())
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {
@@ -643,7 +646,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        append_rustflag, collect_artifact, parse_profile, parse_target, within_target_dir,
+        append_rustflag, collect_artifact, made_by_cargo, parse_profile, parse_target,
+        within_target_dir,
     };
     use laravel_wasi_manifest::{BuildProfile, TargetKind};
 
@@ -711,6 +715,33 @@ mod tests {
                 within_target_dir(project, &project.join(component)),
                 within.map(Path::new),
                 "{component}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_made_the_one_file_that_cargo_lists_for_the_path() {
+        let path = Path::new("release/app");
+        for (files, made) in [
+            (
+                &["/t/release/app", "/t/release/app"][..],
+                Some("/t/release/app"),
+            ),
+            (
+                &["/t/release/build-script", "/t/linux/release/app"],
+                Some("/t/linux/release/app"),
+            ),
+            (&["/t/linux/release/app", "/t/darwin/release/app"], None),
+            (&["/t/debug/app", "/t/release/my-app"], None),
+        ] {
+            let messages: String = files
+                .iter()
+                .map(|file| format!("{{\"filenames\":[\"{file}\"]}}\nnot a message\n"))
+                .collect();
+            assert_eq!(
+                made_by_cargo(messages.as_bytes(), path).as_deref(),
+                made.map(Path::new),
+                "{files:?}"
             );
         }
     }
