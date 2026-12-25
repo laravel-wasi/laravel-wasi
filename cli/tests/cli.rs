@@ -693,61 +693,49 @@ fn commands_say_when_they_use_an_old_component() {
     .unwrap();
     let cargo = dir.join("bin/cargo");
     fs::create_dir_all(dir.join("bin")).unwrap();
-    fs::write(
-        &cargo,
-        "#!/bin/sh\n[ \"$1\" = build ] || eval \"$METADATA\"\n",
-    )
-    .unwrap();
+    fs::write(&cargo, "#!/bin/sh\necho \"$MESSAGE\"\n").unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    let laravel_wasi = |args: &[&str], metadata: &str| {
+    let laravel_wasi = |args: &[&str], made: &std::path::Path| {
         let path = std::env::var("PATH").unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_laravel-wasi"))
             .args(args)
             .current_dir(dir.join("app"))
             .env("PATH", format!("{}:{path}", dir.join("bin").display()))
-            .env("METADATA", metadata)
+            .env(
+                "MESSAGE",
+                format!(r#"{{"filenames": ["{}"]}}"#, made.display()),
+            )
             .output()
             .unwrap();
         String::from_utf8(output.stderr).unwrap()
     };
-    let builds = |name: &str| {
-        format!(
-            r#"echo '{{"target_directory": "{}", "packages": [{{"targets": [{{"name": "{name}"}}]}}]}}'"#,
-            dir.join("shared").display()
-        )
-    };
-    let shared = builds("app");
 
-    // Cargo doesn't say where it builds...
-    let error = laravel_wasi(&["build"], "echo 'no such toolchain' >&2; exit 1");
-    assert!(error.contains("no such toolchain"), "{error}");
-    // ...or didn't build what the manifest names...
-    let error = laravel_wasi(&["build"], &shared);
-    assert!(error.contains("is from an earlier one"), "{error}");
-    // ...as when another project that shares the directory did...
+    // Cargo didn't build what the manifest names, though another project that shares the directory did...
     fs::write(&built, "another").unwrap();
-    let error = laravel_wasi(&["build"], &builds("other"));
+    let error = laravel_wasi(&["build"], &built.with_file_name("libapp.rlib"));
     assert!(error.contains("is from an earlier one"), "{error}");
     assert_eq!(fs::read_to_string(&artifact).unwrap(), "old");
 
     // ...and once it did, that's copied, until it's built again without `laravel-wasi build`.
     fs::write(&built, "new").unwrap();
-    assert_eq!(laravel_wasi(&["build"], &shared), "");
+    assert_eq!(laravel_wasi(&["build"], &built), "");
     assert_eq!(fs::read_to_string(&artifact).unwrap(), "new");
-    let outdated = |args: &[&str]| laravel_wasi(args, "exit 1").contains("is newer than");
     let commands: [&[&str]; 3] = [
         &["route:list"],
         &["serve", "--no-build", "--no-watch"],
         &["package", "oci", "--force"],
     ];
-    let outdated = || commands.map(&outdated);
+    let outdated = || {
+        commands.map(|command| laravel_wasi(command, &built).contains("has changed since it was"))
+    };
     assert_eq!(outdated(), [false; 3]);
-    let copied = fs::File::options().write(true).open(&artifact).unwrap();
+    // Cargo can also bring back an earlier build, with its earlier time.
     let earlier =
         fs::metadata(&built).unwrap().modified().unwrap() - std::time::Duration::from_secs(5);
-    copied.set_modified(earlier).unwrap();
+    let file = fs::File::options().write(true).open(&built).unwrap();
+    file.set_modified(earlier).unwrap();
     assert_eq!(outdated(), [true; 3]);
-    laravel_wasi(&["build"], &shared);
+    assert_eq!(laravel_wasi(&["build"], &built), "");
     assert_eq!(outdated(), [false; 3]);
 
     let _ = fs::remove_dir_all(&dir);

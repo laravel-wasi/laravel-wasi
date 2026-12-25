@@ -228,7 +228,8 @@ tick_interval_secs = 60
 - `max_time_ms` limits how long a tick runs jobs. A job still running at its end is stopped: if it's
   the first job the tick ran, it counts as timed out, and otherwise it goes back to the queue for the
   next tick. Set it above the time your longest job takes, but well below `limits.request_timeout_ms`:
-  a job that fails for good then runs its `failed` hook, for up to as long again.
+  a job that fails for good then runs its `failed` hook, for up to as long again, and the callbacks of a
+  batch whose last job succeeds have no limit of their own.
 - **Schedule ticks** send signed `POST /__laravel/schedule/run` ticks every `tick_interval_secs`
   (with missed ticks skipped).
 - Both sign with `LARAVEL_WASI_INTERNAL_KEY` (or a key derived from `APP_KEY`), the same as
