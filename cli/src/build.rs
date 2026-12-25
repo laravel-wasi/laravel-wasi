@@ -444,7 +444,7 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         .as_deref()
         .filter(|_| spec.program == "cargo")
         .and_then(|artifact| within_target_dir(&plan.project_dir, artifact))
-        .map(|path| cargo_target_dir(&plan.project_dir).map(|dir| dir.join(path)));
+        .map(|path| cargo_artifact(&plan.project_dir, path));
 
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&spec.dir).args(&spec.args);
@@ -472,7 +472,7 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
     if let (Some(artifact), Some(built)) = (&plan.expected_artifact, built) {
         let place = artifact.display();
         match built {
-            Ok(built) if built.is_file() => {
+            Ok(Some(built)) if built.is_file() => {
                 // The build itself succeeded, and its result is there to use, even in a read-only project.
                 if let Err(e) = collect_artifact(&built, artifact) {
                     eprintln!(
@@ -482,10 +482,11 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
                     return Ok(Some(built));
                 }
             }
-            Ok(built) if artifact.is_file() => eprintln!(
-                "Warning: this build made no `{}`, so `{place}` is from an earlier one",
-                built.display()
-            ),
+            Ok(_) if artifact.is_file() => {
+                eprintln!(
+                    "Warning: this build didn't make `{place}`, which is from an earlier one"
+                );
+            }
             Ok(_) => {}
             Err(e) => eprintln!(
                 "Warning: couldn't find out where Cargo builds, so `{place}` may be missing or from an \
@@ -576,8 +577,9 @@ fn within_target_dir<'a>(project_dir: &Path, artifact: &'a Path) -> Option<&'a P
     path.strip_prefix("target").ok()
 }
 
-/// The directory that Cargo builds the project in.
-fn cargo_target_dir(project_dir: &Path) -> Result<PathBuf, String> {
+/// Where Cargo puts the artifact at `path` in its target directory, or `None` when nothing here has its
+/// name. Another project that shares the directory can have left a file there all the same.
+fn cargo_artifact(project_dir: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
     let output = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(project_dir)
@@ -588,10 +590,24 @@ fn cargo_target_dir(project_dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("`cargo metadata` failed: {}", error.trim()));
     }
 
-    serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        .ok()
-        .and_then(|metadata| Some(metadata["target_directory"].as_str()?.into()))
-        .ok_or_else(|| "`cargo metadata` printed something else".to_owned())
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("`cargo metadata` printed something else: {e}"))?;
+    let target_dir = metadata["target_directory"]
+        .as_str()
+        .ok_or("`cargo metadata` named no target directory")?;
+    let items = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+    // A library's file has underscores for the hyphens in its name.
+    let same_name = |name: &str| name.replace('-', "_");
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(same_name);
+    let is_built = items(&metadata["packages"])
+        .iter()
+        .flat_map(|package| items(&package["targets"]))
+        .any(|target| target["name"].as_str().map(same_name) == name);
+
+    Ok(is_built.then(|| Path::new(target_dir).join(path)))
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {

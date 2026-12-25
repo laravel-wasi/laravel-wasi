@@ -710,10 +710,13 @@ fn commands_say_when_they_use_an_old_component() {
             .unwrap();
         String::from_utf8(output.stderr).unwrap()
     };
-    let shared = format!(
-        "echo '{{\"target_directory\": \"{}\"}}'",
-        dir.join("shared").display()
-    );
+    let builds = |name: &str| {
+        format!(
+            r#"echo '{{"target_directory": "{}", "packages": [{{"targets": [{{"name": "{name}"}}]}}]}}'"#,
+            dir.join("shared").display()
+        )
+    };
+    let shared = builds("app");
 
     // Cargo doesn't say where it builds...
     let error = laravel_wasi(&["build"], "echo 'no such toolchain' >&2; exit 1");
@@ -721,21 +724,31 @@ fn commands_say_when_they_use_an_old_component() {
     // ...or didn't build what the manifest names...
     let error = laravel_wasi(&["build"], &shared);
     assert!(error.contains("is from an earlier one"), "{error}");
+    // ...as when another project that shares the directory did...
+    fs::write(&built, "another").unwrap();
+    let error = laravel_wasi(&["build"], &builds("other"));
+    assert!(error.contains("is from an earlier one"), "{error}");
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "old");
 
     // ...and once it did, that's copied, until it's built again without `laravel-wasi build`.
     fs::write(&built, "new").unwrap();
     assert_eq!(laravel_wasi(&["build"], &shared), "");
     assert_eq!(fs::read_to_string(&artifact).unwrap(), "new");
     let outdated = |args: &[&str]| laravel_wasi(args, "exit 1").contains("is newer than");
-    let (console, serve) = (["route:list"], ["serve", "--no-build", "--no-watch"]);
-    assert!(!outdated(&console) && !outdated(&serve));
+    let commands: [&[&str]; 3] = [
+        &["route:list"],
+        &["serve", "--no-build", "--no-watch"],
+        &["package", "oci", "--force"],
+    ];
+    let outdated = || commands.map(&outdated);
+    assert_eq!(outdated(), [false; 3]);
     let copied = fs::File::options().write(true).open(&artifact).unwrap();
     let earlier =
         fs::metadata(&built).unwrap().modified().unwrap() - std::time::Duration::from_secs(5);
     copied.set_modified(earlier).unwrap();
-    assert!(outdated(&console) && outdated(&serve));
+    assert_eq!(outdated(), [true; 3]);
     laravel_wasi(&["build"], &shared);
-    assert!(!outdated(&console) && !outdated(&serve));
+    assert_eq!(outdated(), [false; 3]);
 
     let _ = fs::remove_dir_all(&dir);
 }
