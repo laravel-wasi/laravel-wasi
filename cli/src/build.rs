@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
@@ -506,15 +507,17 @@ fn collect_artifact(built: &Path, artifact: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     // Renamed into place, so nobody reads half a file, under a name that no build running at the same
-    // time uses.
+    // time uses. The time alone won't do: two copies can start within one tick of the clock.
+    static COPIES: AtomicU64 = AtomicU64::new(0);
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let mut partial = artifact.as_os_str().to_owned();
     partial.push(format!(
-        ".{}-{}.partial",
+        ".{}-{}-{}.partial",
         std::process::id(),
-        since_epoch.as_nanos()
+        since_epoch.as_nanos(),
+        COPIES.fetch_add(1, Ordering::Relaxed)
     ));
     let copied = fs::copy(built, &partial).and_then(|_| fs::rename(&partial, artifact));
     if copied.is_err() {
