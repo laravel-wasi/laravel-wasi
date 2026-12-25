@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use laravel_wasi_manifest::{BuildProfile, Manifest, TargetKind};
 
@@ -437,7 +437,7 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
 
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&spec.dir).args(&spec.args);
-    for (k, v) in spec.env {
+    for (k, v) in &spec.env {
         cmd.env(k, v);
     }
 
@@ -458,6 +458,14 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         ));
     }
 
+    if let (Some(artifact), "cargo") = (&plan.expected_artifact, spec.program.as_str()) {
+        let built = within_target_dir(&plan.project_dir, artifact)
+            .and_then(|path| Some(cargo_target_dir(&plan.project_dir)?.join(path)));
+        if let Some(built) = built.filter(|built| built.is_file()) {
+            collect_artifact(&built, artifact)?;
+        }
+    }
+
     // A `build.command` runs in the project, not in `workers/`, and may leave the Worker in either.
     // The newer one is the one it just built.
     let in_project = (plan.target == TargetKind::Workers && plan.custom_command.is_some())
@@ -467,6 +475,58 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         .chain(plan.expected_artifact.clone())
         .filter(|path| path.is_file())
         .max_by_key(|path| fs::metadata(path).and_then(|file| file.modified()).ok()))
+}
+
+/// Copies what Cargo built to `artifact`, where `laravel.toml` has it and every other command and host
+/// looks for it. Cargo builds elsewhere when `CARGO_TARGET_DIR`, its configuration or a workspace moves
+/// its target directory.
+fn collect_artifact(built: &Path, artifact: &Path) -> Result<(), String> {
+    // Its own directory, however each path names it. A copy would empty the file.
+    if let (Ok(built), Ok(artifact)) = (built.canonicalize(), artifact.canonicalize())
+        && built == artifact
+    {
+        return Ok(());
+    }
+
+    // Renamed into place, so a host that is running the last build keeps the file it has open.
+    let mut partial = artifact.as_os_str().to_owned();
+    partial.push(".partial");
+    artifact
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::copy(built, &partial))
+        .and_then(|_| fs::rename(&partial, artifact))
+        .map_err(|e| {
+            format!(
+                "couldn't copy `{}` to `{}`: {e}",
+                built.display(),
+                artifact.display()
+            )
+        })
+}
+
+/// The part of an artifact's path below the `target/` of the project or of its workspace, or `None` for
+/// one that isn't there, which something else than Cargo puts in its place.
+fn within_target_dir<'a>(project_dir: &Path, artifact: &'a Path) -> Option<&'a Path> {
+    let mut path = artifact.strip_prefix(project_dir).ok()?;
+    while let Ok(rest) = path.strip_prefix("..") {
+        path = rest;
+    }
+
+    path.strip_prefix("target").ok()
+}
+
+/// The directory that Cargo builds the project in.
+fn cargo_target_dir(project_dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(project_dir)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+
+    Some(metadata["target_directory"].as_str()?.into())
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {
@@ -500,8 +560,58 @@ fn append_rustflag(existing: Option<&str>, flag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_rustflag, parse_profile, parse_target};
+    use std::fs;
+    use std::path::Path;
+
+    use super::{
+        append_rustflag, collect_artifact, parse_profile, parse_target, within_target_dir,
+    };
     use laravel_wasi_manifest::{BuildProfile, TargetKind};
+
+    #[test]
+    fn what_cargo_builds_elsewhere_is_copied_to_where_the_manifest_has_it() {
+        let dir = std::env::temp_dir().join(format!("laravel-wasi-target-{}", std::process::id()));
+        let path = "wasm32-wasip2/release/app.wasm";
+        let artifact = dir.join("app/target").join(path);
+        let build = |target_dir: &str, contents: &str| {
+            let built = dir.join("app").join(target_dir).join(path);
+            fs::create_dir_all(built.parent().unwrap()).unwrap();
+            fs::write(&built, contents).unwrap();
+            collect_artifact(&built, &artifact).unwrap();
+            fs::read_to_string(&artifact).unwrap()
+        };
+
+        fs::create_dir_all(dir.join("app")).unwrap();
+        assert_eq!(build("../shared", "first"), "first");
+        assert_eq!(build("../shared", "second"), "second");
+        assert_eq!(build("target", "in place"), "in place");
+        assert_eq!(build("../app/target", "in place"), "in place");
+        assert_eq!(
+            fs::read_dir(artifact.parent().unwrap()).unwrap().count(),
+            1,
+            "no partial copy is left"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_paths_in_a_target_directory_are_cargos() {
+        let project = Path::new("/home/target/app");
+        for (component, within) in [
+            ("target/release/app.wasm", Some("release/app.wasm")),
+            ("../../target/release/app.wasm", Some("release/app.wasm")),
+            ("dist/app.wasm", None),
+            ("dist/target/app.wasm", None),
+            ("/srv/target/app.wasm", None),
+        ] {
+            assert_eq!(
+                within_target_dir(project, &project.join(component)),
+                within.map(Path::new),
+                "{component}"
+            );
+        }
+    }
 
     #[test]
     fn a_dry_run_quotes_what_a_shell_would_change() {
