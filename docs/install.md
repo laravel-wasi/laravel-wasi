@@ -65,6 +65,8 @@ laravel-wasi build --target workers --release
 laravel-wasi build --target native --release
 ```
 
+When Cargo builds in another directory, such as with `CARGO_TARGET_DIR` set, `build` and `serve` copy the component to where `laravel.toml` has it. Give each checkout of an application a target directory of its own. Cargo takes two checkouts in one directory for the same project, so either can get the other's code, and a plain `cargo run` mixes them up as well.
+
 The Workers build is made from the application's `workers/` crate. To run it on your machine with the settings of your `.env`, and build it again when you change the application:
 
 ```sh
