@@ -132,14 +132,16 @@ pub(crate) fn find_manifest(explicit: Option<&Path>) -> Result<PathBuf, String> 
 /// above it is used, as that checkout's build scripts are; `build` says so when it does. Set
 /// `WASI_SDK_PATH` to choose another.
 pub(crate) fn find_wasi_sdk(start_dir: Option<&Path>) -> Option<PathBuf> {
+    // The compiler runs in other directories, which a relative path would start from.
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(path) = std::env::var("WASI_SDK_PATH") {
-        let dir = PathBuf::from(path);
+        let dir = absolute(Path::new(&path));
         if dir.join("bin/clang").is_file() {
             return Some(dir);
         }
     }
     if let Some(start) = start_dir {
-        for ancestor in start.ancestors() {
+        for ancestor in absolute(start).ancestors() {
             let candidate = ancestor.join(".wasi-sdk");
             if candidate.join("bin/clang").is_file() {
                 return Some(candidate);

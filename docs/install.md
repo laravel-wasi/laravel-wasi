@@ -49,6 +49,8 @@ cargo run -p laravel-wasi-cli -- new my-app
 cd my-app
 ```
 
+The project takes the framework and `laravel-wasi`'s other crates from this repository's default branch. Its `Cargo.lock` files keep the commit of the first build until you run `cargo update`, in the project and in its `workers/` directory. To build on a local checkout instead, pass its `framework/` directory as `--framework-path`.
+
 Start the development server with automatic watch/rebuild:
 
 ```sh
@@ -63,6 +65,12 @@ laravel-wasi build --target workers --release
 laravel-wasi build --target native --release
 ```
 
+The Workers build is made from the application's `workers/` crate. To run it on your machine with the settings of your `.env`, and build it again when you change the application:
+
+```sh
+(cd workers && npx wrangler dev --env-file ../.env)
+```
+
 ## 3. Run console commands and migrations
 
 Against a local manifest or a remote component URL (Spin / `wasmtime serve`):
@@ -72,11 +80,10 @@ laravel-wasi-host console --manifest laravel.toml -- migrate --force
 laravel-wasi-host console --manifest laravel.toml -- route:list
 ```
 
-For Cloudflare Workers (D1), apply SQL migrations with Wrangler:
+For Cloudflare Workers (D1), apply SQL migrations with Wrangler. A new application has no database until you uncomment `[[d1_databases]]` in `workers/wrangler.toml` and add `DATABASE_URL = "d1://DB"` to its `[vars]`; the SQL files go in `workers/migrations/`.
 
 ```sh
-cd workers
-npx wrangler d1 migrations apply DB --local
+(cd workers && npx wrangler d1 migrations apply DB --local)
 ```
 
 ## 4. Package for deployment

@@ -1,6 +1,6 @@
 # Project Structure
 
-A `laravel-wasi` application keeps the standard `laravel/rust` layout and adds a single manifest (`laravel.toml`) plus an optional thin `workers/` wrapper crate for Cloudflare Workers.
+A `laravel-wasi` application keeps the standard `laravel/rust` layout and adds a single manifest (`laravel.toml`) plus a thin `workers/` crate that runs it on Cloudflare Workers. `laravel-wasi new` creates both, and `laravel-wasi build --target workers` builds the `workers/` crate.
 
 ## Starter application layout (`starter/`)
 
@@ -30,6 +30,14 @@ starter/
     ├── migrations/            # SQL migrations applied by `wrangler d1 migrations apply`
     └── src/lib.rs             # Registers D1/KV/R2 platform bindings and delegates to `app::app::configure()`
 ```
+
+### Adding the Worker to an existing application
+
+Applications made by `laravel-wasi new` before it created a `workers/` crate can't be built for Workers until they have one:
+
+1. Make a new project with the same name in another directory, such as `laravel-wasi new my-app --path /tmp`.
+2. Copy its `workers/` directory into your application, and the `/workers/` lines of its `.gitignore` into yours.
+3. In your application's `Cargo.toml`, replace every `laravel` dependency with the new project's, then add back any features you had enabled. They choose the runtime and the database driver for each target, and take the framework from the same repository as `workers/`.
 
 ## Configuration (`laravel.toml`)
 

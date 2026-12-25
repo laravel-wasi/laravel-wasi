@@ -20,15 +20,16 @@ Kinds:
   make:model <Name>       Create src/models/<name>.rs
     --migration           Also create a create_<table>_table migration
     --factory             Include a #[factory(<Name>)] struct
-    --policy              Include a #[policy] struct
+    --policy              Include a policy for the model, which denies everything until you fill it in
   make:handler <Name>     Create src/http/handlers/<name>.rs
     --resource            Include index, show, store, update, destroy handlers
   make:migration <name>   Create database/migrations/<timestamp>_<name>.rs
     --create <table>      Emit a tx.schema().create(<table>, ...) stub
   make:job <Name>         Create src/jobs/<name>.rs
   make:middleware <Name>  Create src/http/middleware/<name>.rs
-  make:policy <Name>      Create src/policies/<name>.rs
-    --model <Model>       Model type name for the policy methods
+  make:policy <Name>      Create src/policies/<name>.rs, which denies everything until you fill it in
+    --model <Model>       The model it is for [default: the one named like the policy, if it exists]
+                          Policies need a User model that derives Authenticatable
   make:command <Name>     Create src/console/<name>.rs
     --signature <sig>     Command signature (default: app:<kebab-name>)
 
@@ -36,6 +37,18 @@ Common options:
   --path <dir>            Project root directory [default: .]
   --force                 Overwrite existing files
   -h, --help              Show this help";
+
+/// The model of the application's users, whom policies check.
+const USER: &str = "User";
+
+/// Rust's keywords, those it reserves for later included.
+const KEYWORDS: [&str; 51] = [
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
 
 /// Dispatches a `make:*` subcommand.
 pub fn run(command: &str, args: &[String]) -> Result<(), String> {
@@ -84,6 +97,7 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
     }
 
     let raw_name = name.ok_or_else(|| format!("`{command}` requires a name\n\n{USAGE}"))?;
+    let has_policy = command == "make:policy" || (command == "make:model" && with_policy);
     let created = match command {
         "make:model" => make_model(
             &root,
@@ -110,6 +124,12 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
     for path in created {
         println!("created {}", path.display());
     }
+    if has_policy {
+        println!(
+            "The policy uses `crate::models::{USER}`, and its own model if it has one. Export both from \
+             src/models/mod.rs, and derive `laravel::auth::Authenticatable` for `{USER}`."
+        );
+    }
     Ok(())
 }
 
@@ -121,20 +141,23 @@ fn make_model(
     with_policy: bool,
     force: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let type_name = to_pascal_case(raw_name)?;
+    let type_name = module_type_name(raw_name)?;
     let module_name = to_snake_case(&type_name);
     let mut out = Vec::new();
 
     let mut content = String::new();
+    if with_policy {
+        content.push_str("use laravel::auth::policy;\n");
+    }
     if with_factory {
         content.push_str("use laravel::model::{Faker, IntoCreate, create, factory, model};\n");
     } else {
         content.push_str("use laravel::model::model;\n");
     }
-    if with_policy {
-        content.push_str("use laravel::auth::policy;\n");
-    }
     content.push_str("use laravel::time::Timestamp;\n\n");
+    if with_policy && type_name != USER {
+        content.push_str(&format!("use crate::models::{USER};\n\n"));
+    }
     content.push_str(&format!(
         "#[model]\n\
          pub struct {type_name} {{\n\
@@ -157,15 +180,8 @@ fn make_model(
     }
 
     if with_policy {
-        content.push_str(&format!(
-            "\n#[policy]\n\
-             pub struct {type_name}Policy;\n\n\
-             impl {type_name}Policy {{\n\
-             \x20   pub fn view(&self, _model: &{type_name}) -> bool {{\n\
-             \x20       true\n\
-             \x20   }}\n\
-             }}\n"
-        ));
+        content.push('\n');
+        content.push_str(&policy(&format!("{type_name}Policy"), Some(&type_name)));
     }
 
     let model_path = root.join("src/models").join(format!("{module_name}.rs"));
@@ -187,7 +203,7 @@ fn make_handler(
     resource: bool,
     force: bool,
 ) -> Result<PathBuf, String> {
-    let pascal = to_pascal_case(raw_name)?;
+    let pascal = module_type_name(raw_name)?;
     let module_name = to_snake_case(&pascal);
     let content = if resource {
         format!(
@@ -272,14 +288,18 @@ fn make_migration(
 }
 
 fn make_job(root: &Path, raw_name: &str, force: bool) -> Result<PathBuf, String> {
-    let type_name = to_pascal_case(raw_name)?;
+    let type_name = module_type_name(raw_name)?;
+    if type_name == "Queueable" {
+        return Err("`Queueable` is what a job derives, so it can't be a job's name".into());
+    }
     let module_name = to_snake_case(&type_name);
     let content = format!(
-        "use serde::{{Deserialize, Serialize}};\n\n\
-         #[derive(Debug, Clone, Serialize, Deserialize)]\n\
+        "use laravel::queue::{{Queueable, job}};\n\n\
+         #[derive(Queueable)]\n\
          pub struct {type_name};\n\n\
+         #[job]\n\
          impl {type_name} {{\n\
-         \x20   pub async fn handle(&self) -> laravel::Result<()> {{\n\
+         \x20   async fn handle(self) -> laravel::Result<()> {{\n\
          \x20       Ok(())\n\
          \x20   }}\n\
          }}\n"
@@ -290,10 +310,10 @@ fn make_job(root: &Path, raw_name: &str, force: bool) -> Result<PathBuf, String>
 }
 
 fn make_middleware(root: &Path, raw_name: &str, force: bool) -> Result<PathBuf, String> {
-    let pascal = to_pascal_case(raw_name)?;
-    let fn_name = to_snake_case(&pascal);
+    let fn_name = function_name(raw_name)?;
     let content = format!(
-        "use laravel::http::{{Next, Request, Response}};\n\n\
+        "use laravel::http::{{Next, Request, Response, middleware}};\n\n\
+         #[middleware]\n\
          pub async fn {fn_name}(request: Request, next: Next) -> Response {{\n\
          \x20   next.run(request).await\n\
          }}\n"
@@ -317,32 +337,70 @@ fn make_policy(
     }
     let module_name = to_snake_case(&type_name);
     let model = match model_name {
-        Some(m) => to_pascal_case(m)?,
+        Some(name) => Some(module_type_name(name)?),
         None => type_name
             .strip_suffix("Policy")
-            .unwrap_or(&type_name)
-            .to_owned(),
+            .filter(|name| {
+                let file = format!("{}.rs", to_snake_case(name));
+                root.join("src/models").join(file).is_file()
+            })
+            .map(ToOwned::to_owned),
+    };
+    let mut imports = vec![USER];
+    imports.extend(model.as_deref().filter(|name| *name != USER));
+    imports.sort_unstable();
+    let imports = match imports.as_slice() {
+        [one] => (*one).to_owned(),
+        several => format!("{{{}}}", several.join(", ")),
     };
     let content = format!(
         "use laravel::auth::policy;\n\n\
-         #[policy]\n\
-         pub struct {type_name};\n\n\
-         impl {type_name} {{\n\
-         \x20   pub fn view_any(&self) -> bool {{\n\
-         \x20       true\n\
-         \x20   }}\n\n\
-         \x20   pub fn create(&self) -> bool {{\n\
-         \x20       true\n\
-         \x20   }}\n\n\
-         \x20   // Replace `()` with `&crate::models::{model}` when binding to your model.\n\
-         \x20   pub fn update(&self, _model: &()) -> bool {{\n\
-         \x20       true\n\
-         \x20   }}\n\
-         }}\n"
+         use crate::models::{imports};\n\n\
+         {}",
+        policy(&type_name, model.as_deref())
     );
     let path = root.join("src/policies").join(format!("{module_name}.rs"));
     write_file(&path, &content, force)?;
+
     Ok(path)
+}
+
+/// A policy struct and the abilities of the usual actions, on `model` when it is for one. They deny
+/// everything, so forgetting to fill one in never lets anyone through.
+fn policy(type_name: &str, model: Option<&str>) -> String {
+    let record = model.map(|name| {
+        let mut argument = to_snake_case(name);
+        // A policy for users takes two of them: the one who acts, and the one acted on.
+        if argument == "user" {
+            argument = "model".to_owned();
+        }
+        format!(", _{argument}: &{name}")
+    });
+    let abilities: Vec<String> = [
+        ("view_any", Some("")),
+        ("view", record.as_deref()),
+        ("create", Some("")),
+        ("update", record.as_deref()),
+        ("delete", record.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(ability, record)| {
+        Some(format!(
+            "\x20   pub fn {ability}(_user: &{USER}{}) -> bool {{\n\
+             \x20       false\n\
+             \x20   }}\n",
+            record?
+        ))
+    })
+    .collect();
+    format!(
+        "pub struct {type_name};\n\n\
+         #[policy]\n\
+         impl {type_name} {{\n\
+         {}\
+         }}\n",
+        abilities.join("\n")
+    )
 }
 
 fn make_command(
@@ -351,8 +409,7 @@ fn make_command(
     signature: Option<&str>,
     force: bool,
 ) -> Result<PathBuf, String> {
-    let pascal = to_pascal_case(raw_name)?;
-    let fn_name = to_snake_case(&pascal);
+    let fn_name = function_name(raw_name)?;
     let sig = match signature {
         Some(s) => {
             validate_signature(s)?;
@@ -443,6 +500,29 @@ fn to_pascal_case(input: &str) -> Result<String, String> {
         return Err(format!("`{input}` is not a valid Rust identifier"));
     }
     Ok(out)
+}
+
+/// The name of a type whose module is named after it.
+fn module_type_name(raw_name: &str) -> Result<String, String> {
+    let name = to_pascal_case(raw_name)?;
+    // Other keywords can name a module as `r#match`, which these can't.
+    if ["Crate", "Self", "Super"].contains(&name.as_str()) {
+        return Err(format!(
+            "`{raw_name}` is a Rust keyword that can't name a module"
+        ));
+    }
+    Ok(name)
+}
+
+/// The name of a generated function, which is also its file's.
+fn function_name(raw_name: &str) -> Result<String, String> {
+    let name = to_snake_case(&to_pascal_case(raw_name)?);
+    if KEYWORDS.contains(&name.as_str()) {
+        return Err(format!(
+            "`{name}` is a Rust keyword, which can't be a function's name"
+        ));
+    }
+    Ok(name)
 }
 
 fn to_snake_case(input: &str) -> String {

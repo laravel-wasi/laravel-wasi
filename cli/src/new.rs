@@ -1,23 +1,27 @@
 //! `laravel-wasi new <name>` — scaffolds a new Laravel-WASI application ready to build and serve.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use base64::Engine as _;
 
+use crate::package::{toml_string, worker_name};
+
 const USAGE: &str = "\
 Usage: laravel-wasi new <name> [options]
 
-Scaffolds a new Laravel-WASI application with laravel.toml, routes, migrations,
-a sample console command, and your chosen frontend stack.
+Scaffolds a new Laravel-WASI application with laravel.toml, routes, a sample
+console command, your chosen frontend stack, and a workers/ crate that runs it
+on Cloudflare Workers.
 
 Options:
   --frontend <stack>        Frontend stack: inertia-react (default), inertia-vue,
                             inertia-svelte, or topcoat
   --path <dir>              Parent directory to create <name> in [default: .]
   --framework-path <path>   Point Cargo.toml at a local laravel-wasi/rust-framework checkout
+                            (a relative path starts from the current directory)
   --force                   Overwrite files if the target directory already exists
                             (an existing .env, and its APP_KEY, is kept)
   -h, --help                Show this help";
@@ -72,6 +76,8 @@ impl FromStr for Frontend {
 pub struct NewOptions {
     pub name: String,
     pub parent_dir: PathBuf,
+    /// A checkout of the framework to build on. A relative path starts from the project's directory,
+    /// while the one given to `--framework-path` starts from the current directory.
     pub framework_path: Option<PathBuf>,
     pub frontend: Frontend,
     pub force: bool,
@@ -105,7 +111,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "--frontend" => frontend = next(&mut i, "--frontend")?.parse()?,
                 "--path" => parent_dir = PathBuf::from(next(&mut i, "--path")?),
                 "--framework-path" => {
-                    framework_path = Some(PathBuf::from(next(&mut i, "--framework-path")?))
+                    let path = next(&mut i, "--framework-path")?;
+                    // In the project's files, a relative path would start from the project.
+                    let checkout = fs::canonicalize(&path)
+                        .map_err(|e| format!("couldn't find the framework in `{path}`: {e}"))?;
+                    framework_path = Some(checkout);
                 }
                 "--force" => force = true,
                 flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
@@ -159,29 +169,24 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
 
     let app_key = generate_app_key()?;
     let bin_name = opts.name.clone();
-    let framework_dep = match &opts.framework_path {
-        Some(path) => {
-            let escaped = path
-                .display()
-                .to_string()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"");
-            format!("path = \"{escaped}\"")
-        }
-        None => {
-            "git = \"https://github.com/laravel-wasi/rust-framework\", branch = \"wasi\"".to_owned()
-        }
+    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create `{}`: {e}", dir.display()))?;
+    let needed = match opts.frontend {
+        Frontend::Topcoat => &["platform", "topcoat"][..],
+        _ => &["platform"][..],
     };
+    let crates = Crates::new(&dir, opts.framework_path.as_deref(), needed);
 
-    let files: Vec<(&str, String)> = match opts.frontend {
-        Frontend::Topcoat => topcoat_files(
-            &bin_name,
-            &app_key,
-            &framework_dep,
-            opts.framework_path.as_deref(),
+    let (mut files, compiled) = match opts.frontend {
+        Frontend::Topcoat => (
+            topcoat_files(&bin_name, &app_key, &crates),
+            &["src", "database", "public/_topcoat"][..],
         ),
-        inertia_frontend => inertia_files(&bin_name, &app_key, &framework_dep, inertia_frontend),
+        inertia_frontend => (
+            inertia_files(&bin_name, &app_key, &crates, inertia_frontend),
+            &["src", "database", "resources/views", "public/build"][..],
+        ),
     };
+    files.extend(workers_files(&bin_name, &crates, compiled));
 
     for (rel, content) in files {
         let full = dir.join(rel);
@@ -198,30 +203,188 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn topcoat_bridge_dep(framework_path: Option<&Path>) -> String {
-    if let Some(fw) = framework_path
-        && let Some(repo_root) = fw.parent()
-    {
-        let local_bridge = repo_root.join("crates/topcoat");
-        if local_bridge.join("Cargo.toml").is_file() {
-            let escaped = local_bridge
-                .display()
-                .to_string()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"");
-            return format!("path = \"{escaped}\"");
-        }
-    }
-    "git = \"https://github.com/laravel-wasi/laravel-wasi\"".to_owned()
+/// The repository every crate of a new project comes from: `laravel-wasi`'s own, and the framework's,
+/// which is its `framework` submodule. Cargo treats one crate from two repositories as two crates,
+/// and the types of one framework aren't those of the other.
+const REPOSITORY: &str = "https://github.com/laravel-wasi/laravel-wasi";
+
+/// The framework's crates that `crates/platform` and `crates/topcoat` depend on, and where they are in it.
+const SHARED_CRATES: [(&str, &str); 7] = [
+    ("laravel-rust", ""),
+    ("laravel-rust-cache", "crates/cache"),
+    ("laravel-rust-core", "crates/core"),
+    ("laravel-rust-http", "crates/http"),
+    ("laravel-rust-queue", "crates/queue"),
+    ("laravel-wasi-rt", "crates/rt"),
+    ("sqlx-wasi", "crates/sqlx-wasi"),
+];
+
+/// Where the `Cargo.toml` files of a new project find the crates they depend on.
+struct Crates {
+    /// The checkout of the framework given as `--framework-path`.
+    framework: Option<PathBuf>,
+    /// The checkout of `laravel-wasi` that one is the submodule of.
+    laravel_wasi: Option<PathBuf>,
 }
 
-fn topcoat_files(
+impl Crates {
+    /// `project` is the project's directory, which a relative `framework` starts from, and `needed`
+    /// are the crates of `laravel-wasi` that it depends on.
+    fn new(project: &Path, framework: Option<&Path>, needed: &[&str]) -> Self {
+        // Its crates build on its submodule, so another framework next to them doesn't count.
+        let is_submodule_of = |around: &Path| {
+            let submodule = project.join(around).join("framework").canonicalize();
+            let given = framework.map(|framework| project.join(framework).canonicalize());
+            matches!((submodule, given), (Ok(submodule), Some(Ok(given))) if submodule == given)
+        };
+        Self {
+            framework: framework.map(Path::to_path_buf),
+            laravel_wasi: framework
+                .and_then(Path::parent)
+                .filter(|around| {
+                    let crates = project.join(around).join("crates");
+                    is_submodule_of(around)
+                        && needed
+                            .iter()
+                            .all(|name| crates.join(name).join("Cargo.toml").is_file())
+                })
+                .map(Path::to_path_buf),
+        }
+    }
+
+    /// The source of the framework's crate `name`, for the `Cargo.toml` in the project's directory `from`.
+    fn framework(&self, from: &str, name: &str) -> String {
+        crate_source(self.framework.as_deref(), from, name)
+    }
+
+    /// The source of `laravel-wasi`'s crate `name`.
+    fn laravel_wasi(&self, from: &str, name: &str) -> String {
+        crate_source(self.laravel_wasi.as_deref(), from, name)
+    }
+
+    /// Makes `laravel-wasi`'s crates use the given framework when it isn't their submodule.
+    fn patch(&self, from: &str) -> String {
+        if self.framework.is_none() || self.laravel_wasi.is_some() {
+            return String::new();
+        }
+        let mut patch = format!("\n[patch.\"{REPOSITORY}\"]\n");
+        for (name, path) in SHARED_CRATES {
+            let _ = writeln!(patch, "{name} = {{ {} }}", self.framework(from, path));
+        }
+        patch
+    }
+
+    /// The framework with a database, for each of the targets.
+    fn framework_by_target(&self) -> String {
+        let framework = self.framework("", "");
+        format!(
+            "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\n\
+             laravel = {{ package = \"laravel-rust\", {framework}, features = [\"database-sqlite\"] }}\n\n\
+             [target.'cfg(target_os = \"wasi\")'.dependencies]\n\
+             laravel = {{ package = \"laravel-rust\", {framework}, default-features = false, features = [\"runtime-wasi\", \"database-wasi\"] }}\n\n\
+             [target.'cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))'.dependencies]\n\
+             laravel = {{ package = \"laravel-rust\", {framework}, default-features = false, features = [\"runtime-workers\", \"database-wasi\"] }}\n"
+        )
+    }
+}
+
+fn crate_source(checkout: Option<&Path>, from: &str, name: &str) -> String {
+    let Some(checkout) = checkout else {
+        return format!("git = \"{REPOSITORY}\"");
+    };
+    // Joining an absolute checkout drops `from`, and collecting drops the slash an empty name leaves.
+    let path: PathBuf = Path::new(from)
+        .join(checkout)
+        .join(name)
+        .components()
+        .collect();
+    format!("path = {}", toml_string(&path.display().to_string()))
+}
+
+/// What building, running and configuring the Worker leaves in the project that isn't its source. A
+/// `build.command` may build it in `/build`.
+const WORKERS_IGNORED: &str =
+    "/build\n/workers/target\n/workers/build\n/workers/.wrangler\n/workers/.dev.vars\n";
+
+/// The crate that wraps the application for Cloudflare Workers. `compiled` lists the application's
+/// directories that are compiled into it, so that `wrangler dev` builds it again when they change.
+fn workers_files(
     bin_name: &str,
-    app_key: &str,
-    framework_dep: &str,
-    framework_path: Option<&Path>,
+    crates: &Crates,
+    compiled: &[&str],
 ) -> Vec<(&'static str, String)> {
-    let bridge_dep = topcoat_bridge_dep(framework_path);
+    let framework = crates.framework("..", "");
+    let entry = crates.framework("..", "crates/workers");
+    let platform = crates.laravel_wasi("..", "crates/platform");
+    let patch = crates.patch("..");
+    let worker_name = worker_name(bin_name);
+    let watched: String = compiled
+        .iter()
+        .map(|directory| format!(", \"../{directory}\""))
+        .collect();
+    vec![
+        (
+            "workers/Cargo.toml",
+            format!(
+                "[package]\n\
+                 name = \"{bin_name}-workers\"\n\
+                 version = \"0.1.0\"\n\
+                 edition = \"2024\"\n\
+                 publish = false\n\n\
+                 [lib]\n\
+                 crate-type = [\"cdylib\"]\n\n\
+                 [dependencies]\n\
+                 app = {{ package = \"{bin_name}\", path = \"..\" }}\n\
+                 laravel = {{ package = \"laravel-rust\", {framework}, default-features = false, features = [\"runtime-workers\", \"database-wasi\"] }}\n\
+                 laravel-platform = {{ package = \"laravel-wasi-platform\", {platform}, default-features = false, features = [\"runtime-workers\"] }}\n\
+                 laravel-workers-entry = {{ {entry} }}\n\
+                 worker = \"0.9\"\n\n\
+                 [workspace]\n\n\
+                 [profile.release]\n\
+                 opt-level = \"s\"\n\
+                 lto = \"thin\"\n\
+                 {patch}"
+            ),
+        ),
+        (
+            "workers/wrangler.toml",
+            format!(
+                "name = \"{worker_name}\"\n\
+                 main = \"build/index.js\"\n\
+                 compatibility_date = \"2026-11-01\"\n\n\
+                 [build]\n\
+                 command = \"worker-build --release\"\n\
+                 watch_dir = [\"src\"{watched}]\n\n\
+                 [assets]\n\
+                 directory = \"../public\"\n\n\
+                 # What `wrangler deploy` ships. `wrangler dev --env-file ../.env` uses the project's `.env` instead.\n\
+                 # A deployment keeps APP_KEY as a secret: `wrangler secret put APP_KEY`.\n\
+                 [vars]\n\
+                 APP_NAME = \"{bin_name}\"\n\
+                 APP_ENV = \"production\"\n\
+                 APP_DEBUG = \"false\"\n\n\
+                 # For a database, run `wrangler d1 create {worker_name}`, fill in the ID it prints, and add\n\
+                 # `DATABASE_URL = \"d1://DB\"` to `[vars]`. `wrangler d1 migrations` runs the SQL files in `migrations/`.\n\
+                 # [[d1_databases]]\n\
+                 # binding = \"DB\"\n\
+                 # database_name = \"{worker_name}\"\n\
+                 # database_id = \"\"\n\
+                 # migrations_dir = \"migrations\"\n"
+            ),
+        ),
+        (
+            "workers/src/lib.rs",
+            // The starter's, which is built and served in workerd on every change.
+            include_str!("../../starter/workers/src/lib.rs").to_owned(),
+        ),
+    ]
+}
+
+fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'static str, String)> {
+    let framework = crates.framework("", "");
+    let bridge = crates.laravel_wasi("", "crates/topcoat");
+    let framework_by_target = crates.framework_by_target();
+    let patch = crates.patch("");
     vec![
         (
             "Cargo.toml",
@@ -238,18 +401,14 @@ fn topcoat_files(
                  name = \"{bin_name}\"\n\
                  path = \"src/main.rs\"\n\n\
                  [dependencies]\n\
-                 laravel = {{ package = \"laravel-rust\", {framework_dep}, default-features = false }}\n\
-                 laravel-wasi-topcoat = {{ {bridge_dep} }}\n\
+                 laravel = {{ package = \"laravel-rust\", {framework}, default-features = false }}\n\
+                 laravel-wasi-topcoat = {{ {bridge} }}\n\
                  topcoat = {{ version = \"0.12.1\", default-features = false, features = [\"asset\", \"discover\", \"router\", \"runtime\", \"tower\", \"view\"] }}\n\
                  serde = {{ version = \"1\", features = [\"derive\"] }}\n\
                  serde_json = \"1\"\n\n\
-                 [target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\n\
-                 laravel = {{ package = \"laravel-rust\", {framework_dep}, features = [\"database-sqlite\"] }}\n\n\
-                 [target.'cfg(target_os = \"wasi\")'.dependencies]\n\
-                 laravel = {{ package = \"laravel-rust\", {framework_dep}, default-features = false, features = [\"runtime-wasi\", \"database-wasi\"] }}\n\n\
-                 [target.'cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))'.dependencies]\n\
-                 laravel = {{ package = \"laravel-rust\", {framework_dep}, default-features = false, features = [\"runtime-workers\", \"database-wasi\"] }}\n\n\
-                 [workspace]\n"
+                 {framework_by_target}\n\
+                 [workspace]\n\
+                 {patch}"
             ),
         ),
         (
@@ -283,7 +442,10 @@ fn topcoat_files(
             ".env.example",
             "APP_KEY=\nAPP_ENV=local\nAPP_DEBUG=true\nSESSION_DRIVER=cookie\n".to_owned(),
         ),
-        (".gitignore", "/target\n/.laravel\n.env\n".to_owned()),
+        (
+            ".gitignore",
+            format!("/target\n/.laravel\n{WORKERS_IGNORED}.env\n"),
+        ),
         (
             "src/main.rs",
             "laravel::main!(app::app::configure());\n".to_owned(),
@@ -414,9 +576,11 @@ fn topcoat_files(
 fn inertia_files(
     bin_name: &str,
     app_key: &str,
-    framework_dep: &str,
+    crates: &Crates,
     frontend: Frontend,
 ) -> Vec<(&'static str, String)> {
+    let framework = crates.framework("", "");
+    let framework_by_target = crates.framework_by_target();
     let (entry_rel, package_json, entry_src, welcome_rel, welcome_src) = match frontend {
         Frontend::InertiaVue => (
             "resources/js/app.ts",
@@ -614,9 +778,10 @@ fn inertia_files(
                  name = \"{bin_name}\"\n\
                  path = \"src/main.rs\"\n\n\
                  [dependencies]\n\
-                 laravel = {{ package = \"laravel-rust\", {framework_dep} }}\n\
+                 laravel = {{ package = \"laravel-rust\", {framework}, default-features = false, features = [\"inertia\", \"minijinja\"] }}\n\
                  serde = {{ version = \"1\", features = [\"derive\"] }}\n\
                  serde_json = \"1\"\n\n\
+                 {framework_by_target}\n\
                  [workspace]\n"
             ),
         ),
@@ -654,7 +819,7 @@ fn inertia_files(
         ),
         (
             ".gitignore",
-            "/target\n/.laravel\n/node_modules\n/build\n.env\n".to_owned(),
+            format!("/target\n/.laravel\n/node_modules\n{WORKERS_IGNORED}.env\n"),
         ),
         (
             "src/main.rs",
@@ -825,6 +990,17 @@ fn validate_app_name(name: &str) -> Result<(), String> {
             "project name `{name}` must start with an ASCII letter or `_`"
         ));
     }
+    if ["build", "deps", "examples", "incremental"].contains(&name) {
+        return Err(format!(
+            "project name `{name}` is taken by one of Cargo's build directories"
+        ));
+    }
+    // `worker-build` looks these up by name, and would find the application instead.
+    if ["wasm-bindgen", "worker"].contains(&name) {
+        return Err(format!(
+            "project name `{name}` is taken by a crate that builds for Cloudflare Workers need"
+        ));
+    }
     Ok(())
 }
 
@@ -865,7 +1041,36 @@ fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_app_name;
+    use std::fs;
+
+    use super::{SHARED_CRATES, validate_app_name};
+
+    /// One left out of the `[patch]` would be in the application twice.
+    #[test]
+    fn a_framework_checkout_replaces_each_of_its_crates_ours_use() {
+        for ours in ["platform", "topcoat"] {
+            let file = format!("{}/../crates/{ours}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+            let manifest: toml::Table = fs::read_to_string(file).unwrap().parse().unwrap();
+            let by_target = manifest.get("target").and_then(toml::Value::as_table);
+            let dependencies = by_target
+                .into_iter()
+                .flat_map(|targets| targets.values().map(|target| &target["dependencies"]))
+                .chain([&manifest["dependencies"]])
+                .flat_map(|dependencies| dependencies.as_table().unwrap());
+            let mut found = 0;
+            for (key, dependency) in dependencies {
+                let path = dependency.get("path").and_then(toml::Value::as_str);
+                let Some(path) = path.and_then(|path| path.strip_prefix("../../framework")) else {
+                    continue;
+                };
+                let package = dependency.get("package").and_then(toml::Value::as_str);
+                let shared = (package.unwrap_or(key), path.trim_start_matches('/'));
+                assert!(SHARED_CRATES.contains(&shared), "{shared:?}");
+                found += 1;
+            }
+            assert!(found > 0, "{ours}");
+        }
+    }
 
     #[test]
     fn validates_names() {
@@ -874,5 +1079,15 @@ mod tests {
         assert!(validate_app_name("").is_err());
         assert!(validate_app_name("123app").is_err());
         assert!(validate_app_name("bad/name").is_err());
+        for taken in [
+            "build",
+            "deps",
+            "examples",
+            "incremental",
+            "wasm-bindgen",
+            "worker",
+        ] {
+            assert!(validate_app_name(taken).is_err(), "{taken}");
+        }
     }
 }

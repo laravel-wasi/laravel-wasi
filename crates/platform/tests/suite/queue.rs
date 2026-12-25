@@ -1,5 +1,5 @@
 //! Shared D2 queue suite exercising `laravel_queue`'s database driver and tick-based worker
-//! (`work_tick`), retries, `failed_jobs`, and push-delivery (`process_delivery`) over real
+//! (`work_tick`), retries, `failed_jobs`, batches, and push-delivery (`process_delivery`) over real
 //! platform SQL transports: Spin SQLite, `laravel-wasi` host SQLite, and Cloudflare D1.
 
 use std::fmt::Write as _;
@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex};
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig as DbConfig;
-use laravel::config::queue::{ConnectionConfig as QueueConfig, DatabaseFailedJobs, DatabaseQueue, FailedJobs};
+use laravel::config::queue::{
+    ConnectionConfig as QueueConfig, DatabaseBatches, DatabaseFailedJobs, DatabaseQueue, FailedJobs,
+};
 use laravel::container::Inject;
 use laravel::queue::events::JobOutcome;
-use laravel::queue::{Attempt, DeliveryAction, Queueable, TickOptions, job};
+use laravel::queue::{Attempt, BatchId, DeliveryAction, Queueable, TickOptions, callback, job};
 use sqlx_wasi::SqlTransport;
 
 /// Connection parameters for the queue suite on a given host.
@@ -67,6 +69,39 @@ impl SuiteFlakyJob {
     }
 }
 
+/// Fails for good until the log says it's repaired. Then it succeeds and adds a job to its chain.
+#[derive(Queueable)]
+struct SuiteBrokenJob;
+
+#[job(name = "d2.suite.broken")]
+impl SuiteBrokenJob {
+    async fn handle(self, log: Inject<Log>, attempt: &Attempt) -> laravel::Result<()> {
+        if !log.all().contains(&"repaired".to_owned()) {
+            return Err(laravel::abort_with(500, "broken"));
+        }
+        attempt.append_to_chain([SuiteRecordJob { label: "added".into() }]);
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
+struct SuiteBatchNote;
+
+#[callback]
+impl SuiteBatchNote {
+    async fn then(self, log: Inject<Log>) {
+        log.push("then");
+    }
+
+    async fn catch(self, _error: &laravel::Error, log: Inject<Log>) {
+        log.push("catch");
+    }
+
+    async fn finally(self, log: Inject<Log>) {
+        log.push("finally");
+    }
+}
+
 type Outcome<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 type Case = for<'a> fn(&'a QueueSuiteConfig) -> Outcome<'a>;
 
@@ -77,6 +112,10 @@ const CASES: &[(&str, Case)] = &[
     ("queue-d2 retries, failed_jobs, and push delivery", |cfg| {
         Box::pin(retries_failed_jobs_and_push_delivery(cfg))
     }),
+    (
+        "queue-d2 batches count their jobs through failures and retries",
+        |cfg| Box::pin(batches_count_their_jobs(cfg)),
+    ),
 ];
 
 /// Runs every D2 queue case against the real SQL transport in `cfg`.
@@ -132,6 +171,9 @@ fn build_app(cfg: &QueueSuiteConfig) -> (Application, Log) {
                 connection: Some("wasi".into()),
                 table: "d2_failed_jobs".into(),
             });
+            config.queue.batches = DatabaseBatches::new()
+                .table("d2_job_batches")
+                .jobs_table("d2_job_batch_jobs");
         })
         .with_services(move |services| {
             services.instance(log_for_app);
@@ -293,6 +335,112 @@ async fn retries_failed_jobs_and_push_delivery(cfg: &QueueSuiteConfig) -> Result
             format!("pushed job did not run: {:?}", log.all())
         })?;
         Ok(())
+    })
+    .await
+}
+
+async fn reset_batch_tables(cfg: &QueueSuiteConfig) -> Result<(), String> {
+    for sql in [
+        "DROP TABLE IF EXISTS d2_job_batches",
+        "DROP TABLE IF EXISTS d2_job_batch_jobs",
+        "CREATE TABLE d2_job_batches (
+            id VARCHAR(36) PRIMARY KEY,
+            name VARCHAR(255),
+            total_jobs INTEGER NOT NULL,
+            pending_jobs INTEGER NOT NULL,
+            failed_jobs INTEGER NOT NULL,
+            options TEXT NOT NULL,
+            created_at TIMESTAMP(6) NOT NULL,
+            cancelled_at TIMESTAMP(6),
+            finished_at TIMESTAMP(6)
+        )",
+        "CREATE TABLE d2_job_batch_jobs (
+            batch_id VARCHAR(36) NOT NULL,
+            job_id VARCHAR(36) NOT NULL,
+            status VARCHAR(16) NOT NULL,
+            PRIMARY KEY (batch_id, job_id)
+        )",
+    ] {
+        cfg.transport.execute(sql, &[]).await.map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Checks the batch's total, pending, and failed jobs, and whether it's finished.
+async fn check_batch(id: BatchId, when: &str, expected: (u64, u64, u64, bool)) -> Result<(), String> {
+    let batch = laravel::queue::find_batch(id)
+        .await
+        .map_err(text)?
+        .ok_or_else(|| "the batch is gone".to_owned())?;
+    let found = (
+        batch.total_jobs(),
+        batch.pending_jobs(),
+        batch.failed_jobs(),
+        batch.is_finished(),
+    );
+    check(found == expected, || {
+        format!("{when}, the batch counts {found:?} instead of {expected:?}")
+    })
+}
+
+async fn batches_count_their_jobs(cfg: &QueueSuiteConfig) -> Result<(), String> {
+    reset_queue_tables(cfg).await?;
+    reset_batch_tables(cfg).await?;
+    let (app, log) = build_app(cfg);
+    app.scope(async || -> Result<(), String> {
+        let rest: Vec<_> = (0..100)
+            .map(|label| SuiteRecordJob {
+                label: label.to_string(),
+            })
+            .collect();
+        let id = laravel::queue::batch([laravel::queue::chain(SuiteBrokenJob).then(rest)])
+            .allow_failures()
+            .then(SuiteBatchNote)
+            .catch(SuiteBatchNote)
+            .finally(SuiteBatchNote)
+            .await
+            .map_err(text)?;
+        let jobs = laravel::db::default_connection().map_err(text)?.table("d2_jobs");
+        let payload: String = jobs
+            .clone()
+            .value("payload")
+            .await
+            .map_err(text)?
+            .ok_or_else(|| "missing dispatched job payload".to_owned())?;
+        jobs.delete().await.map_err(text)?;
+        let deliver = async || {
+            laravel::queue::process_delivery("database", "default", payload.clone(), 1)
+                .await
+                .map_err(text)
+        };
+
+        // The first job fails for good and skips the rest of its chain, more jobs than one statement
+        // to D1 can name. Its retry brings them back, and it adds a job.
+        deliver().await?;
+        check_batch(id, "after a failure", (101, 1, 1, true)).await?;
+        log.push("repaired");
+        deliver().await?;
+        check_batch(id, "after the retry", (102, 101, 0, false)).await?;
+
+        let tick = laravel::queue::work_tick(TickOptions {
+            max_jobs: 110,
+            max_time_ms: 20_000,
+            ..Default::default()
+        })
+        .await
+        .map_err(text)?;
+        check(
+            tick.processed == 101 && tick.failed == 0 && !tick.remaining_hint,
+            || format!("unexpected batch tick: {tick:?}"),
+        )?;
+        check_batch(id, "after every job", (102, 0, 0, true)).await?;
+
+        let mut entries = log.all();
+        entries.retain(|entry| entry.parse::<u32>().is_err());
+        check(
+            entries == ["catch", "finally", "repaired", "added", "then", "finally"],
+            || format!("unexpected batch callbacks: {entries:?}"),
+        )
     })
     .await
 }

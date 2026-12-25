@@ -193,10 +193,15 @@ async fn batch_commits(platform: &dyn Platform, bindings: Bindings) -> Result<()
             statement("INSERT INTO contract_batch (id) VALUES (?)", vec![SqlValue::Integer(1)]),
             statement("INSERT INTO contract_batch (id) VALUES (?)", vec![SqlValue::Integer(2)]),
             statement("SELECT id FROM contract_batch ORDER BY id", vec![]),
+            statement("DELETE FROM contract_batch WHERE id > ?", vec![SqlValue::Integer(0)]),
         ])
         .await
         .map_err(text)?;
-    check(results.len() == 3, || format!("{} results came back", results.len()))?;
+    check(results.len() == 4, || format!("{} results came back", results.len()))?;
+    let changed = [0, 1, 3].map(|index: usize| results[index].rows_affected);
+    check(changed == [1, 1, 2], || {
+        format!("the batch's writes reported {changed:?} changed")
+    })?;
     let ids: Vec<_> = results[2].rows.iter().map(|row| row.values.clone()).collect();
     check(ids == [[SqlValue::Integer(1)], [SqlValue::Integer(2)]], || {
         format!("the batch read back {ids:?}")
