@@ -436,6 +436,14 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         eprintln!("Using the C compiler `{compiler}` (set WASI_SDK_PATH to choose another)");
     }
 
+    // Where Cargo puts the artifact. This is looked up before the build: right after it, the file is this
+    // build's, but a later build that shares the directory can replace it.
+    let built = match &plan.expected_artifact {
+        Some(artifact) if spec.program == "cargo" => within_target_dir(&plan.project_dir, artifact)
+            .and_then(|path| Some(cargo_target_dir(&plan.project_dir)?.join(path))),
+        _ => None,
+    };
+
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&spec.dir).args(&spec.args);
     for (k, v) in &spec.env {
@@ -459,20 +467,17 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         ));
     }
 
-    if let (Some(artifact), "cargo") = (&plan.expected_artifact, spec.program.as_str()) {
-        let built = within_target_dir(&plan.project_dir, artifact)
-            .and_then(|path| Some(cargo_target_dir(&plan.project_dir)?.join(path)));
-        // The build itself succeeded, and its result is there to use, even in a read-only project.
-        if let Some(built) = built.filter(|built| built.is_file())
-            && let Err(e) = collect_artifact(&built, artifact)
-        {
-            eprintln!(
-                "Warning: couldn't copy `{}` to `{}`, where the other commands look for it: {e}",
-                built.display(),
-                artifact.display()
-            );
-            return Ok(Some(built));
-        }
+    // The build itself succeeded, and its result is there to use, even in a read-only project.
+    if let (Some(artifact), Some(built)) = (&plan.expected_artifact, built)
+        && built.is_file()
+        && let Err(e) = collect_artifact(&built, artifact)
+    {
+        eprintln!(
+            "Warning: couldn't copy `{}` to `{}`, where the other commands look for it: {e}",
+            built.display(),
+            artifact.display()
+        );
+        return Ok(Some(built));
     }
 
     // A `build.command` runs in the project, not in `workers/`, and may leave the Worker in either.

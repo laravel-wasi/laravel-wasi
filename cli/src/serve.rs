@@ -88,14 +88,14 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         profile: profile_override,
         features,
     };
-    let plan = overrides.plan(&manifest_path)?;
+    let mut plan = overrides.plan(&manifest_path)?;
     // Before the first build, which can take minutes: a file saved during it is then a change.
     let baseline =
         watch_enabled.then(|| snapshot_tree(&read_watch_paths(&manifest_path, &plan.project_dir)));
 
     if initial_build {
         println!("Building WASI component...");
-        build::execute(&plan)?;
+        plan = build_component(plan)?;
     }
 
     if !watch_enabled {
@@ -257,17 +257,27 @@ async fn serve_with_watch(
     }
 }
 
-/// Resolves the plan again from the manifest as it is now, then builds it.
+/// Builds the component, and returns the plan with the path it ended up at. That isn't always the one it
+/// had: a component that can't be copied there stays where Cargo built it.
+fn build_component(mut plan: BuildPlan) -> Result<BuildPlan, String> {
+    if let Some(built) = build::execute(&plan)? {
+        plan.expected_artifact = Some(built);
+    }
+    Ok(plan)
+}
+
+/// Resolves the plan again from the manifest as it is now, then builds it. When that fails, the plan stays
+/// the one of the last build.
 async fn rebuild(
     manifest_path: &Path,
     overrides: &PlanOverrides,
     plan: &mut BuildPlan,
 ) -> Result<(), String> {
-    *plan = overrides.plan(manifest_path)?;
-    let plan = plan.clone();
-    tokio::task::spawn_blocking(move || build::execute(&plan).map(|_| ()))
+    let next = overrides.plan(manifest_path)?;
+    *plan = tokio::task::spawn_blocking(move || build_component(next))
         .await
-        .map_err(|e| format!("build task panicked: {e}"))?
+        .map_err(|e| format!("build task panicked: {e}"))??;
+    Ok(())
 }
 
 fn load_host(
@@ -439,6 +449,30 @@ mod tests {
             Some(dir.join("target/wasm32-wasip2/debug/second.wasm"))
         );
         assert_eq!(dev_plan.features.as_deref(), Some("extra"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_that_fails_keeps_what_was_built_last() {
+        let dir = temp_dir("failed-rebuild");
+        let path = dir.join("laravel.toml");
+        let command = |command: &str| format!("{}command = '{command}'\n", manifest("app.wasm"));
+        fs::write(&path, command("touch app.wasm")).unwrap();
+        let overrides = PlanOverrides {
+            profile: None,
+            features: None,
+        };
+        let mut plan = overrides.plan(&path).unwrap();
+        rebuild(&path, &overrides, &mut plan).await.unwrap();
+        assert_eq!(plan.expected_artifact, Some(dir.join("app.wasm")));
+
+        // As for a component that couldn't be copied to its place.
+        plan.expected_artifact = Some(dir.join("elsewhere/app.wasm"));
+        let last = plan.expected_artifact.clone();
+        fs::write(&path, command("exit 1")).unwrap();
+        rebuild(&path, &overrides, &mut plan).await.unwrap_err();
+        assert_eq!(plan.expected_artifact, last);
 
         let _ = fs::remove_dir_all(&dir);
     }
