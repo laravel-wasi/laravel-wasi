@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -439,11 +439,12 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
 
     // Where Cargo puts the artifact. This is looked up before the build: right after it, the file is this
     // build's, but a later build that shares the directory can replace it.
-    let built = match &plan.expected_artifact {
-        Some(artifact) if spec.program == "cargo" => within_target_dir(&plan.project_dir, artifact)
-            .and_then(|path| Some(cargo_target_dir(&plan.project_dir)?.join(path))),
-        _ => None,
-    };
+    let built = plan
+        .expected_artifact
+        .as_deref()
+        .filter(|_| spec.program == "cargo")
+        .and_then(|artifact| within_target_dir(&plan.project_dir, artifact))
+        .map(|path| cargo_target_dir(&plan.project_dir).map(|dir| dir.join(path)));
 
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&spec.dir).args(&spec.args);
@@ -468,17 +469,29 @@ pub fn execute(plan: &BuildPlan) -> Result<Option<PathBuf>, String> {
         ));
     }
 
-    // The build itself succeeded, and its result is there to use, even in a read-only project.
-    if let (Some(artifact), Some(built)) = (&plan.expected_artifact, built)
-        && built.is_file()
-        && let Err(e) = collect_artifact(&built, artifact)
-    {
-        eprintln!(
-            "Warning: couldn't copy `{}` to `{}`, where the other commands look for it: {e}",
-            built.display(),
-            artifact.display()
-        );
-        return Ok(Some(built));
+    if let (Some(artifact), Some(built)) = (&plan.expected_artifact, built) {
+        let place = artifact.display();
+        match built {
+            Ok(built) if built.is_file() => {
+                // The build itself succeeded, and its result is there to use, even in a read-only project.
+                if let Err(e) = collect_artifact(&built, artifact) {
+                    eprintln!(
+                        "Warning: couldn't copy `{}` to `{place}`, where the other commands look for it: {e}",
+                        built.display()
+                    );
+                    return Ok(Some(built));
+                }
+            }
+            Ok(built) if artifact.is_file() => eprintln!(
+                "Warning: this build made no `{}`, so `{place}` is from an earlier one",
+                built.display()
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "Warning: couldn't find out where Cargo builds, so `{place}` may be missing or from an \
+                 earlier build: {e}"
+            ),
+        }
     }
 
     // A `build.command` runs in the project, not in `workers/`, and may leave the Worker in either.
@@ -500,6 +513,7 @@ fn collect_artifact(built: &Path, artifact: &Path) -> std::io::Result<()> {
     if let (Ok(built), Ok(artifact)) = (built.canonicalize(), artifact.canonicalize())
         && built == artifact
     {
+        let _ = fs::remove_file(source_note(&artifact));
         return Ok(());
     }
 
@@ -523,7 +537,32 @@ fn collect_artifact(built: &Path, artifact: &Path) -> std::io::Result<()> {
     if copied.is_err() {
         let _ = fs::remove_file(&partial);
     }
-    copied
+    copied?;
+
+    fs::write(source_note(artifact), built.as_os_str().as_encoded_bytes())
+}
+
+/// The file next to a copied artifact that says where it was copied from.
+fn source_note(artifact: &Path) -> PathBuf {
+    let mut note = artifact.as_os_str().to_owned();
+    note.push(".copied-from");
+    note.into()
+}
+
+/// Warns when Cargo has built `artifact` again since it was copied, such as with `cargo build`, which
+/// doesn't know of the copy.
+pub(crate) fn warn_if_outdated(artifact: &Path) {
+    let modified = |path: &Path| fs::metadata(path).and_then(|file| file.modified()).ok();
+    let Ok(built) = fs::read_to_string(source_note(artifact)) else {
+        return;
+    };
+    if modified(Path::new(&built)) > modified(artifact) {
+        eprintln!(
+            "Warning: `{built}` is newer than `{}`, its copy that this command uses; \
+             `laravel-wasi build` updates it",
+            artifact.display()
+        );
+    }
 }
 
 /// The part of an artifact's path below the `target/` of the project or of its workspace, or `None` for
@@ -538,16 +577,21 @@ fn within_target_dir<'a>(project_dir: &Path, artifact: &'a Path) -> Option<&'a P
 }
 
 /// The directory that Cargo builds the project in.
-fn cargo_target_dir(project_dir: &Path) -> Option<PathBuf> {
+fn cargo_target_dir(project_dir: &Path) -> Result<PathBuf, String> {
     let output = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(project_dir)
-        .stderr(Stdio::null())
         .output()
-        .ok()?;
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        .map_err(|e| format!("couldn't run `cargo metadata`: {e}"))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`cargo metadata` failed: {}", error.trim()));
+    }
 
-    Some(metadata["target_directory"].as_str()?.into())
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()
+        .and_then(|metadata| Some(metadata["target_directory"].as_str()?.into()))
+        .ok_or_else(|| "`cargo metadata` printed something else".to_owned())
 }
 
 pub fn parse_target(value: &str) -> Result<TargetKind, String> {
@@ -633,7 +677,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         left.sort();
-        assert_eq!(left, ["app.wasm", "taken"]);
+        assert_eq!(left, ["app.wasm", "app.wasm.copied-from", "taken"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

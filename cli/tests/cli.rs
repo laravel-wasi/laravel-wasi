@@ -674,6 +674,72 @@ fn build_plan_builds_correct_command_specs() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Cargo builds in another directory here, which `build` copies the component from.
+#[cfg(unix)]
+#[test]
+fn commands_say_when_they_use_an_old_component() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = temp_dir("old-component");
+    let artifact = dir.join("app/target/wasm32-wasip2/release/app.wasm");
+    let built = dir.join("shared/wasm32-wasip2/release/app.wasm");
+    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    fs::create_dir_all(built.parent().unwrap()).unwrap();
+    fs::write(&artifact, "old").unwrap();
+    fs::write(
+        dir.join("app/laravel.toml"),
+        "[app]\nname = 'app'\ncomponent = 'target/wasm32-wasip2/release/app.wasm'\n",
+    )
+    .unwrap();
+    let cargo = dir.join("bin/cargo");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(
+        &cargo,
+        "#!/bin/sh\n[ \"$1\" = build ] || eval \"$METADATA\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let laravel_wasi = |args: &[&str], metadata: &str| {
+        let path = std::env::var("PATH").unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_laravel-wasi"))
+            .args(args)
+            .current_dir(dir.join("app"))
+            .env("PATH", format!("{}:{path}", dir.join("bin").display()))
+            .env("METADATA", metadata)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let shared = format!(
+        "echo '{{\"target_directory\": \"{}\"}}'",
+        dir.join("shared").display()
+    );
+
+    // Cargo doesn't say where it builds...
+    let error = laravel_wasi(&["build"], "echo 'no such toolchain' >&2; exit 1");
+    assert!(error.contains("no such toolchain"), "{error}");
+    // ...or didn't build what the manifest names...
+    let error = laravel_wasi(&["build"], &shared);
+    assert!(error.contains("is from an earlier one"), "{error}");
+
+    // ...and once it did, that's copied, until it's built again without `laravel-wasi build`.
+    fs::write(&built, "new").unwrap();
+    assert_eq!(laravel_wasi(&["build"], &shared), "");
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "new");
+    let outdated = |args: &[&str]| laravel_wasi(args, "exit 1").contains("is newer than");
+    let (console, serve) = (["route:list"], ["serve", "--no-build", "--no-watch"]);
+    assert!(!outdated(&console) && !outdated(&serve));
+    let copied = fs::File::options().write(true).open(&artifact).unwrap();
+    let earlier =
+        fs::metadata(&built).unwrap().modified().unwrap() - std::time::Duration::from_secs(5);
+    copied.set_modified(earlier).unwrap();
+    assert!(outdated(&console) && outdated(&serve));
+    laravel_wasi(&["build"], &shared);
+    assert!(!outdated(&console) && !outdated(&serve));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn doctor_runs_and_reports_rustc() {
     let checks = doctor::diagnose();

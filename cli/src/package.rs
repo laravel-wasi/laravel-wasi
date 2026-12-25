@@ -1391,10 +1391,7 @@ pub fn render_wasip3_host_toml(
             "#      RUSTFLAGS=\"--cfg tokio_unstable\" cargo build --manifest-path wasip3/Cargo.toml --target wasm32-wasip2 --release"
         );
     } else {
-        let _ = writeln!(
-            out,
-            "#      RUSTFLAGS=\"--cfg tokio_unstable\" cargo build --target wasm32-wasip2 --release"
-        );
+        let _ = writeln!(out, "#      laravel-wasi build --target wasi --release");
     }
     let _ = writeln!(
         out,

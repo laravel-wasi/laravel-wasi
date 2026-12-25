@@ -11,7 +11,7 @@ use std::time::Duration;
 use laravel_wasi_host_core::{Host, console};
 
 use crate::project_env::ProjectEnv;
-use crate::{find_manifest, parse_env_arg};
+use crate::{build, find_manifest, parse_env_arg};
 
 const USAGE: &str = "\
 Usage: laravel-wasi console [options] -- <command> [args...]
@@ -210,6 +210,7 @@ async fn execute(args: ConsoleArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        build::warn_if_outdated(&component_path);
         let host = match Host::load(&component_path, config.options) {
             Ok(host) => host,
             Err(err) => {

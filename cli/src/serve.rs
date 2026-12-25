@@ -298,6 +298,9 @@ fn load_host(
                 manifest_path.display()
             )
         })?;
+    if !use_built_artifact {
+        build::warn_if_outdated(&component);
+    }
     Host::load(&component, config.options).map_err(|e| format!("{e:#}"))
 }
 
