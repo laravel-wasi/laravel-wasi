@@ -158,8 +158,14 @@ fn make_model(
     if with_policy && type_name != USER {
         content.push_str(&format!("use crate::models::{USER};\n\n"));
     }
+    // The migration's table is named, as which one `#[model]` infers depends on the framework's version.
+    let table = with_migration.then(|| model_table_name(&type_name));
+    let attribute = table.as_ref().map_or_else(
+        || "#[model]".to_owned(),
+        |table| format!("#[model(table = \"{table}\")]"),
+    );
     content.push_str(&format!(
-        "#[model]\n\
+        "{attribute}\n\
          pub struct {type_name} {{\n\
          \x20   pub id: i64,\n\
          \x20   pub created_at: Timestamp,\n\
@@ -188,8 +194,7 @@ fn make_model(
     write_file(&model_path, &content, force)?;
     out.push(model_path);
 
-    if with_migration {
-        let table = model_table_name(&type_name);
+    if let Some(table) = table {
         let mig = make_migration(root, &format!("create_{table}_table"), Some(&table), force)?;
         out.push(mig);
     }
@@ -550,8 +555,8 @@ fn to_snake_case(input: &str) -> String {
     out.trim_matches('_').to_owned()
 }
 
-/// Matches `framework/macros/model/src/model.rs` (`snake_case` + `plural`) so generated
-/// migrations always create the exact table name inferred by `#[model]`.
+/// The table `#[model]` infers with this repository's framework: `snake_case` and `plural`, as in
+/// `framework/macros/model/src/model.rs`.
 fn model_table_name(type_name: &str) -> String {
     let mut snake = String::with_capacity(type_name.len() + 4);
     for (index, ch) in type_name.chars().enumerate() {

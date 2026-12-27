@@ -23,6 +23,8 @@ APP_ENV = "production"
 APP_DEBUG = "false"
 DATABASE_URL = "d1://DB"
 SESSION_DRIVER = "database"
+# Login limits are counted in the cache, which has to outlive an instance.
+CACHE_STORE = "database"
 QUEUE_CONNECTION = "database"
 MAIL_MAILER = "log"
 LOG_FORMAT = "json"

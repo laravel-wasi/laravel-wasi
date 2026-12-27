@@ -5,6 +5,11 @@
 //! initialized application state across concurrent requests on `laravel-wasi-host` (Wasmtime 51+)
 //! and Spin 4.3+.
 //!
+//! `wasi:http` has no peer address. As in the framework's WASI 0.2 entry, the component's
+//! `LARAVEL_CLIENT_ADDR_HEADER` names the header the host reports it in: `laravel-wasi-host` sets
+//! that itself, and on Spin it has to be `spin-client-addr`. The adapter turns the header into
+//! Axum's `ConnectInfo<SocketAddr>` and removes it.
+//!
 //! # Example (`cdylib` entrypoint)
 //!
 //! ```ignore
@@ -13,6 +18,7 @@
 //! });
 //! ```
 
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -95,6 +101,20 @@ pub fn build_uri(
     path_and_query.parse()
 }
 
+/// Removes the header a host reports the client's address in, and returns that address.
+///
+/// Spin appends its value after one the client sent, so the host's is the last.
+pub fn take_client_addr(headers: &mut HeaderMap, name: &HeaderName) -> Option<SocketAddr> {
+    let address = headers
+        .get_all(name)
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    headers.remove(name);
+    address
+}
+
 /// Returns whether an incoming request may carry a body worth reading from the WASI stream.
 pub fn request_has_body(method: &Method, headers: &HeaderMap, declared_len: Option<usize>) -> bool {
     (!matches!(*method, Method::GET | Method::HEAD) && declared_len != Some(0))
@@ -107,11 +127,13 @@ mod wasm {
     use std::convert::Infallible;
     use std::future::Future as _;
     use std::pin::Pin;
+    use std::sync::OnceLock;
     use std::task::{Context, Poll, Waker};
 
     use axum::Router;
+    use axum::extract::ConnectInfo;
     use bytes::Bytes;
-    use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+    use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
     use http_body::Body as _;
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
@@ -121,8 +143,10 @@ mod wasm {
 
     use crate::{
         DEFAULT_BODY_TIMEOUT, DEFAULT_MAX_BODY_BYTES, build_header_map, build_uri,
-        request_has_body, runtime,
+        request_has_body, runtime, take_client_addr,
     };
+
+    static CLIENT_ADDR: OnceLock<Option<HeaderName>> = OnceLock::new();
 
     pub use wasip3;
 
@@ -298,9 +322,20 @@ mod wasm {
             }
         };
 
+        let client_addr = CLIENT_ADDR
+            .get_or_init(|| {
+                let name = std::env::var("LARAVEL_CLIENT_ADDR_HEADER").ok()?;
+                HeaderName::try_from(name).ok()
+            })
+            .as_ref()
+            .and_then(|name| take_client_addr(&mut headers, name));
+
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(map) = builder.headers_mut() {
             *map = headers;
+        }
+        if let Some(address) = client_addr {
+            builder = builder.extension(ConnectInfo(address));
         }
         builder
             .body(body)
@@ -604,5 +639,24 @@ mod tests {
         assert!(request_has_body(&Method::POST, &empty, None));
         assert!(!request_has_body(&Method::POST, &empty, Some(0)));
         assert!(request_has_body(&Method::GET, &empty, Some(5)));
+    }
+
+    #[test]
+    fn the_client_address_is_the_last_one_and_its_header_is_removed() {
+        let name = HeaderName::from_static("spin-client-addr");
+        let mut headers = HeaderMap::new();
+        assert_eq!(take_client_addr(&mut headers, &name), None);
+
+        headers.append(&name, HeaderValue::from_static("203.0.113.9:1"));
+        headers.append(&name, HeaderValue::from_static("198.51.100.7:4321"));
+        assert_eq!(
+            take_client_addr(&mut headers, &name),
+            Some(SocketAddr::from(([198, 51, 100, 7], 4321)))
+        );
+        assert!(!headers.contains_key(&name));
+
+        headers.append(&name, HeaderValue::from_static("not an address"));
+        assert_eq!(take_client_addr(&mut headers, &name), None);
+        assert!(!headers.contains_key(&name));
     }
 }

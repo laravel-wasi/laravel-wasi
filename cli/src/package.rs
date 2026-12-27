@@ -697,6 +697,9 @@ fn split_variables(manifest: &Manifest) -> (Vec<(String, String)>, Vec<String>) 
     (plain, secrets)
 }
 
+/// Names the header a host reports the client's address in.
+const CLIENT_ADDR_VARIABLE: &str = "LARAVEL_CLIENT_ADDR_HEADER";
+
 /// Renders a Fermyon Spin v2 `spin.toml`.
 #[must_use]
 pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
@@ -752,17 +755,19 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
     }
 
     let (plain, secrets) = split_variables(manifest);
-    if !plain.is_empty() || !secrets.is_empty() {
-        let _ = writeln!(out, "\n[component.{comp}.environment]");
-        for (k, v) in &plain {
-            let _ = writeln!(out, "{k} = {}", toml_string(v));
-        }
-        for key in &secrets {
-            let _ = writeln!(
-                out,
-                "# {key} = \"<set via Spin runtime variables / secret store>\""
-            );
-        }
+    let _ = writeln!(out, "\n[component.{comp}.environment]");
+    if !manifest.variables.contains_key(CLIENT_ADDR_VARIABLE) {
+        // Without the client's address, every client shares one login limit.
+        let _ = writeln!(out, "{CLIENT_ADDR_VARIABLE} = \"spin-client-addr\"");
+    }
+    for (k, v) in &plain {
+        let _ = writeln!(out, "{k} = {}", toml_string(v));
+    }
+    for key in &secrets {
+        let _ = writeln!(
+            out,
+            "# {key} = \"<set via Spin runtime variables / secret store>\""
+        );
     }
 
     out
@@ -1571,6 +1576,18 @@ route_prefix = "api"
         assert!(spin.contains("APP_NAME = \"Demo App\""));
         assert!(spin.contains("APP_ENV = \"production\""));
         assert!(spin.contains("# APP_KEY ="));
+        assert!(spin.contains("LARAVEL_CLIENT_ADDR_HEADER = \"spin-client-addr\""));
+    }
+
+    #[test]
+    fn spin_packager_keeps_the_applications_client_address_header() {
+        let manifest = Manifest::from_toml_str(&format!(
+            "{SAMPLE_MANIFEST}\n[variables.LARAVEL_CLIENT_ADDR_HEADER]\ndefault = \"x-client\"\n"
+        ))
+        .unwrap();
+        let spin = render_spin_toml(&manifest, "app.wasm");
+        assert!(spin.contains("LARAVEL_CLIENT_ADDR_HEADER = \"x-client\""));
+        assert_eq!(spin.matches("LARAVEL_CLIENT_ADDR_HEADER").count(), 1);
     }
 
     #[test]

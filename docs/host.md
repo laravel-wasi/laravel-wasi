@@ -282,6 +282,7 @@ For latency- and throughput-critical deployments on EC2, bare-metal Linux, or Ku
 - Share-nothing per-CPU `SO_REUSEPORT` worker threads with local `!Send` Wasmtime instance pools and a direct linear-memory Mailbox v2 ABI.
 - Pre-loaded in-RAM static asset serving (`--assets-dir <dir>` / `--assets /prefix=dir`) with `immutable` defaults on regular files and `must-revalidate` on symlinked paths/mounts.
 - Per-guest OS-seeded ChaCha20 CSPRNG and opt-in native AES-NI / SHA-NI host crypto imports (`laravel:crypto`, enabled via the framework's `host-crypto` feature).
+- No client address: the mailbox has no field for it, so the application sees every client as `0.0.0.0`. Limits by address, such as the framework's on logins, are then shared by all clients. Set limits in front of the server, or serve logins from `laravel-wasi-host`.
 - Configurable per-request wall-clock deadlines, epoch interruption (`--epoch-path` / `--no-epoch`), memory limits, and instance reuse caps.
 
 ```sh
