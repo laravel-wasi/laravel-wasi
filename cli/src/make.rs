@@ -560,15 +560,7 @@ fn model_table_name(type_name: &str) -> String {
         }
         snake.extend(ch.to_lowercase());
     }
-    let (stem, word) = snake
-        .rsplit_once('_')
-        .map_or(("", snake.as_str()), |(s, w)| (s, w));
-    let word = pluralizer::pluralize(word, 2, false);
-    if stem.is_empty() {
-        word
-    } else {
-        format!("{stem}_{word}")
-    }
+    laravel_inflector::plural(&snake)
 }
 
 /// Returns a UTC timestamp formatted as `YYYY_MM_DD_HHMMSS` using Howard Hinnant's civil-from-days algorithm.
