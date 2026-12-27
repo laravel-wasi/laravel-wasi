@@ -756,14 +756,12 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
 
     let (plain, secrets) = split_variables(manifest);
     let _ = writeln!(out, "\n[component.{comp}.environment]");
-    if !manifest.variables.contains_key(CLIENT_ADDR_VARIABLE) {
-        // Without the client's address, every client shares one login limit.
-        let _ = writeln!(out, "{CLIENT_ADDR_VARIABLE} = \"spin-client-addr\"");
-    }
-    for (k, v) in &plain {
+    // The only header Spin writes the client's address in: clients could set any other themselves.
+    let _ = writeln!(out, "{CLIENT_ADDR_VARIABLE} = \"spin-client-addr\"");
+    for (k, v) in plain.iter().filter(|(k, _)| k != CLIENT_ADDR_VARIABLE) {
         let _ = writeln!(out, "{k} = {}", toml_string(v));
     }
-    for key in &secrets {
+    for key in secrets.iter().filter(|key| *key != CLIENT_ADDR_VARIABLE) {
         let _ = writeln!(
             out,
             "# {key} = \"<set via Spin runtime variables / secret store>\""
@@ -1580,13 +1578,13 @@ route_prefix = "api"
     }
 
     #[test]
-    fn spin_packager_keeps_the_applications_client_address_header() {
+    fn spin_packager_takes_the_client_address_only_from_spins_header() {
         let manifest = Manifest::from_toml_str(&format!(
             "{SAMPLE_MANIFEST}\n[variables.LARAVEL_CLIENT_ADDR_HEADER]\ndefault = \"x-client\"\n"
         ))
         .unwrap();
         let spin = render_spin_toml(&manifest, "app.wasm");
-        assert!(spin.contains("LARAVEL_CLIENT_ADDR_HEADER = \"x-client\""));
+        assert!(spin.contains("LARAVEL_CLIENT_ADDR_HEADER = \"spin-client-addr\""));
         assert_eq!(spin.matches("LARAVEL_CLIENT_ADDR_HEADER").count(), 1);
     }
 
