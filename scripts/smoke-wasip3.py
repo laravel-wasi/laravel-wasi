@@ -139,6 +139,8 @@ APP_KEY = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 DATABASE_URL = "wasi-sqlite://default"
 SESSION_DRIVER = "cookie"
 CACHE_STORE = "database"
+# The host has to ignore this: it doesn't write that header, so clients could choose their address.
+LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"
 """
         )
 
@@ -243,11 +245,12 @@ CACHE_STORE = "database"
                         "Accept": "application/json",
                         "Content-Type": "application/json",
                         "Sec-Fetch-Site": "same-origin",
-                        "laravel-client-addr": "203.0.113.9:1",
+                        "laravel-client-addr": f"203.0.113.{attempt}:1",
+                        "spin-client-addr": f"203.0.113.{attempt}:1",
                     },
                     body=b'{"email": "nobody@example.com", "password": "wrong-password"}',
                 )[0]
-                for _ in range(6)
+                for attempt in range(6)
             ]
             assert limited == [422] * 5 + [429], limited
             with contextlib.closing(sqlite3.connect(tmp / ".laravel/database/default.sqlite")) as db:

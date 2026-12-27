@@ -44,5 +44,5 @@ Enforced in `host/core/src/lib.rs`:
 - **Execution timeout:** Wasmtime epoch interruption (`epoch_deadline_trap`) terminates runaway guests at `limits.request`; the same deadline covers asset reads, body reads, and response streaming.
 - **Fixed in G2 (Concurrency permit wait bound):** Waiting for a concurrency permit (`state.permits.acquire_owned()`) is now wrapped in `tokio::time::timeout_at(deadline, ...)` so saturated hosts return `504 Gateway Timeout` promptly at `limits.request` instead of queuing requests indefinitely.
 - **Request body cap:** Requests exceeding `limits.max_body` are rejected with `413 Payload Too Large` before invoking the guest.
-- **Client address spoofing:** `host/core/src/lib.rs` unconditionally overwrites `x-laravel-wasi-client-addr` with the actual TCP peer address via `HeaderMap::insert`, preventing client header spoofing.
+- **Client address spoofing:** `host/core/src/lib.rs` unconditionally overwrites `laravel-client-addr` with the actual TCP peer address via `HeaderMap::insert`, preventing client header spoofing.
 - **Instance recycling:** `limits.requests_per_instance` caps total requests served by a single Wasmtime instance before retiring it.

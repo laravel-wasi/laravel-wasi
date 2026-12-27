@@ -38,7 +38,7 @@ with 429. That needs two things from a deployment:
   `CACHE_STORE=database`, as the starter does.
 - **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
   someone else's login. `laravel-wasi-host` and Workers pass it on. On Spin, set
-  `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"`, as `laravel-wasi package` does. `wasmtime serve` and
+  `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` in `spin.toml`, as `laravel-wasi package` does. `wasmtime serve` and
   `laravel-wasi-server` don't pass it on.
 
 Behind a proxy, the address is the proxy's until the application trusts it.

@@ -273,7 +273,7 @@ manifest it is the only way to reach one.
 
 Explicit limit flags override the corresponding manifest settings. The guest gets only the
 environment resolved from the manifest or named with `--env`, plus `LARAVEL_CLIENT_ADDR_HEADER`, which names
-the header (`laravel-client-addr`) the host writes the peer's address in.
+the header (`laravel-client-addr`) the host writes the peer's address in. The host ignores another value for that variable.
 
 ## High-throughput server (`laravel-wasi-server`)
 
