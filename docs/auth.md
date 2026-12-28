@@ -35,7 +35,9 @@ with 429. That needs two things from a deployment:
 
 - **A shared cache.** The attempts are counted in the cache. With `CACHE_STORE=memory`, the default, each
   instance counts for itself, and on `laravel-wasi-host` that is one request by default. Use
-  `CACHE_STORE=database`, as the starter does.
+  `CACHE_STORE=database`, as the starter does: declare it under `[variables]` in `laravel.toml`, or in `wrangler.toml` for
+  Workers. It needs the cache tables, and logins fail without them. Create them with a migration that contains
+  `laravel::cache::tables!();`, or on D1 with the SQL in `starter/workers/migrations/0001_initial.sql`.
 - **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
   someone else's login. `laravel-wasi-host` and Workers pass it on. On Spin, set
   `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` in `spin.toml`, as `laravel-wasi package` does. `wasmtime serve` and
