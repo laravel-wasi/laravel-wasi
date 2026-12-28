@@ -45,7 +45,7 @@ with 429. That needs two things from a deployment:
 | Spin, with `laravel-wasi package spin` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
 | Workers, with `workers/wrangler.toml` | `[vars]` | Passed on |
 | Workers, with `laravel-wasi package workers` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
-| `wasmtime serve` | `--env`, with PostgreSQL, `-Sinherit-network` and `-Sallow-ip-name-lookup` | Not passed on: limit logins in front of it |
+| `wasmtime serve` | `--env`, with PostgreSQL, `-Scli`, `-Sinherit-network` and `-Sallow-ip-name-lookup` | Not passed on: limit logins in front of it |
 | `laravel-wasi-server` | Not possible: it has no database access | Not passed on: limit logins in front of it |
 | Wasmer | Not possible as packaged: each request starts with an empty database | Limit logins in front of it |
 
