@@ -21,16 +21,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Cargo's target directory**: `serve`, `console` and `package` find the component when Cargo builds it somewhere other than `target/`, as with `CARGO_TARGET_DIR` or in a Cargo workspace. They warn when the component they use is out of date.
 - **`package workers`**: It left out the `public/` directory, so a packaged application's JavaScript answered 404.
 - **Queue**: A batch's callbacks are no longer lost when a worker stops before calling them, and SQS FIFO and Laravel Cloud jobs no longer lose an attempt when a tick runs out of time.
-- **AI tool approvals on Cloudflare D1**: Storing an answer that waits for an approval, or resumes after one, no longer fails.
 
 ### Upgrade Notes
 
 Applications created with `laravel-wasi new` get the framework's new version on their next `cargo update`. Read its [upgrade guide](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/upgrade.md#v0-7-0) first, for `v0.7.0` and `v0.6.0`: some changes still compile.
 
 - **Table names**: Some models read from another table by default, such as `feedback` instead of `feedbacks`. To keep a table, name it on the model with `#[model(table = "feedbacks")]`. Some resource route parameters changed too.
-- **Applications on Spin**: Add `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` to the component's environment in your own `spin.toml`. Without it, all clients share one login limit for each email, so anyone can lock another user out. `laravel-wasi package` adds it for you.
-- **Applications on `laravel-wasi-host`**: Set `CACHE_STORE` to a store that instances share, such as `database`. With the memory store, the login limit doesn't hold between requests.
-- **Client address header**: `laravel-wasi-host` and `laravel-wasi package` ignore `LARAVEL_CLIENT_ADDR_HEADER` from `laravel.toml`, since another header there would let clients choose their address.
+- **Applications on Spin**: Add `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` to the component's environment in your own `spin.toml`. Without it, all clients share one login limit for each email, so anyone can lock another user out. `laravel-wasi package spin` adds it for you.
+- **Applications on `laravel-wasi-host`, Spin or Workers**: Set `CACHE_STORE` to a store that instances share, such as `database`. With the memory store, the default, each instance counts login attempts for itself, so the limit doesn't hold.
+- **Client address header**: `laravel-wasi-host` and `laravel-wasi package spin` ignore `LARAVEL_CLIENT_ADDR_HEADER` from `laravel.toml`, since another header there would let clients choose their address.
 - **Names of packaged Workers**: They now use dashes instead of underscores. If you deployed a packaged Worker whose name has an underscore, the next deployment creates a second one under the new name.
 - **Logins that are throttled**: JSON clients get a `429` response instead of a `422`.
 - **IP address columns on PostgreSQL**: `table.ip_address(..)` creates an `inet` column, which a `String` field can't read. Use `std::net::IpAddr` in databases you migrate from scratch.
