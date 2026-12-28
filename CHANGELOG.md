@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Version aligned with upstream `laravel-rust` `v0.7.0`**: Upgraded the `framework/` submodule from `v0.5.0` to `v0.7.0`, which includes `v0.6.0`, on native, WASI and Cloudflare Workers.
 - **New applications build for Cloudflare Workers**: `laravel-wasi new` creates a `workers/` crate, which `build --target workers` and `package workers` use. [Structure](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/structure.md) has the steps to add one to an existing application.
-- **Login limits on every target**: The framework now allows five login attempts a minute for each login and client network. The WASI hosts tell the application the client's address, and the starter keeps its cache in the database so that the limit holds between instances. `laravel-wasi-server` can't pass the address on yet: see [Host](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/host.md).
+- **Login limits**: The framework now allows five login attempts a minute for each login and client network. `laravel-wasi-host`, Spin and Workers tell the application the client's address, and the starter keeps its cache in the database so that the limit holds between instances. Existing applications need the settings under Upgrade Notes, and the limit doesn't work everywhere yet: see [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits).
 
 ### Fixed
 
@@ -20,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Names that Rust or the build can't use are refused.
 - **Cargo's target directory**: `serve`, `console` and `package` find the component when Cargo builds it somewhere other than `target/`, as with `CARGO_TARGET_DIR` or in a Cargo workspace. They warn when the component they use is out of date.
 - **`package workers`**: It left out the `public/` directory, so a packaged application's JavaScript answered 404.
-- **Queue**: A batch's callbacks are no longer lost when a worker stops before calling them, and SQS FIFO and Laravel Cloud jobs no longer lose an attempt when a tick runs out of time.
+- **Queue**: A batch's callbacks are no longer lost when a worker stops before calling them, and jobs on SQS and Laravel Cloud no longer lose an attempt when a tick runs out of time. On a FIFO queue, that needs a cache store that the workers share.
 
 ### Upgrade Notes
 
@@ -30,9 +30,13 @@ Applications created with `laravel-wasi new` get the framework's new version on 
 - **Applications on Spin**: Add `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` to the component's environment in your own `spin.toml`. Without it, all clients share one login limit for each email, so anyone can lock another user out. `laravel-wasi package spin` adds it for you.
 - **Applications behind a proxy or load balancer**: Clients share a login limit in the same way until the application [trusts the proxy](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/middleware.md#trusting-proxies). This includes applications packaged for Lambda, Cloud Run and Azure.
 - **Applications on `laravel-wasi-server` or `wasmtime serve`**: These don't pass the client's address on, so clients always share a login limit. Limit logins in front of them, or serve logins from `laravel-wasi-host`.
-- **Applications on `laravel-wasi-host`, Spin or Workers**: Set `CACHE_STORE` to a store that instances share, such as `database`. With the memory store, the default, each instance counts login attempts for itself, so the limit doesn't hold. The `database` store needs a database with the cache tables: before you switch, run a migration that contains `laravel::cache::tables!();`, or on D1 the same tables in SQL. Logins fail without them. [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits) shows both settings.
+- **Applications on `laravel-wasi-host`, Spin or Workers**: Set `CACHE_STORE` to a store that instances share, such as `database`. With the memory store, the default, each instance counts login attempts for itself, so the limit doesn't hold. The `database` store needs a database with the cache tables: before you switch, run a migration that contains `laravel::cache::tables!();`, or on D1 the same tables in SQL. Logins fail without them. [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits) says where to set it.
+- **Applications on Wasmer**: The login limit doesn't hold as `laravel-wasi package wasmer` sets them up, since each request starts with an empty cache and database. Limit logins in front of them.
 - **Client address header**: `laravel-wasi-host` and `laravel-wasi package spin` ignore `LARAVEL_CLIENT_ADDR_HEADER` from `laravel.toml`, since another header there would let clients choose their address.
 - **Names of packaged Workers**: They now use dashes instead of underscores. If you deployed a packaged Worker whose name has an underscore, the next deployment creates a second one under the new name.
+- **Batch callbacks**: A callback can run more than once if a worker stops halfway, so write callbacks to be idempotent. If a job failed for good and its worker stopped before the callbacks ran, retry the job to run them.
+- **FIFO queues on SQS or Laravel Cloud**: Set `CACHE_STORE` to a store that the workers share. Without one, a job still loses an attempt each time a tick runs out of time.
+- **Raw SQL on WASI and D1**: Some queries that used to be accepted now return an error: several statements in a query that returns rows (use `select_result_sets`), and several statements that leave bindings over or have numbered or named parameters. On D1, so does every form of `PRAGMA foreign_keys` that switches it.
 - **Logins that are throttled**: JSON clients get a `429` response instead of a `422`.
 - **IP address columns on PostgreSQL**: `table.ip_address(..)` creates an `inet` column, which a `String` field can't read. Use `std::net::IpAddr` in databases you migrate from scratch.
 

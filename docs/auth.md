@@ -35,8 +35,12 @@ with 429. That needs two things from a deployment:
 
 - **A shared cache.** The attempts are counted in the cache. With `CACHE_STORE=memory`, the default, each
   instance counts for itself, and on `laravel-wasi-host` that is one request by default. Use
-  `CACHE_STORE=database`, as the starter does: declare it under `[variables]` in `laravel.toml`, or in `wrangler.toml` for
-  Workers. It needs the cache tables, and logins fail without them. Create them with a migration that contains
+  `CACHE_STORE=database`, as the starter does. Set it in the file that the deployment reads:
+  - `[variables]` in `laravel.toml`, for `laravel-wasi-host` and for everything that `laravel-wasi package` writes
+  - the component's `environment` in `spin.toml`, if you run your own
+  - `[vars]` in `workers/wrangler.toml`, if you deploy that file yourself
+
+  The store needs the cache tables, and logins fail without them. Create them with a migration that contains
   `laravel::cache::tables!();`, or on D1 with the SQL in `starter/workers/migrations/0001_initial.sql`.
 - **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
   someone else's login. `laravel-wasi-host` and Workers pass it on. On Spin, set
@@ -44,6 +48,9 @@ with 429. That needs two things from a deployment:
   `laravel-wasi-server` don't pass it on.
 
 Behind a proxy, the address is the proxy's until the application trusts it.
+
+On Wasmer, as `laravel-wasi package wasmer` sets it up, the limit doesn't hold: each request starts with an empty cache
+and an empty in-memory database. Limit logins in front of it.
 
 ## What bcrypt costs
 
