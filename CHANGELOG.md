@@ -4,6 +4,38 @@ All notable changes to `laravel-wasi` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-28
+
+### Highlights
+
+- **Version aligned with upstream `laravel-rust` `v0.7.0`**: Upgraded the `framework/` submodule from `v0.5.0` to `v0.7.0`, which includes `v0.6.0`, on native, WASI and Cloudflare Workers.
+- **New applications build for Cloudflare Workers**: `laravel-wasi new` creates a `workers/` crate, which `build --target workers` and `package workers` use. [Structure](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/structure.md) has the steps to add one to an existing application.
+- **Login limits**: The framework now allows five login attempts a minute for each login and client network. `laravel-wasi-host`, Spin and Workers tell the application the client's address, and the starter keeps its cache in the database so that the limit holds between instances. Every other application with a login needs a few settings, also one that `laravel-wasi new` creates, and the limit doesn't work on every host yet: see [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits).
+
+### Fixed
+
+- **Generators**:
+  - `make:policy`, `make:model --policy`, `make:job` and `make:middleware` wrote code that didn't compile or couldn't be used. New policies deny everything until they are filled in.
+  - `make:model` works in a new application, and names tables by the framework's new rules. With `--migration` it also writes the table's name on the model.
+  - Names that Rust or the build can't use are refused.
+- **Cargo's target directory**: `serve`, `console` and `package` find the component when Cargo builds it somewhere other than `target/`, as with `CARGO_TARGET_DIR` or in a Cargo workspace. They warn when the component they use is out of date.
+- **`package workers`**: It left out the `public/` directory, so a packaged application's JavaScript answered 404.
+- **Queue**: A batch's callbacks are no longer lost when a worker stops before calling them, and jobs on SQS and Laravel Cloud no longer lose an attempt when a tick runs out of time. On a FIFO queue, that needs a cache store that the workers share.
+
+### Upgrade Notes
+
+Applications created with `laravel-wasi new` get the framework's new version on their next `cargo update`. Read its [upgrade guide](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/upgrade.md#v0-7-0) first, for `v0.7.0` and `v0.6.0`: some changes still compile.
+
+- **Table names**: Some models read from another table by default, such as `feedback` instead of `feedbacks`. To keep a table, name it on the model with `#[model(table = "feedbacks")]`. Some resource route parameters changed too.
+- **Login limits**: The framework now limits logins by itself. For that to work, an application needs a shared cache store and the client's address. Without the store, the limit doesn't hold. Without the address, all clients share one limit for each email, so anyone can lock another user out. **Before you deploy, follow [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits)**, which says what to set on each host and behind a proxy. An existing `spin.toml` always needs a change, and on `laravel-wasi-server`, `wasmtime serve` and Wasmer you have to limit logins in front of the application.
+- **Client address header**: `laravel-wasi-host` and `laravel-wasi package spin` ignore `LARAVEL_CLIENT_ADDR_HEADER` from `laravel.toml`, since another header there would let clients choose their address.
+- **Names of packaged Workers**: They now use dashes instead of underscores. If you deployed a packaged Worker whose name has an underscore, the next deployment creates a second one under the new name.
+- **Batch callbacks**: A callback can run more than once if a worker stops halfway, so write callbacks to be idempotent. If a job failed for good and its worker stopped before the callbacks ran, retry the job to run them.
+- **FIFO queues on SQS or Laravel Cloud**: Set `CACHE_STORE` to a store that the workers share. Without one, a job still loses an attempt each time a tick runs out of time.
+- **Raw SQL on WASI and D1**: Some queries that used to be accepted now return an error: several statements in a query that returns rows (use `select_result_sets`), and several statements that leave bindings over or have numbered or named parameters. On D1, so does every form of `PRAGMA foreign_keys` that switches it.
+- **Logins that are throttled**: JSON clients get a `429` response instead of a `422`.
+- **IP address columns on PostgreSQL**: `table.ip_address(..)` creates an `inet` column, which a `String` field can't read. Use `std::net::IpAddr` in databases you migrate from scratch.
+
 ## [0.5.0] - 2026-12-24
 
 ### Highlights

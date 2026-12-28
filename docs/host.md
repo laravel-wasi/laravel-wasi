@@ -13,6 +13,9 @@ laravel-wasi-host app.wasm --listen 127.0.0.1:8000 --network --env APP_KEY --env
 sits in the process's arguments, where other users of the machine can often read it, so don't use
 that form for secrets.
 
+An application with a login also needs a cache that its instances share, or its login limit doesn't hold: see
+[Login limits](auth.md#login-limits). That goes for a manifest too.
+
 ## Run with a manifest
 
 ```sh

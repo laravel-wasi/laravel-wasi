@@ -34,14 +34,36 @@ The framework allows five login attempts a minute for each login and client netw
 with 429. That needs two things from a deployment:
 
 - **A shared cache.** The attempts are counted in the cache. With `CACHE_STORE=memory`, the default, each
-  instance counts for itself, and on `laravel-wasi-host` that is one request by default. Use
-  `CACHE_STORE=database`, as the starter does.
+  instance counts for itself, so the limit doesn't hold.
 - **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
-  someone else's login. `laravel-wasi-host` and Workers pass it on. On Spin, set
-  `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` in `spin.toml`, as `laravel-wasi package` does. `wasmtime serve` and
-  `laravel-wasi-server` don't pass it on.
+  someone else's login.
 
-Behind a proxy, the address is the proxy's until the application trusts it.
+| Host | Where to set `CACHE_STORE=database` | The client's address |
+|---|---|---|
+| `laravel-wasi-host` | `[variables]` in `laravel.toml`. Without a manifest: `--env`, with PostgreSQL and `--network` | Passed on |
+| Spin, with your own `spin.toml` | The component's `environment` | Set `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` there too |
+| Spin, with `laravel-wasi package spin` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
+| Workers, with `workers/wrangler.toml` | `[vars]` | Passed on |
+| Workers, with `laravel-wasi package workers` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
+| `wasmtime serve` | `--env`, with PostgreSQL, `-Scli`, `-Sinherit-network` and `-Sallow-ip-name-lookup` | Not passed on: limit logins in front of it |
+| `laravel-wasi-server` | Not possible: it has no database access | Not passed on: limit logins in front of it |
+| Wasmer | Not possible as packaged: each request starts with an empty database | Limit logins in front of it |
+
+`laravel-wasi package` doesn't read the environment of the machine it runs on. It writes the value or `default` in
+`laravel.toml`, such as `CACHE_STORE = { env = "CACHE_STORE", default = "database" }`, and leaves out a variable without one.
+
+Before you use the `database` store:
+
+- **Create its tables**, or logins fail. Add a migration that contains `laravel::cache::tables!();`, or on D1 the SQL for
+  `cache` and `cache_locks` in `starter/workers/migrations/0001_initial.sql`.
+- **With more than one container or machine, use a database that they all reach**, such as PostgreSQL. A local SQLite file
+  counts for one container only. An application from `laravel-wasi new` needs the framework's `database-postgres` feature
+  for that, and the server in [`[outbound].allowed_hosts`](host.md#outbound-hosts), or in `allowed_outbound_hosts` on Spin.
+
+No KV store can be the cache store here, on Workers, Spin or `laravel-wasi-host`: they can't count, so logins fail.
+
+Behind a proxy or load balancer, as on Lambda, Cloud Run and Azure, the address is the proxy's until the application
+[trusts it](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/middleware.md#trusting-proxies).
 
 ## What bcrypt costs
 
