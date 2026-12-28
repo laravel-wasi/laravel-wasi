@@ -40,6 +40,9 @@ with 429. That needs two things from a deployment:
   - the component's `environment` in `spin.toml`, if you run your own
   - `[vars]` in `workers/wrangler.toml`, if you deploy that file yourself
 
+  With more than one container or machine, this has to be a database that they all reach, such as PostgreSQL: a local
+  SQLite file counts for one container only.
+
   The store needs the cache tables, and logins fail without them. Create them with a migration that contains
   `laravel::cache::tables!();`, or on D1 with the SQL in `starter/workers/migrations/0001_initial.sql`.
 - **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
