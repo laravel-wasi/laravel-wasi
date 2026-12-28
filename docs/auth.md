@@ -40,14 +40,17 @@ with 429. That needs two things from a deployment:
 
 | Host | Where to set `CACHE_STORE=database` | The client's address |
 |---|---|---|
-| `laravel-wasi-host` | `[variables]` in `laravel.toml`, or `--env` without a manifest | Passed on |
+| `laravel-wasi-host` | `[variables]` in `laravel.toml`. Without a manifest: `--env`, with PostgreSQL and `--network` | Passed on |
 | Spin, with your own `spin.toml` | The component's `environment` | Set `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` there too |
-| Spin, with `laravel-wasi package spin` | `[variables]` in `laravel.toml` | Passed on |
+| Spin, with `laravel-wasi package spin` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
 | Workers, with `workers/wrangler.toml` | `[vars]` | Passed on |
-| Workers, with `laravel-wasi package workers` | `[variables]` in `laravel.toml` | Passed on |
-| `wasmtime serve` | `--env`, with PostgreSQL | Not passed on: limit logins in front of it |
+| Workers, with `laravel-wasi package workers` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
+| `wasmtime serve` | `--env`, with PostgreSQL, `-Sinherit-network` and `-Sallow-ip-name-lookup` | Not passed on: limit logins in front of it |
 | `laravel-wasi-server` | Not possible: it has no database access | Not passed on: limit logins in front of it |
 | Wasmer | Not possible as packaged: each request starts with an empty database | Limit logins in front of it |
+
+`laravel-wasi package` doesn't read the environment of the machine it runs on. It writes the value or `default` in
+`laravel.toml`, such as `CACHE_STORE = { env = "CACHE_STORE", default = "database" }`, and leaves out a variable without one.
 
 Before you use the `database` store:
 
@@ -57,7 +60,7 @@ Before you use the `database` store:
   counts for one container only. An application from `laravel-wasi new` needs the framework's `database-postgres` feature
   for that, and the server in [`[outbound].allowed_hosts`](host.md#outbound-hosts), or in `allowed_outbound_hosts` on Spin.
 
-Workers KV can't be the cache store here: it can't count, so logins fail.
+No KV store can be the cache store here, on Workers, Spin or `laravel-wasi-host`: they can't count, so logins fail.
 
 Behind a proxy or load balancer, as on Lambda, Cloud Run and Azure, the address is the proxy's until the application
 [trusts it](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/middleware.md#trusting-proxies).
