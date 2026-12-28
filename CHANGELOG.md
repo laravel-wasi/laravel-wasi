@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Version aligned with upstream `laravel-rust` `v0.7.0`**: Upgraded the `framework/` submodule from `v0.5.0` to `v0.7.0`, which includes `v0.6.0`, on native, WASI and Cloudflare Workers.
 - **New applications build for Cloudflare Workers**: `laravel-wasi new` creates a `workers/` crate, which `build --target workers` and `package workers` use. [Structure](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/structure.md) has the steps to add one to an existing application.
-- **Login limits**: The framework now allows five login attempts a minute for each login and client network. `laravel-wasi-host`, Spin and Workers tell the application the client's address, and the starter keeps its cache in the database so that the limit holds between instances. Existing applications need the settings under Upgrade Notes, and the limit doesn't work everywhere yet: see [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits).
+- **Login limits**: The framework now allows five login attempts a minute for each login and client network. `laravel-wasi-host`, Spin and Workers tell the application the client's address, and the starter keeps its cache in the database so that the limit holds between instances. Every other application with a login needs a few settings, also one that `laravel-wasi new` creates, and the limit doesn't work on every host yet: see [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits).
 
 ### Fixed
 
