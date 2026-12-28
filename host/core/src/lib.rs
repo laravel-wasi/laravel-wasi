@@ -1305,7 +1305,13 @@ impl HandlerState for Served {
         let limits = &self.options.limits;
         let mut wasi = WasiCtxBuilder::new();
         wasi.inherit_stdout().inherit_stderr();
-        wasi.envs(&self.options.env);
+        // A guest reads the first of two entries with one name, and a header the host doesn't write
+        // would let clients choose their address.
+        for (name, value) in &self.options.env {
+            if name != "LARAVEL_CLIENT_ADDR_HEADER" {
+                wasi.env(name, value);
+            }
+        }
         wasi.env("LARAVEL_CLIENT_ADDR_HEADER", CLIENT_ADDR_HEADER);
         let reach = outbound::Reach::new(self.options.network, Arc::clone(&self.allowed_hosts));
         if self.options.network {

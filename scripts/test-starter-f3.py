@@ -9,6 +9,7 @@ Exercises the complete F3 acceptance criteria on each runtime:
   5. Log out (`POST /logout`), verify `/dashboard` rejects with 401, log back in (`POST /login`)
   6. Run the queue worker tick (`POST /__laravel/queue/work`) and verify the queued
      `starter.welcome_email` job ran (`processed >= 1`, `failed == 0`).
+  7. Guess a password until the login limit answers 429
 """
 
 from __future__ import annotations
@@ -235,7 +236,16 @@ def run_f3_flow(target: str, port: int, *, run_console_migrate: bool = True) -> 
     assert report.get("processed", 0) >= 1, f"[{target}] expected >= 1 queued mail job processed, got {report}"
     assert report.get("failed", 0) == 0, f"[{target}] unexpected failed jobs: {report}"
 
-    print(f"F3 [{target}] PASS (migrate, register, dashboard, posts CRUD, logout/login, queued welcome mail processed={report['processed']})")
+    # 8. Guessing passwords is stopped after five tries a minute, counted across instances
+    wrong = {"email": f"nobody-{target}@example.com", "password": "wrong-password"}
+    guesser = Client(port)
+    guesser.request("GET", "/login")
+    statuses = [
+        guesser.request("POST", "/login", json_body=wrong, headers={"accept": "application/json"})[0] for _ in range(6)
+    ]
+    assert statuses == [422] * 5 + [429], f"[{target}] expected the sixth login to be limited, got {statuses}"
+
+    print(f"F3 [{target}] PASS (migrate, register, dashboard, posts CRUD, logout/login, queued welcome mail processed={report['processed']}, login limit)")
 
 
 def find_host_bin() -> Path:
@@ -287,6 +297,7 @@ APP_ENV = "testing"
 APP_DEBUG = "false"
 APP_KEY = {{ env = "APP_KEY", secret = true }}
 SESSION_DRIVER = "database"
+CACHE_STORE = "database"
 QUEUE_CONNECTION = "database"
 MAIL_MAILER = "log"
 DATABASE_URL = "wasi-sqlite://default"
@@ -340,12 +351,14 @@ sqlite_databases = ["default"]
 files = [{{ source = "build", destination = "/build" }}]
 
 [component.app.environment]
+LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"
 APP_NAME = "Laravel WASI Starter"
 APP_ENV = "testing"
 APP_DEBUG = "false"
 APP_KEY = "{APP_KEY}"
 DATABASE_URL = "wasi-sqlite://default"
 SESSION_DRIVER = "database"
+CACHE_STORE = "database"
 QUEUE_CONNECTION = "database"
 MAIL_MAILER = "log"
 """,
@@ -418,6 +431,7 @@ APP_DEBUG = "false"
 APP_KEY = "{APP_KEY}"
 DATABASE_URL = "d1://DB"
 SESSION_DRIVER = "database"
+CACHE_STORE = "database"
 QUEUE_CONNECTION = "database"
 MAIL_MAILER = "log"
 LOG_FORMAT = "json"

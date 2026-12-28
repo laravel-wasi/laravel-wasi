@@ -15,6 +15,8 @@ allowed_outbound_hosts = ["tcp://localhost:5432", "tcp://127.0.0.1:5432"]
 files = [{ source = "public/build", destination = "/build" }]
 
 [component.app.environment]
+# Spin writes the client's address in this header. Without it, every client shares one login limit.
+LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"
 APP_NAME = "Laravel WASI Starter"
 # What `spin deploy` ships. For `spin up`, pass `--env APP_ENV=local --env APP_DEBUG=true`: only
 # `local` and `testing` seed the demo login.
@@ -22,5 +24,7 @@ APP_ENV = "production"
 APP_DEBUG = "false"
 DATABASE_URL = "wasi-sqlite://default"
 SESSION_DRIVER = "database"
+# Login limits are counted in the cache, which has to outlive an instance.
+CACHE_STORE = "database"
 QUEUE_CONNECTION = "database"
 MAIL_MAILER = "log"

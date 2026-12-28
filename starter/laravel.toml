@@ -22,6 +22,8 @@ APP_ENV = { env = "APP_ENV", default = "production" }
 APP_DEBUG = { env = "APP_DEBUG", default = "false" }
 APP_KEY = { env = "APP_KEY", secret = true }
 SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
+# Login limits are counted in the cache, which has to outlive an instance.
+CACHE_STORE = { env = "CACHE_STORE", default = "database" }
 QUEUE_CONNECTION = { env = "QUEUE_CONNECTION", default = "database" }
 MAIL_MAILER = { env = "MAIL_MAILER", default = "log" }
 DATABASE_URL = { env = "DATABASE_URL", default = "wasi-sqlite://default" }

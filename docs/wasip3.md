@@ -15,6 +15,8 @@ Add `laravel-wasi-p3` to a `cdylib` entrypoint crate (see `starter/wasip3/`):
 laravel_wasi_p3::export!(laravel::__wasi::router(my_app::configure()));
 ```
 
+The adapter takes the client's address from the header that `LARAVEL_CLIENT_ADDR_HEADER` names. `laravel-wasi-host` sets it. On Spin it has to be `spin-client-addr`, which `laravel-wasi package wasip3` writes. An own `spin.toml` needs it too, or [login limits](auth.md#login-limits) are shared by all clients.
+
 Build the component (requires `WASI_SDK_PATH` for `ring` and `--cfg tokio_unstable` for Tokio on WASI):
 
 ```bash

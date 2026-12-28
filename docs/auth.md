@@ -28,6 +28,21 @@ made by `migrate`, which the script asks the guest to run over the console bridg
 | `file` | not checked; an instance's disk is not shared | no filesystem |
 | `redis` | not checked | no sockets |
 
+## Login limits
+
+The framework allows five login attempts a minute for each login and client network, and answers the next
+with 429. That needs two things from a deployment:
+
+- **A shared cache.** The attempts are counted in the cache. With `CACHE_STORE=memory`, the default, each
+  instance counts for itself, and on `laravel-wasi-host` that is one request by default. Use
+  `CACHE_STORE=database`, as the starter does.
+- **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
+  someone else's login. `laravel-wasi-host` and Workers pass it on. On Spin, set
+  `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` in `spin.toml`, as `laravel-wasi package` does. `wasmtime serve` and
+  `laravel-wasi-server` don't pass it on.
+
+Behind a proxy, the address is the proxy's until the application trusts it.
+
 ## What bcrypt costs
 
 One request to `/api/hash` hashes a password once and checks it twice, so it is three bcrypt

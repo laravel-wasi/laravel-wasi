@@ -351,6 +351,17 @@ fn make_generators_create_expected_files() {
         ],
     )
     .unwrap();
+    // A word whose plural is itself: `#[model]` reads `feedback`, not `feedbacks`.
+    make::run(
+        "make:model",
+        &[
+            "Feedback".into(),
+            "--migration".into(),
+            "--path".into(),
+            path_str.clone(),
+        ],
+    )
+    .unwrap();
     let mig_contents: Vec<String> = fs::read_dir(dir.join("database/migrations"))
         .unwrap()
         .flatten()
@@ -361,6 +372,12 @@ fn make_generators_create_expected_files() {
             .iter()
             .any(|s| s.contains(".create(\"people\"")),
         "expected irregular plural table `people`"
+    );
+    assert!(
+        mig_contents
+            .iter()
+            .any(|s| s.contains(".create(\"feedback\"")),
+        "expected uncountable table `feedback`"
     );
     assert!(
         mig_contents
