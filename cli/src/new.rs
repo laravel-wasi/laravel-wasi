@@ -481,7 +481,7 @@ fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'stati
                  [build]\n\
                  default_target = \"wasi\"\n\
                  profile = \"release\"\n\
-                 watch = [\"src\", \"database\", \"public/_topcoat\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
+                 watch = [\"src\", \"database/migrations\", \"public/_topcoat\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
                  {MANIFEST_DATABASE}\n\
                  [variables]\n\
                  APP_NAME = \"{bin_name}\"\n\
@@ -869,7 +869,7 @@ fn inertia_files(
                  [build]\n\
                  default_target = \"wasi\"\n\
                  profile = \"release\"\n\
-                 watch = [\"src\", \"database\", \"resources\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
+                 watch = [\"src\", \"database/migrations\", \"resources\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
                  {MANIFEST_DATABASE}\n\
                  [variables]\n\
                  APP_NAME = \"{bin_name}\"\n\

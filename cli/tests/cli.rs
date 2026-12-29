@@ -298,20 +298,15 @@ fn new_projects_have_a_worker() {
         let directory = project.join("workers").join(watched.as_str().unwrap());
         assert!(directory.is_dir(), "{}", directory.display());
     }
+    // Without an ID, `wrangler deploy` finds the database by its name, or creates it.
+    let database = config["d1_databases"][0].as_table().unwrap();
+    assert_eq!(database["database_name"].as_str(), Some("demo-app-default"));
+    assert!(!database.contains_key("database_id"));
     for (dir, config) in [("workers", config), ("dist/workers", packaged)] {
         assert_eq!(config["vars"]["CACHE_STORE"].as_str(), Some("database"));
         assert_eq!(config["vars"]["DATABASE_URL"].as_str(), Some("d1://DB"));
         let database = &config["d1_databases"][0];
         assert_eq!(database["binding"].as_str(), Some("DB"));
-        assert_eq!(
-            database["database_name"].as_str(),
-            Some("demo-app-default"),
-            "both deploy to one database"
-        );
-        assert!(
-            database.get("database_id").is_none(),
-            "Wrangler creates a database without one, and refuses one that doesn't exist"
-        );
         let tables = read(&format!("{dir}/migrations/0001_create_cache_table.sql"));
         // The starter's are the ones its login limit is checked with.
         let starter = include_str!("../../starter/workers/migrations/0001_initial.sql");
@@ -327,72 +322,6 @@ fn new_projects_have_a_worker() {
             fs::canonicalize(project.join("public")).unwrap()
         );
     }
-
-    // A database that the Worker has already is packaged as it is, not replaced with a new one.
-    let mine = wrangler.replace(
-        "database_name = \"demo-app-default\"",
-        "database_name = \"live\"\ndatabase_id = \"some-id\"\nmigrations_table = \"mine\"",
-    );
-    let mine = mine.replace(
-        "migrations_dir = \"migrations\"",
-        "migrations_dir = \"sql\"\nmigrations_pattern = \"sql/*/migration.sql\"",
-    );
-    fs::create_dir_all(project.join("workers/sql")).unwrap();
-    fs::write(project.join("workers/wrangler.toml"), mine).unwrap();
-    package::run(&[
-        "workers".into(),
-        "--force".into(),
-        "--manifest".into(),
-        project.join("laravel.toml").display().to_string(),
-    ])
-    .unwrap();
-    let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
-    let database = &packaged["d1_databases"][0];
-    assert_eq!(database["database_name"].as_str(), Some("live"));
-    assert_eq!(database["database_id"].as_str(), Some("some-id"));
-    assert_eq!(database["migrations_table"].as_str(), Some("mine"));
-    assert_eq!(
-        database["migrations_dir"].as_str(),
-        Some("../../workers/sql")
-    );
-    assert_eq!(
-        database["migrations_pattern"].as_str(),
-        Some("../../workers/sql/*/migration.sql")
-    );
-
-    // One that can't be read isn't taken for a Worker without a database.
-    fs::write(project.join("workers/wrangler.toml"), "[[d1_databases]").unwrap();
-    let refused = package::run(&[
-        "workers".into(),
-        "--force".into(),
-        "--manifest".into(),
-        project.join("laravel.toml").display().to_string(),
-    ])
-    .unwrap_err();
-    assert!(refused.contains("wrangler.toml"), "{refused}");
-
-    // Wrangler names a database that has no name itself, and keeps it only if the package has none either.
-    let repackage = || {
-        package::run(&[
-            "workers".into(),
-            "--force".into(),
-            "--manifest".into(),
-            project.join("laravel.toml").display().to_string(),
-        ])
-    };
-    fs::write(
-        project.join("workers/wrangler.toml"),
-        "[[d1_databases]]\nbinding = \"DB\"\n",
-    )
-    .unwrap();
-    repackage().unwrap();
-    let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
-    let database = packaged["d1_databases"][0].as_table().unwrap();
-    assert!(!database.contains_key("database_name"), "{database}");
-
-    fs::write(project.join("workers/wrangler.jsonc"), "{}").unwrap();
-    let refused = repackage().unwrap_err();
-    assert!(refused.contains("d1_database_id"), "{refused}");
 
     let _ = fs::remove_dir_all(&parent);
 }

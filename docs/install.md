@@ -88,7 +88,7 @@ laravel-wasi-host console --manifest laravel.toml -- migrate --force
 laravel-wasi-host console --manifest laravel.toml -- route:list
 ```
 
-For Cloudflare Workers (D1), apply SQL migrations with Wrangler. They are the SQL files in `workers/migrations/`, where a new application has the cache's tables: `make:migration` writes Rust migrations only, so add the SQL for your own. `--local` is the database of `wrangler dev`. For the deployed one, pass `--remote` after the first `wrangler deploy`, which creates the database.
+For Cloudflare Workers (D1), apply SQL migrations with Wrangler. They are the SQL files in `workers/migrations/`, where a new application has the cache's tables: `make:migration` writes Rust migrations only, so add the SQL for your own. `--local` is the database of `wrangler dev`. For the deployed one, pass `--remote` after the first `wrangler deploy`, which creates the database. A Worker from `laravel-wasi package workers` needs the ID of its database first: set `d1_database_id` in `laravel.toml`, under `[deploy.cloudflare]`.
 
 ```sh
 (cd workers && npx wrangler d1 migrations apply DB --local)

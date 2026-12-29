@@ -308,30 +308,22 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 .is_dir()
                 .then(|| relative_dir(&out_dir, &public))
                 .flatten();
-            let databases = d1_databases(&manifest, &workers_root, &out_dir)?;
-            for database in databases.iter().filter(|database| database.guessed) {
-                eprintln!(
-                    "warning: `wrangler deploy` will use the D1 database `{}`, and create it if there is none. \
-                     If the application has another one already, set its ID as `d1_database_id` in `laravel.toml`, under `[deploy.cloudflare]`.",
-                    database.name.as_deref().unwrap_or_default()
-                );
-            }
-            let content = render_wrangler_toml(
-                &manifest,
-                &databases,
-                main_rel.as_deref(),
-                build_cwd,
-                assets.as_deref(),
-            );
+            let content =
+                render_wrangler_toml(&manifest, main_rel.as_deref(), build_cwd, assets.as_deref());
             written.push(write_file(
                 &out_dir.join("wrangler.toml"),
                 &content,
                 opts.force,
             )?);
-            if databases
-                .iter()
-                .any(|database| database.migrations_dir.is_none())
-            {
+            if has_workers_d1(&manifest) {
+                let cloudflare = manifest.deploy.cloudflare.as_ref();
+                if cloudflare.is_none_or(|cloudflare| cloudflare.d1_database_id.is_none()) {
+                    eprintln!(
+                        "warning: `wrangler deploy` will refuse this package until it has the ID of a D1 database. \
+                         `wrangler d1 list` shows yours, and `wrangler d1 create` makes one. \
+                         Set it as `d1_database_id` in `laravel.toml`, under `[deploy.cloudflare]`."
+                    );
+                }
                 let mig_out = out_dir.join("migrations");
                 fs::create_dir_all(&mig_out)
                     .map_err(|e| format!("failed to create `{}`: {e}", mig_out.display()))?;
@@ -704,6 +696,13 @@ fn binding_ident(name: &str) -> String {
     }
 }
 
+fn has_workers_d1(manifest: &Manifest) -> bool {
+    manifest
+        .database
+        .values()
+        .any(|db| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
+}
+
 fn split_variables(manifest: &Manifest) -> (Vec<(String, String)>, Vec<String>) {
     let mut plain = Vec::new();
     let mut secrets = Vec::new();
@@ -798,113 +797,6 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
     out
 }
 
-/// A D1 database that a packaged Worker binds.
-#[derive(Debug)]
-pub struct D1Database {
-    binding: String,
-    /// Left out where the Worker's own binding has none: Wrangler then keeps the one it's deployed with.
-    name: Option<String>,
-    id: Option<String>,
-    /// The other settings of the Worker's own binding, such as `migrations_table` and `jurisdiction`.
-    settings: toml::Table,
-    /// Its own directory of SQL files, relative to the package. Without one, they are in `migrations`,
-    /// which the package has a copy of.
-    migrations_dir: Option<String>,
-    /// Neither `laravel.toml` nor the Worker's own configuration says which one it is.
-    guessed: bool,
-}
-
-/// The D1 databases of `manifest`. One that the Worker's own `wrangler.toml` binds is the same database
-/// here: under another name, a deployment would replace it with a new and empty one.
-fn d1_databases(
-    manifest: &Manifest,
-    workers_root: &Path,
-    out_dir: &Path,
-) -> Result<Vec<D1Database>, String> {
-    let wrangler_toml = workers_root.join("wrangler.toml");
-    let config: toml::Table = if wrangler_toml.exists() {
-        fs::read_to_string(&wrangler_toml)
-            .map_err(|e| e.to_string())
-            .and_then(|text| text.parse().map_err(|e: toml::de::Error| e.to_string()))
-            .map_err(|e| format!("failed to read `{}`: {e}", wrangler_toml.display()))?
-    } else {
-        toml::Table::new()
-    };
-    let bound = config.get("d1_databases").and_then(toml::Value::as_array);
-    let configured_id = manifest
-        .deploy
-        .cloudflare
-        .as_ref()
-        .and_then(|cloudflare| cloudflare.d1_database_id.clone());
-    let json = ["wrangler.json", "wrangler.jsonc"]
-        .map(|name| workers_root.join(name))
-        .into_iter()
-        .find(|path| path.exists());
-    let databases: Vec<_> = manifest
-        .database
-        .iter()
-        .filter(|(_, db)| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
-        .map(|(name, _)| {
-            let binding = if name == "default" {
-                "DB".to_owned()
-            } else {
-                binding_ident(name)
-            };
-            let known = bound.into_iter().flatten().find(|database| {
-                database.get("binding").and_then(toml::Value::as_str) == Some(&binding)
-            });
-            let mut settings = known
-                .and_then(toml::Value::as_table)
-                .cloned()
-                .unwrap_or_default();
-            // These are written by themselves.
-            for key in ["binding", "database_name", "database_id", "migrations_dir"] {
-                settings.remove(key);
-            }
-            let bound_already = known.is_some();
-            let known = |key: &str| Some(known?.get(key)?.as_str()?.to_owned());
-            let own_dir = known("migrations_dir").unwrap_or_else(|| "migrations".to_owned());
-            let own_dir = own_dir.trim_start_matches("./").trim_end_matches('/');
-            let pattern = known("migrations_pattern");
-            let migrations_dir = (own_dir != "migrations" || pattern.is_some())
-                .then(|| relative_dir(out_dir, &workers_root.join(own_dir)))
-                .flatten();
-            // Wrangler takes a pattern only in that directory.
-            if let (Some(pattern), Some(directory)) = (pattern, &migrations_dir)
-                && let Some(files) = pattern
-                    .trim_start_matches("./")
-                    .strip_prefix(own_dir)
-                    .and_then(|files| files.strip_prefix('/'))
-            {
-                let pattern = format!("{directory}/{files}");
-                settings.insert("migrations_pattern".to_owned(), pattern.into());
-            }
-            let id = configured_id.clone().or_else(|| known("database_id"));
-            D1Database {
-                guessed: id.is_none() && !bound_already,
-                name: if bound_already {
-                    known("database_name")
-                } else {
-                    Some(format!("{}-{name}", worker_name(&manifest.app.name)))
-                },
-                binding,
-                id,
-                settings,
-                migrations_dir,
-            }
-        })
-        .collect();
-    // Wrangler reads these before `wrangler.toml`, and this doesn't.
-    if let (Some(json), true) = (json, databases.iter().any(|database| database.id.is_none())) {
-        return Err(format!(
-            "`{}` may bind a D1 database, which this command can't read. Set its ID as `d1_database_id` in \
-             `laravel.toml`, under `[deploy.cloudflare]`, so that the package doesn't get a new and empty one.",
-            json.display()
-        ));
-    }
-    Ok(databases)
-}
-
 /// Renders a Cloudflare Workers `wrangler.toml`.
 ///
 /// `main_rel` rebases `main` from the output directory to the Workers crate
@@ -916,7 +808,6 @@ fn d1_databases(
 #[must_use]
 pub fn render_wrangler_toml(
     manifest: &Manifest,
-    databases: &[D1Database],
     main_rel: Option<&str>,
     build_cwd: Option<&str>,
     assets: Option<&str>,
@@ -982,20 +873,25 @@ pub fn render_wrangler_toml(
         }
     }
 
-    for database in databases {
-        let _ = writeln!(out, "\n[[d1_databases]]");
-        let _ = writeln!(out, "binding = {}", toml_string(&database.binding));
-        if let Some(name) = &database.name {
-            let _ = writeln!(out, "database_name = {}", toml_string(name));
-        }
-        // Without one, `wrangler deploy` finds the database by its name, or creates it.
-        if let Some(id) = &database.id {
-            let _ = writeln!(out, "database_id = {}", toml_string(id));
-        }
-        let migrations_dir = database.migrations_dir.as_deref().unwrap_or("migrations");
-        let _ = writeln!(out, "migrations_dir = {}", toml_string(migrations_dir));
-        for (key, value) in &database.settings {
-            let _ = writeln!(out, "{key} = {value}");
+    for (name, db) in &manifest.database {
+        if matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite) {
+            let binding = if name == "default" {
+                "DB".to_owned()
+            } else {
+                binding_ident(name)
+            };
+            let db_id = cf
+                .and_then(|c| c.d1_database_id.as_deref())
+                .unwrap_or("00000000-0000-0000-0000-000000000000");
+            let _ = writeln!(out, "\n[[d1_databases]]");
+            let _ = writeln!(out, "binding = {}", toml_string(&binding));
+            let _ = writeln!(
+                out,
+                "database_name = {}",
+                toml_string(&format!("{}-{name}", manifest.app.name))
+            );
+            let _ = writeln!(out, "database_id = {}", toml_string(db_id));
+            let _ = writeln!(out, "migrations_dir = \"migrations\"");
         }
     }
 
@@ -1764,7 +1660,6 @@ route_prefix = "api"
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
         let wrangler = render_wrangler_toml(
             &manifest,
-            &d1_databases(&manifest, Path::new("none"), Path::new("dist")).unwrap(),
             Some("../../workers"),
             Some("workers"),
             Some("../../public"),
