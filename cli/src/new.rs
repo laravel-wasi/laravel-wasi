@@ -152,6 +152,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if frontend != Frontend::Topcoat {
         println!("  npm install && npm run build");
     }
+    println!("  laravel-wasi build && laravel-wasi migrate");
     println!("  laravel-wasi serve");
     Ok(())
 }
@@ -186,6 +187,10 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
             &["src", "database", "resources/views", "public/build"][..],
         ),
     };
+    files.push((
+        "database/migrations/0001_01_01_000001_create_cache_table.rs",
+        "laravel::cache::tables!();\n".to_owned(),
+    ));
     files.extend(workers_files(&bin_name, &crates, compiled));
 
     for (rel, content) in files {
@@ -274,14 +279,17 @@ impl Crates {
         patch
     }
 
-    /// The framework with a database, for each of the targets.
+    /// The framework with a database, for each of the targets, and what connects it to the host's.
     fn framework_by_target(&self) -> String {
         let framework = self.framework("", "");
+        let platform = self.laravel_wasi("", "crates/platform");
         format!(
             "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\n\
              laravel = {{ package = \"laravel-rust\", {framework}, features = [\"database-sqlite\"] }}\n\n\
              [target.'cfg(target_os = \"wasi\")'.dependencies]\n\
              laravel = {{ package = \"laravel-rust\", {framework}, default-features = false, features = [\"runtime-wasi\", \"database-wasi\"] }}\n\n\
+             [target.'cfg(all(target_os = \"wasi\", target_env = \"p2\"))'.dependencies]\n\
+             laravel-platform = {{ package = \"laravel-wasi-platform\", {platform}, default-features = false, features = [\"runtime-wasi\"] }}\n\n\
              [target.'cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))'.dependencies]\n\
              laravel = {{ package = \"laravel-rust\", {framework}, default-features = false, features = [\"runtime-workers\", \"database-wasi\"] }}\n"
         )
@@ -300,6 +308,40 @@ fn crate_source(checkout: Option<&Path>, from: &str, name: &str) -> String {
         .collect();
     format!("path = {}", toml_string(&path.display().to_string()))
 }
+
+/// The database of a new project's `laravel.toml`: a file on `laravel-wasi-host`, Spin's own, or D1 in a
+/// packaged Worker.
+const MANIFEST_DATABASE: &str = "[database.default]\ndriver = \"sqlite\"\n";
+
+/// What makes the application use that database, and count login attempts where every instance sees them.
+const MANIFEST_DATABASE_VARIABLES: &str = "\
+DATABASE_URL = { env = \"DATABASE_URL\", default = \"wasi-sqlite://default\" }
+# Login limits are counted in the cache, which has to outlive an instance.
+CACHE_STORE = { env = \"CACHE_STORE\", default = \"database\" }
+";
+
+/// The tables of the `database` cache store, for D1. Elsewhere the migration beside it creates them.
+const CACHE_TABLES_SQL: &str = "\
+-- The tables of `CACHE_STORE = \"database\"`, as in `database/migrations/0001_01_01_000001_create_cache_table.rs`.
+
+CREATE TABLE IF NOT EXISTS `cache` (
+    `key` varchar not null,
+    `value` text not null,
+    `expiration` datetime not null,
+    primary key (`key`)
+);
+
+CREATE INDEX IF NOT EXISTS `cache_expiration_index` on `cache` (`expiration`);
+
+CREATE TABLE IF NOT EXISTS `cache_locks` (
+    `key` varchar not null,
+    `owner` varchar not null,
+    `expiration` datetime not null,
+    primary key (`key`)
+);
+
+CREATE INDEX IF NOT EXISTS `cache_locks_expiration_index` on `cache_locks` (`expiration`);
+";
 
 /// What building, running and configuring the Worker leaves in the project that isn't its source. A
 /// `build.command` may build it in `/build`.
@@ -362,20 +404,27 @@ fn workers_files(
                  [vars]\n\
                  APP_NAME = \"{bin_name}\"\n\
                  APP_ENV = \"production\"\n\
-                 APP_DEBUG = \"false\"\n\n\
-                 # For a database, run `wrangler d1 create {worker_name}`, fill in the ID it prints, and add\n\
-                 # `DATABASE_URL = \"d1://DB\"` to `[vars]`. `wrangler d1 migrations` runs the SQL files in `migrations/`.\n\
-                 # [[d1_databases]]\n\
-                 # binding = \"DB\"\n\
-                 # database_name = \"{worker_name}\"\n\
-                 # database_id = \"\"\n\
-                 # migrations_dir = \"migrations\"\n"
+                 APP_DEBUG = \"false\"\n\
+                 DATABASE_URL = \"d1://DB\"\n\
+                 # Login limits are counted in the cache, which has to outlive an instance.\n\
+                 CACHE_STORE = \"database\"\n\n\
+                 # Without a `database_id`, `wrangler deploy` finds the database by its name, or creates it. Its\n\
+                 # tables are the SQL files in `migrations/`: `wrangler d1 migrations apply DB --remote` creates\n\
+                 # them, and with `--local` the ones that `wrangler dev` uses.\n\
+                 [[d1_databases]]\n\
+                 binding = \"DB\"\n\
+                 database_name = \"{bin_name}-default\"\n\
+                 migrations_dir = \"migrations\"\n"
             ),
         ),
         (
             "workers/src/lib.rs",
             // The starter's, which is built and served in workerd on every change.
             include_str!("../../starter/workers/src/lib.rs").to_owned(),
+        ),
+        (
+            "workers/migrations/0001_create_cache_table.sql",
+            CACHE_TABLES_SQL.to_owned(),
         ),
     ]
 }
@@ -421,14 +470,16 @@ fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'stati
                  [build]\n\
                  default_target = \"wasi\"\n\
                  profile = \"release\"\n\
-                 watch = [\"src\", \"public/_topcoat\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
+                 watch = [\"src\", \"database\", \"public/_topcoat\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
+                 {MANIFEST_DATABASE}\n\
                  [variables]\n\
                  APP_NAME = \"{bin_name}\"\n\
                  # Safe when unset, as on a deployment; `.env` sets them for development.\n\
                  APP_ENV = {{ env = \"APP_ENV\", default = \"production\" }}\n\
                  APP_DEBUG = {{ env = \"APP_DEBUG\", default = \"false\" }}\n\
                  APP_KEY = {{ env = \"APP_KEY\", secret = true }}\n\
-                 SESSION_DRIVER = {{ env = \"SESSION_DRIVER\", default = \"cookie\" }}\n\n\
+                 SESSION_DRIVER = {{ env = \"SESSION_DRIVER\", default = \"cookie\" }}\n\
+                 {MANIFEST_DATABASE_VARIABLES}\n\
                  [limits]\n\
                  max_memory_mb = 256\n\
                  request_timeout_ms = 30000\n"
@@ -464,14 +515,20 @@ fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'stati
             "use laravel::Application;\n\
              use laravel::foundation::ApplicationBuilder;\n\n\
              use crate::{routes, web};\n\n\
+             laravel::db::migrations!(pub fn migrations = \"database/migrations\");\n\n\
              pub fn configure() -> ApplicationBuilder {\n\
+             \x20   // `DATABASE_URL = \"wasi-sqlite://default\"` is the SQLite database of `laravel-wasi-host` and Spin.\n\
+             \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
+             \x20   let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\n\
              \x20   laravel_wasi_topcoat::install_once(web::router);\n\n\
-             \x20   Application::configure().with_routing(|routing, _| {\n\
-             \x20       routing\n\
-             \x20           .health(\"/up\")\n\
-             \x20           .api(routes::api::routes)\n\
-             \x20           .web(laravel_wasi_topcoat::routes);\n\
-             \x20   })\n\
+             \x20   Application::configure()\n\
+             \x20       .with_migrations(migrations())\n\
+             \x20       .with_routing(|routing, _| {\n\
+             \x20           routing\n\
+             \x20               .health(\"/up\")\n\
+             \x20               .api(routes::api::routes)\n\
+             \x20               .web(laravel_wasi_topcoat::routes);\n\
+             \x20       })\n\
              }\n"
             .to_owned(),
         ),
@@ -581,6 +638,7 @@ fn inertia_files(
 ) -> Vec<(&'static str, String)> {
     let framework = crates.framework("", "");
     let framework_by_target = crates.framework_by_target();
+    let patch = crates.patch("");
     let (entry_rel, package_json, entry_src, welcome_rel, welcome_src) = match frontend {
         Frontend::InertiaVue => (
             "resources/js/app.ts",
@@ -782,7 +840,8 @@ fn inertia_files(
                  serde = {{ version = \"1\", features = [\"derive\"] }}\n\
                  serde_json = \"1\"\n\n\
                  {framework_by_target}\n\
-                 [workspace]\n"
+                 [workspace]\n\
+                 {patch}"
             ),
         ),
         ("package.json", package_json),
@@ -797,13 +856,15 @@ fn inertia_files(
                  [build]\n\
                  default_target = \"wasi\"\n\
                  profile = \"release\"\n\
-                 watch = [\"src\", \"resources\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
+                 watch = [\"src\", \"database\", \"resources\", \"Cargo.toml\", \"laravel.toml\"]\n\n\
+                 {MANIFEST_DATABASE}\n\
                  [variables]\n\
                  APP_NAME = \"{bin_name}\"\n\
                  # Safe when unset, as on a deployment; `.env` sets them for development.\n\
                  APP_ENV = {{ env = \"APP_ENV\", default = \"production\" }}\n\
                  APP_DEBUG = {{ env = \"APP_DEBUG\", default = \"false\" }}\n\
-                 APP_KEY = {{ env = \"APP_KEY\", secret = true }}\n\n\
+                 APP_KEY = {{ env = \"APP_KEY\", secret = true }}\n\
+                 {MANIFEST_DATABASE_VARIABLES}\n\
                  [limits]\n\
                  max_memory_mb = 256\n\
                  request_timeout_ms = 30000\n"
@@ -840,8 +901,13 @@ fn inertia_files(
              use laravel::foundation::ApplicationBuilder;\n\n\
              use crate::http::middleware::handle_inertia_requests::HandleInertiaRequests;\n\
              use crate::routes;\n\n\
+             laravel::db::migrations!(pub fn migrations = \"database/migrations\");\n\n\
              pub fn configure() -> ApplicationBuilder {\n\
+             \x20   // `DATABASE_URL = \"wasi-sqlite://default\"` is the SQLite database of `laravel-wasi-host` and Spin.\n\
+             \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
+             \x20   let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\n\
              \x20   Application::configure()\n\
+             \x20       .with_migrations(migrations())\n\
              \x20       .with_views(|views, _| {\n\
              \x20           views\n\
              \x20               .embed(laravel::embed!(\"resources/views\"))\n\

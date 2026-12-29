@@ -854,9 +854,6 @@ pub fn render_wrangler_toml(
             } else {
                 binding_ident(name)
             };
-            let db_id = cf
-                .and_then(|c| c.d1_database_id.as_deref())
-                .unwrap_or("00000000-0000-0000-0000-000000000000");
             let _ = writeln!(out, "\n[[d1_databases]]");
             let _ = writeln!(out, "binding = {}", toml_string(&binding));
             let _ = writeln!(
@@ -864,7 +861,10 @@ pub fn render_wrangler_toml(
                 "database_name = {}",
                 toml_string(&format!("{}-{name}", manifest.app.name))
             );
-            let _ = writeln!(out, "database_id = {}", toml_string(db_id));
+            // Without one, `wrangler deploy` finds the database by its name, or creates it.
+            if let Some(id) = cf.and_then(|c| c.d1_database_id.as_deref()) {
+                let _ = writeln!(out, "database_id = {}", toml_string(id));
+            }
             let _ = writeln!(out, "migrations_dir = \"migrations\"");
         }
     }
@@ -1359,6 +1359,8 @@ pub fn render_wasmer_toml(manifest: &Manifest, wasm_path: &str, has_wasmer_subdi
                 emitted_session = true;
                 "cookie"
             }
+            // Each request's database is new, without the cache's tables.
+            ("CACHE_STORE", "database") => "memory",
             ("DATABASE_URL", other) => {
                 emitted_db = true;
                 other
@@ -1809,6 +1811,7 @@ APP_ENV = { env = "APP_ENV", default = "production" }
 APP_KEY = { env = "APP_KEY", secret = true }
 DATABASE_URL = { env = "DATABASE_URL", default = "wasi-sqlite://default" }
 SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
+CACHE_STORE = { env = "CACHE_STORE", default = "database" }
 "#,
         )
         .unwrap();
@@ -1832,6 +1835,7 @@ SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
         assert!(wasmer_toml.contains("REQUEST_METHOD=GET"));
         assert!(wasmer_toml.contains("wasm32-wasip1"));
         assert!(wasmer_toml.contains("SESSION_DRIVER=cookie"));
+        assert!(wasmer_toml.contains("CACHE_STORE=memory"));
         assert!(wasmer_toml.contains("DATABASE_URL=wasi-sqlite::memory:"));
         assert!(!wasmer_toml.contains("\"APP_KEY="));
 

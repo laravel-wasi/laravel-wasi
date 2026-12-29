@@ -95,6 +95,7 @@ cargo run -p laravel-wasi-cli -- new my-vue-app --frontend=inertia-vue    # Iner
 cargo run -p laravel-wasi-cli -- new my-svelte-app --frontend=inertia-svelte # Inertia + Svelte
 cargo run -p laravel-wasi-cli -- new my-topcoat-app --frontend=topcoat    # Topcoat Rust SSR (zero Node SSR)
 cd my-app
+laravel-wasi build && laravel-wasi migrate   # creates the tables, in a SQLite file
 laravel-wasi serve
 ```
 
