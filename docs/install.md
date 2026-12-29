@@ -51,6 +51,12 @@ cd my-app
 
 The project takes the framework and `laravel-wasi`'s other crates from this repository's default branch. Its `Cargo.lock` files keep the commit of the first build until you run `cargo update`, in the project and in its `workers/` directory. To build on a local checkout instead, pass its `framework/` directory as `--framework-path`.
 
+Build it and create the tables of its database, a SQLite file in `.laravel/`:
+
+```sh
+laravel-wasi build && laravel-wasi migrate
+```
+
 Start the development server with automatic watch/rebuild:
 
 ```sh
@@ -82,7 +88,7 @@ laravel-wasi-host console --manifest laravel.toml -- migrate --force
 laravel-wasi-host console --manifest laravel.toml -- route:list
 ```
 
-For Cloudflare Workers (D1), apply SQL migrations with Wrangler. A new application has no database until you uncomment `[[d1_databases]]` in `workers/wrangler.toml` and add `DATABASE_URL = "d1://DB"` to its `[vars]`; the SQL files go in `workers/migrations/`.
+For Cloudflare Workers (D1), apply SQL migrations with Wrangler. They are the SQL files in `workers/migrations/`, where a new application has the cache's tables: `make:migration` writes Rust migrations only, so add the SQL for your own. `--local` is the database of `wrangler dev`. For the deployed one, pass `--remote` after the first `wrangler deploy`, which creates the database. A Worker from `laravel-wasi package workers` needs the ID of its database first: set `d1_database_id` in `laravel.toml`, under `[deploy.cloudflare]`.
 
 ```sh
 (cd workers && npx wrangler d1 migrations apply DB --local)

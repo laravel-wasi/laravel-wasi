@@ -264,6 +264,14 @@ fn new_projects_have_a_worker() {
     );
     assert!(read("workers/src/lib.rs").contains("app::app::configure()"));
 
+    // Login limits are counted in the cache, which every instance has to share.
+    let app = Manifest::from_toml_str(&read("laravel.toml")).unwrap();
+    assert!(app.database.contains_key("default"));
+    assert!(
+        read("database/migrations/0001_01_01_000001_create_cache_table.rs").contains("cache::")
+    );
+    assert!(read("src/app.rs").contains(".with_migrations(migrations())"));
+
     let wrangler = read("workers/wrangler.toml");
     let config: toml::Table = wrangler.parse().unwrap();
     assert_eq!(
@@ -277,16 +285,37 @@ fn new_projects_have_a_worker() {
 
     // Its package has the scripts and styles of its pages too, from the same directory.
     let manifest = project.join("laravel.toml").display().to_string();
-    package::run(&["workers".into(), "--manifest".into(), manifest]).unwrap();
+    package::run(&["workers".into(), "--manifest".into(), manifest.clone()]).unwrap();
+    // The host creates the SQLite file when it starts, on a file system that is read-only but for these.
+    package::run(&["ec2".into(), "--manifest".into(), manifest]).unwrap();
+    assert!(
+        read("dist/ec2/Demo_App.service")
+            .contains("\nReadWritePaths=\"/srv/Demo_App/storage\" \"/srv/Demo_App/.laravel\"\n")
+    );
     let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
     assert_eq!(packaged["name"], config["name"]);
     for watched in config["build"]["watch_dir"].as_array().unwrap() {
         let directory = project.join("workers").join(watched.as_str().unwrap());
-        // `make:migration` creates this one, and Wrangler watches it from then on.
-        let later = directory.ends_with("../database");
-        assert!(later || directory.is_dir(), "{}", directory.display());
+        assert!(directory.is_dir(), "{}", directory.display());
     }
+    // Without an ID, `wrangler deploy` finds the database by its name, or creates it.
+    let database = config["d1_databases"][0].as_table().unwrap();
+    assert_eq!(database["database_name"].as_str(), Some("demo-app-default"));
+    assert!(!database.contains_key("database_id"));
     for (dir, config) in [("workers", config), ("dist/workers", packaged)] {
+        assert_eq!(config["vars"]["CACHE_STORE"].as_str(), Some("database"));
+        assert_eq!(config["vars"]["DATABASE_URL"].as_str(), Some("d1://DB"));
+        let database = &config["d1_databases"][0];
+        assert_eq!(database["binding"].as_str(), Some("DB"));
+        let tables = read(&format!("{dir}/migrations/0001_create_cache_table.sql"));
+        // The starter's are the ones its login limit is checked with.
+        let starter = include_str!("../../starter/workers/migrations/0001_initial.sql");
+        for statement in tables
+            .split_inclusive(";\n")
+            .map(|s| &s[s.find("CREATE").unwrap()..])
+        {
+            assert!(starter.contains(statement), "{statement}");
+        }
         let assets = config["assets"]["directory"].as_str().unwrap();
         assert_eq!(
             fs::canonicalize(project.join(dir).join(assets)).unwrap(),

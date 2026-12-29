@@ -213,33 +213,49 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
     let manifest = Manifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
 
-    if opts.target == PackageTarget::Lambda {
-        let mut sqlite_dbs: Vec<&str> = manifest
-            .database
-            .iter()
-            .filter(|(_, spec)| spec.driver == DatabaseDriver::Sqlite)
-            .map(|(name, _)| name.as_str())
-            .collect();
-        sqlite_dbs.sort_unstable();
-        if !sqlite_dbs.is_empty() {
-            if !opts.allow_ephemeral_sqlite {
-                return Err(format!(
-                    "refusing to package `{}` for AWS Lambda with SQLite database connection(s) [{}]: \
+    let mut sqlite_dbs: Vec<&str> = manifest
+        .database
+        .iter()
+        .filter(|(_, spec)| spec.driver == DatabaseDriver::Sqlite)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    sqlite_dbs.sort_unstable();
+    if let Some(warning) = lost_database(&manifest) {
+        eprintln!("warning: {warning}");
+    }
+    // These may keep the file, on a volume or a machine of their own, so they aren't refused.
+    if !sqlite_dbs.is_empty()
+        && matches!(
+            opts.target,
+            PackageTarget::Oci | PackageTarget::Gcp | PackageTarget::Azure
+        )
+    {
+        eprintln!(
+            "warning: `{}` keeps SQLite database connection(s) [{}] in a file beside `laravel.toml`. \
+             Unless that is on a writable volume, each instance starts with an empty database of its own, without its tables, \
+             and logins fail. Where it can't be written, as in an Azure Functions package, the host doesn't start. Configure a database that every instance reaches, such as PostgreSQL: docs/targets.md in the laravel-wasi repository has the steps.",
+            manifest.app.name,
+            sqlite_dbs.join(", ")
+        );
+    }
+    if opts.target == PackageTarget::Lambda && !sqlite_dbs.is_empty() {
+        if !opts.allow_ephemeral_sqlite {
+            return Err(format!(
+                "refusing to package `{}` for AWS Lambda with SQLite database connection(s) [{}]: \
                      AWS Lambda mounts `/app` read-only and `/tmp` is private and ephemeral per execution environment, \
                      so migrations and writes will not survive instance replacement. \
                      Configure a durable database (e.g. `driver = \"postgres\"` with RDS/Aurora/Neon) \
                      or re-run with `--allow-ephemeral-sqlite` for development/testing.",
-                    manifest.app.name,
-                    sqlite_dbs.join(", ")
-                ));
-            }
-            eprintln!(
-                "warning: packaging `{}` for AWS Lambda with ephemeral SQLite connection(s) [{}] under `/tmp/.laravel`; \
-                 migrations and writes will not survive Lambda execution-environment replacement.",
                 manifest.app.name,
                 sqlite_dbs.join(", ")
-            );
+            ));
         }
+        eprintln!(
+            "warning: packaging `{}` for AWS Lambda with ephemeral SQLite connection(s) [{}] under `/tmp/.laravel`; \
+                 migrations and writes will not survive Lambda execution-environment replacement.",
+            manifest.app.name,
+            sqlite_dbs.join(", ")
+        );
     }
 
     // The packaged `wrangler.toml` runs `worker-build`, even in a project with a `build.command`.
@@ -302,7 +318,24 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 &content,
                 opts.force,
             )?);
+            let (plain, _) = split_variables(&manifest);
+            if !has_workers_d1(&manifest)
+                && plain.contains(&("CACHE_STORE".to_owned(), "database".to_owned()))
+            {
+                eprintln!(
+                    "warning: `CACHE_STORE` is `database`, but `laravel.toml` has no SQLite or D1 database, the only ones a Worker can use. \
+                     Logins fail without it."
+                );
+            }
             if has_workers_d1(&manifest) {
+                let cloudflare = manifest.deploy.cloudflare.as_ref();
+                if cloudflare.is_none_or(|cloudflare| cloudflare.d1_database_id.is_none()) {
+                    eprintln!(
+                        "warning: `wrangler deploy` will refuse this package until it has the ID of a D1 database. \
+                         `wrangler d1 list` shows yours, and `wrangler d1 create` makes one. \
+                         Set it as `d1_database_id` in `laravel.toml`, under `[deploy.cloudflare]`."
+                    );
+                }
                 let mig_out = out_dir.join("migrations");
                 fs::create_dir_all(&mig_out)
                     .map_err(|e| format!("failed to create `{}`: {e}", mig_out.display()))?;
@@ -321,6 +354,16 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                         .filter(|p| p.extension().is_some_and(|ext| ext == "sql"))
                         .collect();
                     entries.sort();
+                    if copied > 0 {
+                        if !entries.is_empty() {
+                            eprintln!(
+                                "warning: the SQL files in `{}` are not in the package, as `{}` has some. Move them there.",
+                                src_mig.display(),
+                                workers_root.join("migrations").display()
+                            );
+                        }
+                        break;
+                    }
                     for sql in entries {
                         if let Some(name) = sql.file_name() {
                             let body = fs::read_to_string(&sql)
@@ -328,9 +371,6 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                             written.push(write_file(&mig_out.join(name), &body, opts.force)?);
                             copied += 1;
                         }
-                    }
-                    if copied > 0 {
-                        break;
                     }
                 }
                 if copied == 0 {
@@ -520,8 +560,13 @@ fn canonical_or_abs(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
+    normalized(&abs)
+}
+
+/// An absolute path without its `.` and `..`, whether or not it exists here.
+fn normalized(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
-    for comp in abs.components() {
+    for comp in path.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
@@ -668,6 +713,25 @@ fn binding_ident(name: &str) -> String {
     } else {
         out
     }
+}
+
+/// What's wrong with a `DATABASE_URL` that still names a SQLite database the manifest no longer has.
+fn lost_database(manifest: &Manifest) -> Option<String> {
+    let (plain, _) = split_variables(manifest);
+    let (_, url) = plain.iter().find(|(key, _)| key == "DATABASE_URL")?;
+    let name = url
+        .strip_prefix("wasi-sqlite://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let known = manifest.database.get(name).is_some_and(|database| {
+        matches!(database.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite)
+    });
+    (!known).then(|| {
+        format!(
+            "`DATABASE_URL` is `{url}` unless it's set, but `laravel.toml` has no SQLite database `{name}`, so every query fails. \
+             Take that default out of `[variables]`, and set the URL where the application runs."
+        )
+    })
 }
 
 fn has_workers_d1(manifest: &Manifest) -> bool {
@@ -1010,6 +1074,30 @@ pub fn render_systemd_unit(manifest: &Manifest, component_override: Option<&str>
         ),
     };
 
+    // The host creates a SQLite file when it starts, and its journal beside it.
+    let home = Path::new("/srv").join(app);
+    let mut writable = vec![home.join("storage")];
+    for database in manifest.database.values() {
+        if database.driver != DatabaseDriver::Sqlite {
+            continue;
+        }
+        let mut directory = match &database.path {
+            Some(path) => normalized(&home.join(path)),
+            None => home.join(".laravel/default"),
+        };
+        directory.pop();
+        // Each has to exist before the service starts, but the host creates what is below it.
+        if !writable.iter().any(|above| directory.starts_with(above)) {
+            writable.push(directory);
+        }
+    }
+    // Unlike a command, a path takes its `$` as it is.
+    let writable: Vec<String> = writable
+        .iter()
+        .map(|directory| systemd_quote(&directory.display().to_string()).replace("$$", "$"))
+        .collect();
+    let writable = writable.join(" ");
+
     format!(
         "\
 [Unit]
@@ -1029,7 +1117,8 @@ RestartSec=2
 MemoryMax={mem_max_mb}M
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/srv/{app}/storage
+# Create these before the first start, owned by `laravel`.
+ReadWritePaths={writable}
 PrivateTmp=true
 
 [Install]
@@ -1359,6 +1448,8 @@ pub fn render_wasmer_toml(manifest: &Manifest, wasm_path: &str, has_wasmer_subdi
                 emitted_session = true;
                 "cookie"
             }
+            // Each request's database is new, without the cache's tables.
+            ("CACHE_STORE", "database") => "memory",
             ("DATABASE_URL", other) => {
                 emitted_db = true;
                 other
@@ -1603,6 +1694,19 @@ route_prefix = "api"
     }
 
     #[test]
+    fn a_url_of_a_database_that_was_replaced_is_reported() {
+        let source = |driver: &str| {
+            let source = format!(
+                "[app]\nname = \"shop\"\n[database.default]\n{driver}\n[variables]\nDATABASE_URL = {{ env = \"DATABASE_URL\", default = \"wasi-sqlite://default\" }}\n"
+            );
+            Manifest::from_toml_str(&source).unwrap()
+        };
+        assert!(lost_database(&source("driver = \"sqlite\"")).is_none());
+        let postgres = source("driver = \"postgres\"\nurl_env = \"DATABASE_URL\"");
+        assert!(lost_database(&postgres).is_some());
+    }
+
+    #[test]
     fn workers_packager_renders_d1_kv_r2_queues_and_crons() {
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
         let wrangler = render_wrangler_toml(
@@ -1649,6 +1753,19 @@ route_prefix = "api"
             "ExecStart=/usr/local/bin/laravel-wasi-host --manifest /srv/demo-app/laravel.toml --listen 0.0.0.0:9000\n"
         ));
         assert!(manifest_unit.contains("MemoryMax=512M"));
+
+        let source = "[app]\nname = \"shop\"\n[database.default]\ndriver = \"sqlite\"\npath = \"../shared 100%/shop.sqlite\"\n";
+        let elsewhere = render_systemd_unit(&Manifest::from_toml_str(source).unwrap(), None);
+        assert!(
+            elsewhere.contains("\nReadWritePaths=\"/srv/shop/storage\" \"/srv/shared 100%%\"\n"),
+            "{elsewhere}"
+        );
+        let below = source.replace("../shared 100%", "storage/db");
+        let below = render_systemd_unit(&Manifest::from_toml_str(&below).unwrap(), None);
+        assert!(
+            below.contains("\nReadWritePaths=\"/srv/shop/storage\"\n"),
+            "{below}"
+        );
 
         let override_unit = render_systemd_unit(&manifest, Some("build/prod release%1$v.wasm"));
         assert!(override_unit.contains(
@@ -1809,6 +1926,7 @@ APP_ENV = { env = "APP_ENV", default = "production" }
 APP_KEY = { env = "APP_KEY", secret = true }
 DATABASE_URL = { env = "DATABASE_URL", default = "wasi-sqlite://default" }
 SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
+CACHE_STORE = { env = "CACHE_STORE", default = "database" }
 "#,
         )
         .unwrap();
@@ -1832,6 +1950,7 @@ SESSION_DRIVER = { env = "SESSION_DRIVER", default = "database" }
         assert!(wasmer_toml.contains("REQUEST_METHOD=GET"));
         assert!(wasmer_toml.contains("wasm32-wasip1"));
         assert!(wasmer_toml.contains("SESSION_DRIVER=cookie"));
+        assert!(wasmer_toml.contains("CACHE_STORE=memory"));
         assert!(wasmer_toml.contains("DATABASE_URL=wasi-sqlite::memory:"));
         assert!(!wasmer_toml.contains("\"APP_KEY="));
 

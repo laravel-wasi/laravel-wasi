@@ -38,6 +38,12 @@ with 429. That needs two things from a deployment:
 - **The client's address.** Without it every client counts as `0.0.0.0`, so anyone can use up the attempts for
   someone else's login.
 
+An application from `laravel-wasi new` comes with both on `laravel-wasi-host`, Workers, and Spin with `laravel-wasi package spin`:
+a SQLite database (D1 on Workers), `CACHE_STORE=database` and the cache's tables. Create the tables before anyone
+logs in: on `laravel-wasi-host` with `laravel-wasi migrate`, on Spin, which has a database of its own, with
+`laravel-wasi migrate --force --url <address>` and the deployment's `APP_KEY` while it runs, and on D1 with
+`wrangler d1 migrations apply DB --remote`, after the first `wrangler deploy`. An application made by `v0.7.0` or earlier needs the settings below.
+
 | Host | Where to set `CACHE_STORE=database` | The client's address |
 |---|---|---|
 | `laravel-wasi-host` | `[variables]` in `laravel.toml`. Without a manifest: `--env`, with PostgreSQL and `--network` | Passed on |
@@ -45,7 +51,7 @@ with 429. That needs two things from a deployment:
 | Spin, with `laravel-wasi package spin` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
 | Workers, with `workers/wrangler.toml` | `[vars]` | Passed on |
 | Workers, with `laravel-wasi package workers` | `[variables]` in `laravel.toml`, as a value or a `default` | Passed on |
-| `wasmtime serve` | `--env`, with PostgreSQL, `-Scli`, `-Sinherit-network` and `-Sallow-ip-name-lookup` | Not passed on: limit logins in front of it |
+| `wasmtime serve`, [without the host's SQLite](targets.md#wasmtime-serve) | `--env`, with PostgreSQL, `-Scli`, `-Sinherit-network` and `-Sallow-ip-name-lookup` | Not passed on: limit logins in front of it |
 | `laravel-wasi-server` | Not possible: it has no database access | Not passed on: limit logins in front of it |
 | Wasmer | Not possible as packaged: each request starts with an empty database | Limit logins in front of it |
 
