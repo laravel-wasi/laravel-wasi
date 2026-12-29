@@ -3083,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-conformance"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bytes",
  "http",
@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-host-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-host-providers"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-manifest"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "schemars",
  "serde",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-p3"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-platform"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes 0.9.4",
  "base64 0.22.1",
@@ -3262,7 +3262,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-topcoat"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "http",
@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-wcgi"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-wit-check"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "indexmap",
  "wit-parser 0.230.0",
