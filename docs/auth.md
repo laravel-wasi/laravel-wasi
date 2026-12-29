@@ -84,8 +84,10 @@ Workers. Skip what yours has already. Before you start:
 - **On `wasmtime serve`, Lambda, Cloud Run, Azure Functions or in containers?** Use a database that all instances reach, not
   SQLite: a container starts with an empty file unless `.laravel/` is on a volume. If the application has none, add
   `[database.default]` and `DATABASE_URL` as for [PostgreSQL](targets.md#moving-a-new-application-to-postgresql). Then do
-  step 3, add the `migrations!` and `with_migrations` lines of step 4, run `laravel-wasi migrate --force` with the
-  deployment's `DATABASE_URL`, and set `CACHE_STORE=database` last.
+  step 3, add the `migrations!` and `with_migrations` lines of step 4, run `laravel-wasi build && laravel-wasi migrate --force`
+  with the deployment's `DATABASE_URL`, and set `CACHE_STORE=database` last. Behind a proxy, the application has to
+  [trust it](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/middleware.md#trusting-proxies) as well, or all clients
+  share one limit. `wasmtime serve` doesn't pass the address on, so there, limit logins in front of it instead.
 - **On `laravel-wasi-server` or Wasmer?** They can't keep the count, as the table above says. Limit logins in front of them.
 
 1. In `Cargo.toml`, add what connects the application to the host's SQLite:
@@ -137,17 +139,24 @@ Workers. Skip what yours has already. Before you start:
    }
    ```
 
-5. Run `laravel-wasi build && laravel-wasi migrate`. In production, run `laravel-wasi migrate --force` before the new version
-   serves logins: they fail until the tables exist.
+5. Run `laravel-wasi build && laravel-wasi migrate`, which creates the tables of the database on your machine.
 
-**On EC2**, the `systemd` unit of `v0.7.0` doesn't let the host write the database, so the host wouldn't start. Before you
-restart it, run `laravel-wasi package ec2 --force`, install the new unit, create the directories that it lists in
-`ReadWritePaths` for the unit's user, and run `systemctl daemon-reload`.
+A deployment needs the same change, and its own tables: logins fail until those exist. If `laravel-wasi package` made its files,
+make them again with `--force`, since the old ones don't have the database.
 
-**On Spin**, which has a database of its own, create the tables with `laravel-wasi migrate --force --url <address>` and the
-deployment's `APP_KEY` while it runs. Logins fail until then. With your own `spin.toml`, which Spin reads instead of `laravel.toml`, add `sqlite_databases = ["default"]` to the
-component, and `DATABASE_URL = "wasi-sqlite://default"`, `CACHE_STORE = "database"` and
-`LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` to its `environment`, as in `starter/spin.toml`.
+**On EC2**, the unit of `v0.7.0` doesn't let the host write the database, so the host wouldn't start with it:
+
+1. Run `laravel-wasi package ec2 --force`, install the new unit, and run `systemctl daemon-reload`.
+2. Create the directories that it lists in `ReadWritePaths`, owned by the unit's user, and copy the new build and `laravel.toml`
+   to the unit's `WorkingDirectory`.
+3. As that user, with the variables of the unit's `EnvironmentFile`, run `laravel-wasi migrate --force` beside `laravel.toml`. Run
+   as another user, it makes a file that the host can't write.
+4. Restart the unit.
+
+**On Spin**, deploy the new build and `spin.toml`, then run `laravel-wasi migrate --force --url <address>` with the deployment's
+`APP_KEY`. Your own `spin.toml` needs `sqlite_databases = ["default"]` in the component, and
+`DATABASE_URL = "wasi-sqlite://default"`, `CACHE_STORE = "database"` and `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` in its
+`environment`, as in `starter/spin.toml`.
 
 **On Workers**, create the tables before you deploy, or logins fail in between:
 
@@ -158,8 +167,9 @@ component, and `DATABASE_URL = "wasi-sqlite://default"`, `CACHE_STORE = "databas
 3. With your own `workers/wrangler.toml`, set `DATABASE_URL = "d1://DB"` and `CACHE_STORE = "database"` in `[vars]`, and add a
    `[[d1_databases]]` with `binding = "DB"`, the `database_name`, the `database_id` and `migrations_dir = "migrations"`.
    With `laravel-wasi package workers`, do step 2 of the list above, and set `d1_database_id` in `laravel.toml` under
-   `[deploy.cloudflare]`.
-4. Run `wrangler d1 migrations apply DB --remote` beside that `wrangler.toml`, then `wrangler deploy`.
+   `[deploy.cloudflare]`. Then run `laravel-wasi package workers --force`.
+4. Run `wrangler d1 migrations apply DB --remote`, then `wrangler deploy`: in `workers/` with your own `wrangler.toml`, or in the
+   application's directory with `--config dist/workers/wrangler.toml` on both for a packaged Worker.
 
 ## What bcrypt costs
 
