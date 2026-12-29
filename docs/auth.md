@@ -81,14 +81,15 @@ Workers. Skip what yours has already. Before you start:
   framework's [upgrade guide](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/upgrade.md#v0-7-0) for `v0.6.0`
   and `v0.7.0`, replace the `laravel` dependencies as in step 3 of
   [Adding the Worker](structure.md#adding-the-worker-to-an-existing-application), and run `cargo update`.
-- **On `wasmtime serve`, Lambda, Cloud Run, Azure Functions or in containers?** Use a database that all instances reach, not
+- **On Lambda, Cloud Run, Azure Functions or in containers?** Use a database that all instances reach, not
   SQLite: a container starts with an empty file unless `.laravel/` is on a volume. If the application has none, add
   `[database.default]` and `DATABASE_URL` as for [PostgreSQL](targets.md#moving-a-new-application-to-postgresql). Then do
   step 3, add the `migrations!` and `with_migrations` lines of step 4, run `laravel-wasi build && laravel-wasi migrate --force`
   with the deployment's `DATABASE_URL`, and set `CACHE_STORE=database` last. Behind a proxy, the application has to
   [trust it](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/middleware.md#trusting-proxies) as well, or all clients
-  share one limit. `wasmtime serve` doesn't pass the address on, so there, limit logins in front of it instead.
-- **On `laravel-wasi-server` or Wasmer?** They can't keep the count, as the table above says. Limit logins in front of them.
+  share one limit.
+- **On `wasmtime serve`, `laravel-wasi-server` or Wasmer?** Limit logins in front of them instead of these steps: they don't pass
+  the client's address on, or can't keep the count, as the table above says.
 
 1. In `Cargo.toml`, add what connects the application to the host's SQLite:
 
