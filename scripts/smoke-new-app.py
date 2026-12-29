@@ -274,9 +274,13 @@ def serve_workers(cli: Path, app: Path, check: Callable[[int], None], migrate: b
     config = (workers / "wrangler.toml").read_text(encoding="utf-8")
     config, removed = re.subn(r"^\[build\]\n.*?^(?=\[)", "", config, flags=re.DOTALL | re.MULTILINE)
     assert removed == 1, config
+    # A packaged Worker binds a database by its name in `laravel.toml`, which can be another.
+    for binding in ('"d1://DB"', 'binding = "DB"'):
+        assert config.count(binding) == 1, config
+        config = config.replace(binding, binding.replace("DB", "SHOP"))
     (workers / "smoke.toml").write_text(config, encoding="utf-8")
     if migrate:
-        run([*WRANGLER, "d1", "migrations", "apply", "DB", "--local", "--config", "smoke.toml"], cwd=workers)
+        run([*WRANGLER, "d1", "migrations", "apply", "SHOP", "--local", "--config", "smoke.toml"], cwd=workers)
     port = free_port()
     cmd = [*WRANGLER, "dev", "--local", "--config", "smoke.toml", "--env-file", "../.env"]
     check_served([*cmd, "--ip", "127.0.0.1", "--port", str(port)], workers, port, check)

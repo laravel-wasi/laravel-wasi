@@ -531,7 +531,9 @@ fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'stati
              \x20   // `wasi-sqlite://<name>` is a SQLite database of `laravel-wasi-host` and Spin.\n\
              \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
              \x20   if let Ok(url) = std::env::var(\"DATABASE_URL\")\n\
-             \x20       && let Some(name) = url.strip_prefix(\"wasi-sqlite://\")\n\
+             \x20       && let Some(name) = url\n\
+             \x20           .strip_prefix(\"wasi-sqlite://\")\n\
+             \x20           .and_then(|name| name.split(['/', '?', '#']).next())\n\
              \x20       && let Err(error) = laravel_platform::sql_transport::register_spin_sqlite(name)\n\
              \x20   {\n\
              \x20       eprintln!(\"couldn't open the SQLite database `{name}`: {error}\");\n\
@@ -922,7 +924,9 @@ fn inertia_files(
              \x20   // `wasi-sqlite://<name>` is a SQLite database of `laravel-wasi-host` and Spin.\n\
              \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
              \x20   if let Ok(url) = std::env::var(\"DATABASE_URL\")\n\
-             \x20       && let Some(name) = url.strip_prefix(\"wasi-sqlite://\")\n\
+             \x20       && let Some(name) = url\n\
+             \x20           .strip_prefix(\"wasi-sqlite://\")\n\
+             \x20           .and_then(|name| name.split(['/', '?', '#']).next())\n\
              \x20       && let Err(error) = laravel_platform::sql_transport::register_spin_sqlite(name)\n\
              \x20   {\n\
              \x20       eprintln!(\"couldn't open the SQLite database `{name}`: {error}\");\n\
