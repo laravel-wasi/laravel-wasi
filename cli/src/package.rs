@@ -233,7 +233,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         eprintln!(
             "warning: `{}` keeps SQLite database connection(s) [{}] in a file beside `laravel.toml`. \
              Unless that is on a writable volume, each instance starts with an empty database of its own, without its tables, \
-             and logins fail. Where it can't be written, as in an Azure Functions package, the host doesn't start. Configure a database that every instance reaches, such as PostgreSQL, and change `DATABASE_URL` with it.",
+             and logins fail. Where it can't be written, as in an Azure Functions package, the host doesn't start. Configure a database that every instance reaches, such as PostgreSQL: docs/targets.md in the laravel-wasi repository has the steps.",
             manifest.app.name,
             sqlite_dbs.join(", ")
         );
