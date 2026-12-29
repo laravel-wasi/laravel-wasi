@@ -342,6 +342,16 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                         .filter(|p| p.extension().is_some_and(|ext| ext == "sql"))
                         .collect();
                     entries.sort();
+                    if copied > 0 {
+                        if !entries.is_empty() {
+                            eprintln!(
+                                "warning: the SQL files in `{}` are not in the package, as `{}` has some. Move them there.",
+                                src_mig.display(),
+                                workers_root.join("migrations").display()
+                            );
+                        }
+                        break;
+                    }
                     for sql in entries {
                         if let Some(name) = sql.file_name() {
                             let body = fs::read_to_string(&sql)
@@ -349,9 +359,6 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                             written.push(write_file(&mig_out.join(name), &body, opts.force)?);
                             copied += 1;
                         }
-                    }
-                    if copied > 0 {
-                        break;
                     }
                 }
                 if copied == 0 {
