@@ -413,7 +413,7 @@ fn workers_files(
                  # them, and with `--local` the ones that `wrangler dev` uses.\n\
                  [[d1_databases]]\n\
                  binding = \"DB\"\n\
-                 database_name = \"{bin_name}-default\"\n\
+                 database_name = \"{worker_name}-default\"\n\
                  migrations_dir = \"migrations\"\n"
             ),
         ),
@@ -519,7 +519,9 @@ fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'stati
              pub fn configure() -> ApplicationBuilder {\n\
              \x20   // `DATABASE_URL = \"wasi-sqlite://default\"` is the SQLite database of `laravel-wasi-host` and Spin.\n\
              \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
-             \x20   let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\n\
+             \x20   if std::env::var(\"DATABASE_URL\").is_ok_and(|url| url.starts_with(\"wasi-sqlite://\")) {\n\
+             \x20       let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\
+             \x20   }\n\n\
              \x20   laravel_wasi_topcoat::install_once(web::router);\n\n\
              \x20   Application::configure()\n\
              \x20       .with_migrations(migrations())\n\
@@ -905,7 +907,9 @@ fn inertia_files(
              pub fn configure() -> ApplicationBuilder {\n\
              \x20   // `DATABASE_URL = \"wasi-sqlite://default\"` is the SQLite database of `laravel-wasi-host` and Spin.\n\
              \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
-             \x20   let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\n\
+             \x20   if std::env::var(\"DATABASE_URL\").is_ok_and(|url| url.starts_with(\"wasi-sqlite://\")) {\n\
+             \x20       let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\
+             \x20   }\n\n\
              \x20   Application::configure()\n\
              \x20       .with_migrations(migrations())\n\
              \x20       .with_views(|views, _| {\n\

@@ -285,7 +285,13 @@ fn new_projects_have_a_worker() {
 
     // Its package has the scripts and styles of its pages too, from the same directory.
     let manifest = project.join("laravel.toml").display().to_string();
-    package::run(&["workers".into(), "--manifest".into(), manifest]).unwrap();
+    package::run(&["workers".into(), "--manifest".into(), manifest.clone()]).unwrap();
+    // The host creates the SQLite file when it starts, on a file system that is read-only but for these.
+    package::run(&["ec2".into(), "--manifest".into(), manifest]).unwrap();
+    assert!(
+        read("dist/ec2/Demo_App.service")
+            .contains("\nReadWritePaths=/srv/Demo_App/storage /srv/Demo_App/.laravel\n")
+    );
     let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
     assert_eq!(packaged["name"], config["name"]);
     for watched in config["build"]["watch_dir"].as_array().unwrap() {
@@ -299,7 +305,7 @@ fn new_projects_have_a_worker() {
         assert_eq!(database["binding"].as_str(), Some("DB"));
         assert_eq!(
             database["database_name"].as_str(),
-            Some("Demo_App-default"),
+            Some("demo-app-default"),
             "both deploy to one database"
         );
         assert!(

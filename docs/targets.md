@@ -54,7 +54,7 @@
 
 ### `wasmtime serve`
 
-- **No SQLite:** The starter and applications from `laravel-wasi new` use the SQLite database of `laravel-wasi-host` and Spin, which `wasmtime serve` doesn't have, so it refuses their component: "component imports instance `fermyon:spin/sqlite`". To serve one there, remove the `register_spin_sqlite` line from `src/app.rs`, and use PostgreSQL or `CACHE_STORE=memory`.
+- **No SQLite:** The starter and applications from `laravel-wasi new` use the SQLite database of `laravel-wasi-host` and Spin, which `wasmtime serve` doesn't have, so it refuses their component: "component imports instance `fermyon:spin/sqlite`". To serve one there, remove the `register_spin_sqlite` call from `src/app.rs`, and use PostgreSQL or `CACHE_STORE=memory`.
 
 ### Fermyon Spin
 
@@ -72,8 +72,9 @@
 
 ### Cloud packagers (OCI, EC2, AWS Lambda, Azure Functions, GCP Cloud Run)
 
+- **SQLite:** Applications from `laravel-wasi new` keep a SQLite file in `.laravel/`, beside `laravel.toml`. A container, Cloud Run instance or Azure Functions instance has its own, which is empty when it starts and gone when it stops, so logins fail there. Use a database that they all reach, such as PostgreSQL, or a writable volume for a single container. On EC2, create the directories that the `systemd` unit lists in `ReadWritePaths`. An application that stores nothing needs no database: remove `[database.default]`, `DATABASE_URL` and `CACHE_STORE` from `laravel.toml`.
 - **OCI / GCP Cloud Run:** Packages `laravel-wasi-host` with the compiled `.wasm` component and `laravel.toml`, binding `$PORT` on Cloud Run.
-- **AWS Lambda:** `laravel-wasi package lambda` emits a Lambda Web Adapter `Dockerfile` (`public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1`, `AWS_LWA_READINESS_CHECK_PATH=/up`) and AWS SAM `template.yaml` (smoke-tested in CI via `scripts/smoke-g3.sh`). Production deployments must configure a durable external database (e.g. Postgres via RDS/Aurora/Neon); packaging manifests that select SQLite is refused unless `--allow-ephemeral-sqlite` is passed explicitly for dev/testing (since Lambda `/tmp` is ephemeral per instance). Applications from `laravel-wasi new` select SQLite: change `[database.default]` in `laravel.toml`, or remove it with `DATABASE_URL` and `CACHE_STORE` if the application stores nothing. For sub-millisecond cold start with AOT `.cwasm`, use [`deploy/lambda/`](../deploy/lambda/Dockerfile) with `laravel-wasi-server`.
+- **AWS Lambda:** `laravel-wasi package lambda` emits a Lambda Web Adapter `Dockerfile` (`public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1`, `AWS_LWA_READINESS_CHECK_PATH=/up`) and AWS SAM `template.yaml` (smoke-tested in CI via `scripts/smoke-g3.sh`). Production deployments must configure a durable external database (e.g. Postgres via RDS/Aurora/Neon); packaging manifests that select SQLite is refused unless `--allow-ephemeral-sqlite` is passed explicitly for dev/testing (since Lambda `/tmp` is ephemeral per instance). For sub-millisecond cold start with AOT `.cwasm`, use [`deploy/lambda/`](../deploy/lambda/Dockerfile) with `laravel-wasi-server`.
 - **EC2:** Emits a `systemd` unit running `laravel-wasi-host` against the deployed `laravel.toml` (component upgrades require only updating `app.component` and restarting the unit unless `--component` was pinned).
 - **Azure Functions:** Emits a custom handler (`host.json` + `http/function.json`) launching `laravel-wasi-host` directly with `127.0.0.1:%FUNCTIONS_CUSTOMHANDLER_PORT%`.
 

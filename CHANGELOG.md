@@ -8,11 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- **Login limits in new applications**: `laravel-wasi new` sets up a database (SQLite, or D1 on Workers), `CACHE_STORE=database` and the cache's tables, so that the login limit holds between instances once the tables are migrated. Two targets need a change for it: `wasmtime serve` has no SQLite, and `package lambda` refuses it. See [Targets](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/targets.md).
+- **Login limits in new applications**: `laravel-wasi new` sets up a database (SQLite, or D1 on Workers), `CACHE_STORE=database` and the cache's tables, so that the login limit holds between instances once the tables are migrated. Containers, Cloud Run, Azure Functions, Lambda and `wasmtime serve` need another database than SQLite, or none: see [Targets](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/targets.md).
 - **`package workers`**: It leaves out the D1 `database_id` when `laravel.toml` has none, instead of writing one that doesn't exist. `wrangler deploy` then finds the database by its name, or creates it.
+
+- **`package oci`, `package gcp` and `package azure`** warn about a SQLite database, which each instance would have for itself.
 
 ### Fixed
 
+- **`package ec2`**: The `systemd` unit lets the host write its SQLite databases, without which it didn't start.
 - **`package wasmer`**: `CACHE_STORE=database` becomes `memory`, as each request starts with an empty database.
 
 ## [0.7.0] - 2026-12-28

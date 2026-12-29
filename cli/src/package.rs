@@ -213,33 +213,46 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
     let manifest = Manifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
 
-    if opts.target == PackageTarget::Lambda {
-        let mut sqlite_dbs: Vec<&str> = manifest
-            .database
-            .iter()
-            .filter(|(_, spec)| spec.driver == DatabaseDriver::Sqlite)
-            .map(|(name, _)| name.as_str())
-            .collect();
-        sqlite_dbs.sort_unstable();
-        if !sqlite_dbs.is_empty() {
-            if !opts.allow_ephemeral_sqlite {
-                return Err(format!(
-                    "refusing to package `{}` for AWS Lambda with SQLite database connection(s) [{}]: \
+    let mut sqlite_dbs: Vec<&str> = manifest
+        .database
+        .iter()
+        .filter(|(_, spec)| spec.driver == DatabaseDriver::Sqlite)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    sqlite_dbs.sort_unstable();
+    // These may keep the file, on a volume or a machine of their own, so they aren't refused.
+    if !sqlite_dbs.is_empty()
+        && matches!(
+            opts.target,
+            PackageTarget::Oci | PackageTarget::Gcp | PackageTarget::Azure
+        )
+    {
+        eprintln!(
+            "warning: `{}` keeps SQLite database connection(s) [{}] in a file beside `laravel.toml`. \
+             Unless that is on a writable volume, each instance starts with an empty database of its own, without its tables, \
+             and logins fail. Configure a database that every instance reaches, such as PostgreSQL.",
+            manifest.app.name,
+            sqlite_dbs.join(", ")
+        );
+    }
+    if opts.target == PackageTarget::Lambda && !sqlite_dbs.is_empty() {
+        if !opts.allow_ephemeral_sqlite {
+            return Err(format!(
+                "refusing to package `{}` for AWS Lambda with SQLite database connection(s) [{}]: \
                      AWS Lambda mounts `/app` read-only and `/tmp` is private and ephemeral per execution environment, \
                      so migrations and writes will not survive instance replacement. \
                      Configure a durable database (e.g. `driver = \"postgres\"` with RDS/Aurora/Neon) \
                      or re-run with `--allow-ephemeral-sqlite` for development/testing.",
-                    manifest.app.name,
-                    sqlite_dbs.join(", ")
-                ));
-            }
-            eprintln!(
-                "warning: packaging `{}` for AWS Lambda with ephemeral SQLite connection(s) [{}] under `/tmp/.laravel`; \
-                 migrations and writes will not survive Lambda execution-environment replacement.",
                 manifest.app.name,
                 sqlite_dbs.join(", ")
-            );
+            ));
         }
+        eprintln!(
+            "warning: packaging `{}` for AWS Lambda with ephemeral SQLite connection(s) [{}] under `/tmp/.laravel`; \
+                 migrations and writes will not survive Lambda execution-environment replacement.",
+            manifest.app.name,
+            sqlite_dbs.join(", ")
+        );
     }
 
     // The packaged `wrangler.toml` runs `worker-build`, even in a project with a `build.command`.
@@ -859,7 +872,7 @@ pub fn render_wrangler_toml(
             let _ = writeln!(
                 out,
                 "database_name = {}",
-                toml_string(&format!("{}-{name}", manifest.app.name))
+                toml_string(&format!("{}-{name}", worker_name(&manifest.app.name)))
             );
             // Without one, `wrangler deploy` finds the database by its name, or creates it.
             if let Some(id) = cf.and_then(|c| c.d1_database_id.as_deref()) {
@@ -1010,6 +1023,25 @@ pub fn render_systemd_unit(manifest: &Manifest, component_override: Option<&str>
         ),
     };
 
+    // The host creates a SQLite file when it starts, and its journal beside it.
+    let mut writable = vec![format!("/srv/{app}/storage")];
+    for database in manifest.database.values() {
+        if database.driver != DatabaseDriver::Sqlite {
+            continue;
+        }
+        let directory = match &database.path {
+            Some(path) => Path::new("/srv").join(app).join(path).parent().map_or_else(
+                || format!("/srv/{app}"),
+                |directory| directory.display().to_string(),
+            ),
+            None => format!("/srv/{app}/.laravel"),
+        };
+        if !writable.contains(&directory) {
+            writable.push(directory);
+        }
+    }
+    let writable = writable.join(" ");
+
     format!(
         "\
 [Unit]
@@ -1029,7 +1061,8 @@ RestartSec=2
 MemoryMax={mem_max_mb}M
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/srv/{app}/storage
+# Create these before the first start, owned by `laravel`.
+ReadWritePaths={writable}
 PrivateTmp=true
 
 [Install]

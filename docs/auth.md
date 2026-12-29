@@ -39,9 +39,10 @@ with 429. That needs two things from a deployment:
   someone else's login.
 
 An application from `laravel-wasi new` comes with both on `laravel-wasi-host`, Workers, and Spin with `laravel-wasi package spin`:
-a SQLite database (D1 on Workers), `CACHE_STORE=database` and the cache's tables. Create the tables with
-`laravel-wasi migrate`, or on D1 with `wrangler d1 migrations apply`, before anyone logs in. An application made by
-`v0.7.0` or earlier needs the settings below.
+a SQLite database (D1 on Workers), `CACHE_STORE=database` and the cache's tables. Create the tables before anyone
+logs in: on `laravel-wasi-host` with `laravel-wasi migrate`, on Spin, which has a database of its own, with
+`laravel-wasi migrate --force --url <address>` and the deployment's `APP_KEY` while it runs, and on D1 with
+`wrangler d1 migrations apply`. An application made by `v0.7.0` or earlier needs the settings below.
 
 | Host | Where to set `CACHE_STORE=database` | The client's address |
 |---|---|---|
