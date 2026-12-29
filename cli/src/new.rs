@@ -191,6 +191,14 @@ pub fn scaffold(opts: &NewOptions) -> Result<PathBuf, String> {
         "database/migrations/0001_01_01_000001_create_cache_table.rs",
         "laravel::cache::tables!();\n".to_owned(),
     ));
+    files.push((
+        "build.rs",
+        "fn main() {\n\
+         \x20   // Cargo doesn't see a migration that is added or removed by itself.\n\
+         \x20   println!(\"cargo::rerun-if-changed=database/migrations\");\n\
+         }\n"
+        .to_owned(),
+    ));
     files.extend(workers_files(&bin_name, &crates, compiled));
 
     for (rel, content) in files {
@@ -415,7 +423,8 @@ fn workers_files(
                  binding = \"DB\"\n\
                  database_name = \"{worker_name}-default\"\n\
                  migrations_dir = \"migrations\"\n\
-                 # Keeps the data of `wrangler dev` where it is once a `database_id` is added.\n\
+                 # Keeps the data of `wrangler dev` where it is once a `database_id` is added. With `--remote`, it\n\
+                 # takes the ID of a real database instead.\n\
                  preview_database_id = \"DB\"\n"
             ),
         ),

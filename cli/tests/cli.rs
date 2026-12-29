@@ -331,8 +331,14 @@ fn new_projects_have_a_worker() {
     // A database that the Worker has already is packaged as it is, not replaced with a new one.
     let mine = wrangler.replace(
         "database_name = \"demo-app-default\"",
-        "database_name = \"live\"\ndatabase_id = \"some-id\"",
+        "database_name = \"live\"\ndatabase_id = \"some-id\"\nmigrations_table = \"mine\"",
     );
+    let mine = mine.replace(
+        "migrations_dir = \"migrations\"",
+        "migrations_dir = \"sql\"",
+    );
+    fs::create_dir_all(project.join("workers/sql")).unwrap();
+    fs::write(project.join("workers/sql/0001_mine.sql"), "SELECT 1;\n").unwrap();
     fs::write(project.join("workers/wrangler.toml"), mine).unwrap();
     package::run(&[
         "workers".into(),
@@ -345,6 +351,12 @@ fn new_projects_have_a_worker() {
     let database = &packaged["d1_databases"][0];
     assert_eq!(database["database_name"].as_str(), Some("live"));
     assert_eq!(database["database_id"].as_str(), Some("some-id"));
+    assert_eq!(database["migrations_table"].as_str(), Some("mine"));
+    assert!(
+        project
+            .join("dist/workers/migrations/0001_mine.sql")
+            .is_file()
+    );
 
     let _ = fs::remove_dir_all(&parent);
 }

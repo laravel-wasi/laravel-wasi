@@ -332,8 +332,11 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 let mig_out = out_dir.join("migrations");
                 fs::create_dir_all(&mig_out)
                     .map_err(|e| format!("failed to create `{}`: {e}", mig_out.display()))?;
+                let configured = databases
+                    .iter()
+                    .find_map(|database| database.migrations_dir.as_deref());
                 let mig_candidates = [
-                    workers_root.join("migrations"),
+                    workers_root.join(configured.unwrap_or("migrations")),
                     project_dir.join("database").join("migrations"),
                 ];
                 let mut copied = 0usize;
@@ -808,6 +811,10 @@ pub struct D1Database {
     binding: String,
     name: String,
     id: Option<String>,
+    /// The other settings of the Worker's own binding, such as `migrations_table` and `jurisdiction`.
+    settings: toml::Table,
+    /// Its directory of SQL files, relative to the Worker's crate.
+    migrations_dir: Option<String>,
     /// Neither `laravel.toml` nor the Worker's own configuration says which one it is.
     guessed: bool,
 }
@@ -838,6 +845,14 @@ fn d1_databases(manifest: &Manifest, wrangler_toml: &Path) -> Vec<D1Database> {
             let known = bound.into_iter().flatten().find(|database| {
                 database.get("binding").and_then(toml::Value::as_str) == Some(&binding)
             });
+            let mut settings = known
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default();
+            // These are written by themselves.
+            for key in ["binding", "database_name", "database_id", "migrations_dir"] {
+                settings.remove(key);
+            }
             let known = |key: &str| Some(known?.get(key)?.as_str()?.to_owned());
             let known_name = known("database_name");
             let id = configured_id.clone().or_else(|| known("database_id"));
@@ -847,6 +862,8 @@ fn d1_databases(manifest: &Manifest, wrangler_toml: &Path) -> Vec<D1Database> {
                     .unwrap_or_else(|| format!("{}-{name}", worker_name(&manifest.app.name))),
                 binding,
                 id,
+                settings,
+                migrations_dir: known("migrations_dir"),
             }
         })
         .collect()
@@ -938,6 +955,9 @@ pub fn render_wrangler_toml(
             let _ = writeln!(out, "database_id = {}", toml_string(id));
         }
         let _ = writeln!(out, "migrations_dir = \"migrations\"");
+        for (key, value) in &database.settings {
+            let _ = writeln!(out, "{key} = {value}");
+        }
     }
 
     for name in manifest.kv.keys() {

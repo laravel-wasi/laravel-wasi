@@ -253,7 +253,15 @@ def check_served(cmd: list[str], cwd: Path, port: int, check: Callable[[int], No
 def serve_wasi(cli: Path, app: Path, check: Callable[[int], None], migrate: bool) -> None:
     run([str(cli), "build", "--target", "wasi", "--dev"], cwd=app)
     if migrate:
-        run([str(cli), "migrate", "--component", f"target/wasm32-wasip2/debug/{app.name}.wasm"], cwd=app)
+        migrate_command = [str(cli), "migrate", "--component", f"target/wasm32-wasip2/debug/{app.name}.wasm"]
+        run(migrate_command, cwd=app)
+        # One added after that build is in the next.
+        run([str(cli), "make:migration", "create_late_table"], cwd=app)
+        run([str(cli), "build", "--target", "wasi", "--dev"], cwd=app)
+        output = subprocess.run(
+            migrate_command, cwd=app, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        ).stdout
+        assert "create_late_table" in output, output
     port = free_port()
     cmd = [str(cli), "serve", "--profile", "dev", "--no-watch", "--listen", f"127.0.0.1:{port}"]
     check_served(cmd, app, port, check)
