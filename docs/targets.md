@@ -85,6 +85,8 @@
 3. Add the server to [`[outbound].allowed_hosts`](host.md#outbound-hosts), such as `postgres://db.example.com:5432`.
 4. Set `DATABASE_URL` where the application runs, and run `laravel-wasi migrate --force` with it.
 
+This is for the native and WASI builds. A Worker can only use D1, so `laravel-wasi package workers` still needs a `sqlite` or `d1` database in `laravel.toml`.
+
 ### Wasmer / Wasmer Edge (WCGI)
 
 - **Stock `rustc` (`wasm32-wasip1`):** Uses `crates/wcgi` (`laravel-wasi-wcgi`) to parse CGI/1.1 env vars and `stdin`, dispatch into the application's existing `axum::Router` via `tower::ServiceExt::oneshot`, and write CGI headers + body to `stdout` — no `wasix-org/rust` fork and no `tokio::net`.

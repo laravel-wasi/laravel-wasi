@@ -318,6 +318,15 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 &content,
                 opts.force,
             )?);
+            let (plain, _) = split_variables(&manifest);
+            if !has_workers_d1(&manifest)
+                && plain.contains(&("CACHE_STORE".to_owned(), "database".to_owned()))
+            {
+                eprintln!(
+                    "warning: `CACHE_STORE` is `database`, but `laravel.toml` has no SQLite or D1 database, the only ones a Worker can use. \
+                     Logins fail without it."
+                );
+            }
             if has_workers_d1(&manifest) {
                 let cloudflare = manifest.deploy.cloudflare.as_ref();
                 if cloudflare.is_none_or(|cloudflare| cloudflare.d1_database_id.is_none()) {

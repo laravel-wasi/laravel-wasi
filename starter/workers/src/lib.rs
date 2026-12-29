@@ -12,11 +12,14 @@ pub async fn fetch(
     env: worker::Env,
     context: worker::worker_sys::Context,
 ) -> Result<worker::wasm_bindgen::JsValue, worker::wasm_bindgen::JsValue> {
-    // `DATABASE_URL = "d1://<binding>"` is the D1 database that `wrangler.toml` has under that binding.
+    // The D1 database that `wrangler.toml` binds as `DB`, if it does, and the one that
+    // `DATABASE_URL = "d1://<binding>"` names, if that's another.
+    let _ = laravel_platform::sql_transport::register_d1(&env, "DB");
     if let Ok(url) = env.var("DATABASE_URL").map(|url| url.to_string())
         && let Some(binding) = url
             .strip_prefix("d1://")
             .and_then(|binding| binding.split(['/', '?', '#']).next())
+        && binding != "DB"
         && let Err(error) = laravel_platform::sql_transport::register_d1(&env, binding)
     {
         worker::console_error!("couldn't open the D1 database `{binding}`: {error}");
