@@ -220,6 +220,9 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         .map(|(name, _)| name.as_str())
         .collect();
     sqlite_dbs.sort_unstable();
+    if let Some(warning) = lost_database(&manifest) {
+        eprintln!("warning: {warning}");
+    }
     // These may keep the file, on a volume or a machine of their own, so they aren't refused.
     if !sqlite_dbs.is_empty()
         && matches!(
@@ -230,7 +233,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
         eprintln!(
             "warning: `{}` keeps SQLite database connection(s) [{}] in a file beside `laravel.toml`. \
              Unless that is on a writable volume, each instance starts with an empty database of its own, without its tables, \
-             and logins fail. Where it can't be written, as in an Azure Functions package, the host doesn't start. Configure a database that every instance reaches, such as PostgreSQL.",
+             and logins fail. Where it can't be written, as in an Azure Functions package, the host doesn't start. Configure a database that every instance reaches, such as PostgreSQL, and change `DATABASE_URL` with it.",
             manifest.app.name,
             sqlite_dbs.join(", ")
         );
@@ -701,6 +704,25 @@ fn binding_ident(name: &str) -> String {
     } else {
         out
     }
+}
+
+/// What's wrong with a `DATABASE_URL` that still names a SQLite database the manifest no longer has.
+fn lost_database(manifest: &Manifest) -> Option<String> {
+    let (plain, _) = split_variables(manifest);
+    let (_, url) = plain.iter().find(|(key, _)| key == "DATABASE_URL")?;
+    let name = url
+        .strip_prefix("wasi-sqlite://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let known = manifest.database.get(name).is_some_and(|database| {
+        matches!(database.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite)
+    });
+    (!known).then(|| {
+        format!(
+            "`DATABASE_URL` is `{url}` unless it's set, but `laravel.toml` has no SQLite database `{name}`, so every query fails. \
+             Take that default out of `[variables]`, and set the URL where the application runs."
+        )
+    })
 }
 
 fn has_workers_d1(manifest: &Manifest) -> bool {
@@ -1660,6 +1682,19 @@ route_prefix = "api"
         ] {
             assert_eq!(worker_name(app), worker, "{app}");
         }
+    }
+
+    #[test]
+    fn a_url_of_a_database_that_was_replaced_is_reported() {
+        let source = |driver: &str| {
+            let source = format!(
+                "[app]\nname = \"shop\"\n[database.default]\n{driver}\n[variables]\nDATABASE_URL = {{ env = \"DATABASE_URL\", default = \"wasi-sqlite://default\" }}\n"
+            );
+            Manifest::from_toml_str(&source).unwrap()
+        };
+        assert!(lost_database(&source("driver = \"sqlite\"")).is_none());
+        let postgres = source("driver = \"postgres\"\nurl_env = \"DATABASE_URL\"");
+        assert!(lost_database(&postgres).is_some());
     }
 
     #[test]
