@@ -21,7 +21,7 @@ The framework is still `laravel-rust` `v0.7.0`.
 
 ### Upgrade Notes
 
-- **Existing applications**: Updating the CLI doesn't change them. One made by `v0.7.0` or earlier still needs the settings in [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits).
+- **Existing applications**: Updating the CLI doesn't change them. One made by `v0.7.0` or earlier has no database, so logins fail if you only set `CACHE_STORE=database`. Follow [Adding the login limit to an existing application](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#adding-the-login-limit-to-an-existing-application).
 - **New applications**: Run `laravel-wasi build && laravel-wasi migrate` before anyone logs in, since the login limit needs the cache's tables. [Login limits](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/auth.md#login-limits) has the steps for Spin and Workers.
 
 ## [0.7.0] - 2026-12-28

@@ -42,7 +42,8 @@ An application from `laravel-wasi new` comes with both on `laravel-wasi-host`, W
 a SQLite database (D1 on Workers), `CACHE_STORE=database` and the cache's tables. Create the tables before anyone
 logs in: on `laravel-wasi-host` with `laravel-wasi migrate`, on Spin, which has a database of its own, with
 `laravel-wasi migrate --force --url <address>` and the deployment's `APP_KEY` while it runs, and on D1 with
-`wrangler d1 migrations apply DB --remote`, after the first `wrangler deploy`. An application made by `v0.7.0` or earlier needs the settings below.
+`wrangler d1 migrations apply DB --remote`, after the first `wrangler deploy`. An application made by `v0.7.0` or earlier
+has no database: [add one](#adding-the-login-limit-to-an-existing-application) before you set `CACHE_STORE=database`.
 
 | Host | Where to set `CACHE_STORE=database` | The client's address |
 |---|---|---|
@@ -70,6 +71,64 @@ No KV store can be the cache store here, on Workers, Spin or `laravel-wasi-host`
 
 Behind a proxy or load balancer, as on Lambda, Cloud Run and Azure, the address is the proxy's until the application
 [trusts it](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/middleware.md#trusting-proxies).
+
+### Adding the login limit to an existing application
+
+These steps give an application that `laravel-wasi new` of `v0.7.0` or earlier made what a new one has. Skip what yours
+has already. If it uses another database, such as PostgreSQL, you need only the migration, `with_migrations` and
+`CACHE_STORE`.
+
+1. If an earlier version than `v0.7.0` made the application, first replace its `laravel` dependencies, as in step 3 of
+   [Adding the Worker](structure.md#adding-the-worker-to-an-existing-application). Then, in `Cargo.toml`, add what connects the application to the host's SQLite:
+
+   ```toml
+   [target.'cfg(all(target_os = "wasi", target_env = "p2"))'.dependencies]
+   laravel-platform = { package = "laravel-wasi-platform", git = "https://github.com/laravel-wasi/laravel-wasi", default-features = false, features = ["runtime-wasi"] }
+   ```
+
+2. In `laravel.toml`, add the database, and the two variables to the `[variables]` that are there:
+
+   ```toml
+   [database.default]
+   driver = "sqlite"
+
+   [variables]
+   DATABASE_URL = { env = "DATABASE_URL", default = "wasi-sqlite://default" }
+   CACHE_STORE = { env = "CACHE_STORE", default = "database" }
+   ```
+
+3. Create `database/migrations/0001_01_01_000001_create_cache_table.rs` with the line `laravel::cache::tables!();`, and a
+   `build.rs` beside `Cargo.toml`, without which Cargo doesn't notice migrations that you add later:
+
+   ```rust
+   fn main() {
+       println!("cargo::rerun-if-changed=database/migrations");
+   }
+   ```
+
+4. In `src/app.rs`, open the database and register the migrations. Keep the rest of `configure()` as it is:
+
+   ```rust
+   laravel::db::migrations!(pub fn migrations = "database/migrations");
+
+   pub fn configure() -> ApplicationBuilder {
+       #[cfg(all(target_os = "wasi", target_env = "p2"))]
+       if let Err(error) = laravel_platform::sql_transport::register_spin_sqlite("default") {
+           eprintln!("couldn't open the SQLite database: {error}");
+       }
+
+       Application::configure()
+           .with_migrations(migrations())
+           // ...
+   }
+   ```
+
+5. Run `laravel-wasi build && laravel-wasi migrate`, and on each deployment create the tables as above.
+
+For a Worker with its own `workers/wrangler.toml`, set `DATABASE_URL = "d1://DB"` and `CACHE_STORE = "database"` in
+`[vars]`, add a `[[d1_databases]]` with `binding = "DB"`, a `database_name` and `migrations_dir = "migrations"`, and
+put the SQL for the two tables in `workers/migrations/`. An application without a `workers/` crate
+[needs that first](structure.md#adding-the-worker-to-an-existing-application).
 
 ## What bcrypt costs
 
