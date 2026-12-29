@@ -371,6 +371,29 @@ fn new_projects_have_a_worker() {
     .unwrap_err();
     assert!(refused.contains("wrangler.toml"), "{refused}");
 
+    // Wrangler names a database that has no name itself, and keeps it only if the package has none either.
+    let repackage = || {
+        package::run(&[
+            "workers".into(),
+            "--force".into(),
+            "--manifest".into(),
+            project.join("laravel.toml").display().to_string(),
+        ])
+    };
+    fs::write(
+        project.join("workers/wrangler.toml"),
+        "[[d1_databases]]\nbinding = \"DB\"\n",
+    )
+    .unwrap();
+    repackage().unwrap();
+    let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
+    let database = packaged["d1_databases"][0].as_table().unwrap();
+    assert!(!database.contains_key("database_name"), "{database}");
+
+    fs::write(project.join("workers/wrangler.jsonc"), "{}").unwrap();
+    let refused = repackage().unwrap_err();
+    assert!(refused.contains("d1_database_id"), "{refused}");
+
     let _ = fs::remove_dir_all(&parent);
 }
 

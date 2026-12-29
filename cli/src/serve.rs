@@ -358,6 +358,15 @@ fn collect_dir(dir: &Path, out: &mut Snapshot) {
 /// followed, so a link to an ancestor can't be walked again at every level; a link to a file
 /// records that file too, so editing it is noticed.
 fn collect_path(path: &Path, out: &mut Snapshot) {
+    // A SQLite database, or its journal: the application writes them while it is served.
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    if name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db") {
+        return;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
@@ -477,6 +486,20 @@ mod tests {
         rebuild(&path, &overrides, &mut plan).await.unwrap_err();
         assert_eq!(plan.expected_artifact, last);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_that_the_application_writes_is_no_change() {
+        let dir = temp_dir("database");
+        for file in ["users.rs", "app.sqlite", "app.sqlite-wal", "app.sqlite-shm"] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        let snapshot = snapshot_tree(std::slice::from_ref(&dir));
+        assert_eq!(
+            snapshot.into_keys().collect::<Vec<_>>(),
+            [dir.join("users.rs")]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

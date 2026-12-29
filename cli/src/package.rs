@@ -313,7 +313,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 eprintln!(
                     "warning: `wrangler deploy` will use the D1 database `{}`, and create it if there is none. \
                      If the application has another one already, set its ID as `d1_database_id` in `laravel.toml`, under `[deploy.cloudflare]`.",
-                    database.name
+                    database.name.as_deref().unwrap_or_default()
                 );
             }
             let content = render_wrangler_toml(
@@ -802,7 +802,8 @@ pub fn render_spin_toml(manifest: &Manifest, component_source: &str) -> String {
 #[derive(Debug)]
 pub struct D1Database {
     binding: String,
-    name: String,
+    /// Left out where the Worker's own binding has none: Wrangler then keeps the one it's deployed with.
+    name: Option<String>,
     id: Option<String>,
     /// The other settings of the Worker's own binding, such as `migrations_table` and `jurisdiction`.
     settings: toml::Table,
@@ -835,7 +836,11 @@ fn d1_databases(
         .cloudflare
         .as_ref()
         .and_then(|cloudflare| cloudflare.d1_database_id.clone());
-    let databases = manifest
+    let json = ["wrangler.json", "wrangler.jsonc"]
+        .map(|name| workers_root.join(name))
+        .into_iter()
+        .find(|path| path.exists());
+    let databases: Vec<_> = manifest
         .database
         .iter()
         .filter(|(_, db)| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
@@ -856,6 +861,7 @@ fn d1_databases(
             for key in ["binding", "database_name", "database_id", "migrations_dir"] {
                 settings.remove(key);
             }
+            let bound_already = known.is_some();
             let known = |key: &str| Some(known?.get(key)?.as_str()?.to_owned());
             let own_dir = known("migrations_dir").unwrap_or_else(|| "migrations".to_owned());
             let own_dir = own_dir.trim_start_matches("./").trim_end_matches('/');
@@ -873,12 +879,14 @@ fn d1_databases(
                 let pattern = format!("{directory}/{files}");
                 settings.insert("migrations_pattern".to_owned(), pattern.into());
             }
-            let known_name = known("database_name");
             let id = configured_id.clone().or_else(|| known("database_id"));
             D1Database {
-                guessed: id.is_none() && known_name.is_none(),
-                name: known_name
-                    .unwrap_or_else(|| format!("{}-{name}", worker_name(&manifest.app.name))),
+                guessed: id.is_none() && !bound_already,
+                name: if bound_already {
+                    known("database_name")
+                } else {
+                    Some(format!("{}-{name}", worker_name(&manifest.app.name)))
+                },
                 binding,
                 id,
                 settings,
@@ -886,6 +894,14 @@ fn d1_databases(
             }
         })
         .collect();
+    // Wrangler reads these before `wrangler.toml`, and this doesn't.
+    if let (Some(json), true) = (json, databases.iter().any(|database| database.id.is_none())) {
+        return Err(format!(
+            "`{}` may bind a D1 database, which this command can't read. Set its ID as `d1_database_id` in \
+             `laravel.toml`, under `[deploy.cloudflare]`, so that the package doesn't get a new and empty one.",
+            json.display()
+        ));
+    }
     Ok(databases)
 }
 
@@ -969,7 +985,9 @@ pub fn render_wrangler_toml(
     for database in databases {
         let _ = writeln!(out, "\n[[d1_databases]]");
         let _ = writeln!(out, "binding = {}", toml_string(&database.binding));
-        let _ = writeln!(out, "database_name = {}", toml_string(&database.name));
+        if let Some(name) = &database.name {
+            let _ = writeln!(out, "database_name = {}", toml_string(name));
+        }
         // Without one, `wrangler deploy` finds the database by its name, or creates it.
         if let Some(id) = &database.id {
             let _ = writeln!(out, "database_id = {}", toml_string(id));
@@ -1134,7 +1152,8 @@ pub fn render_systemd_unit(manifest: &Manifest, component_override: Option<&str>
             None => home.join(".laravel/default"),
         };
         directory.pop();
-        if !writable.contains(&directory) {
+        // Each has to exist before the service starts, but the host creates what is below it.
+        if !writable.iter().any(|above| directory.starts_with(above)) {
             writable.push(directory);
         }
     }
@@ -1794,6 +1813,12 @@ route_prefix = "api"
         assert!(
             elsewhere.contains("\nReadWritePaths=\"/srv/shop/storage\" \"/srv/shared 100%%\"\n"),
             "{elsewhere}"
+        );
+        let below = source.replace("../shared 100%", "storage/db");
+        let below = render_systemd_unit(&Manifest::from_toml_str(&below).unwrap(), None);
+        assert!(
+            below.contains("\nReadWritePaths=\"/srv/shop/storage\"\n"),
+            "{below}"
         );
 
         let override_unit = render_systemd_unit(&manifest, Some("build/prod release%1$v.wasm"));
