@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Login limits in new applications**: `laravel-wasi new` sets up a database (SQLite, or D1 on Workers), `CACHE_STORE=database` and the cache's tables, so that the login limit holds between instances once the tables are migrated. Containers, Cloud Run, Azure Functions, Lambda and `wasmtime serve` need another database than SQLite, or none: see [Targets](https://github.com/laravel-wasi/laravel-wasi/blob/main/docs/targets.md).
-- **`package workers`**: It leaves out the D1 `database_id` when `laravel.toml` has none, instead of writing one that doesn't exist. `wrangler deploy` then finds the database by its name, or creates it.
+- **`package workers`**: Without a `d1_database_id` in `laravel.toml`, it takes the D1 database's name and ID from `workers/wrangler.toml`, instead of writing an ID that doesn't exist. Without an ID there either, `wrangler deploy` finds the database by its name, or creates it.
 
 - **`package oci`, `package gcp` and `package azure`** warn about a SQLite database, which each instance would have for itself.
 

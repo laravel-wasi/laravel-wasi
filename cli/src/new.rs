@@ -414,7 +414,9 @@ fn workers_files(
                  [[d1_databases]]\n\
                  binding = \"DB\"\n\
                  database_name = \"{worker_name}-default\"\n\
-                 migrations_dir = \"migrations\"\n"
+                 migrations_dir = \"migrations\"\n\
+                 # Keeps the data of `wrangler dev` where it is once a `database_id` is added.\n\
+                 preview_database_id = \"DB\"\n"
             ),
         ),
         (

@@ -290,7 +290,7 @@ fn new_projects_have_a_worker() {
     package::run(&["ec2".into(), "--manifest".into(), manifest]).unwrap();
     assert!(
         read("dist/ec2/Demo_App.service")
-            .contains("\nReadWritePaths=/srv/Demo_App/storage /srv/Demo_App/.laravel\n")
+            .contains("\nReadWritePaths=\"/srv/Demo_App/storage\" \"/srv/Demo_App/.laravel\"\n")
     );
     let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
     assert_eq!(packaged["name"], config["name"]);
@@ -327,6 +327,24 @@ fn new_projects_have_a_worker() {
             fs::canonicalize(project.join("public")).unwrap()
         );
     }
+
+    // A database that the Worker has already is packaged as it is, not replaced with a new one.
+    let mine = wrangler.replace(
+        "database_name = \"demo-app-default\"",
+        "database_name = \"live\"\ndatabase_id = \"some-id\"",
+    );
+    fs::write(project.join("workers/wrangler.toml"), mine).unwrap();
+    package::run(&[
+        "workers".into(),
+        "--force".into(),
+        "--manifest".into(),
+        project.join("laravel.toml").display().to_string(),
+    ])
+    .unwrap();
+    let packaged: toml::Table = read("dist/workers/wrangler.toml").parse().unwrap();
+    let database = &packaged["d1_databases"][0];
+    assert_eq!(database["database_name"].as_str(), Some("live"));
+    assert_eq!(database["database_id"].as_str(), Some("some-id"));
 
     let _ = fs::remove_dir_all(&parent);
 }
