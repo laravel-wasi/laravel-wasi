@@ -528,10 +528,13 @@ fn topcoat_files(bin_name: &str, app_key: &str, crates: &Crates) -> Vec<(&'stati
              use crate::{routes, web};\n\n\
              laravel::db::migrations!(pub fn migrations = \"database/migrations\");\n\n\
              pub fn configure() -> ApplicationBuilder {\n\
-             \x20   // `DATABASE_URL = \"wasi-sqlite://default\"` is the SQLite database of `laravel-wasi-host` and Spin.\n\
+             \x20   // `wasi-sqlite://<name>` is a SQLite database of `laravel-wasi-host` and Spin.\n\
              \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
-             \x20   if std::env::var(\"DATABASE_URL\").is_ok_and(|url| url.starts_with(\"wasi-sqlite://\")) {\n\
-             \x20       let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\
+             \x20   if let Ok(url) = std::env::var(\"DATABASE_URL\")\n\
+             \x20       && let Some(name) = url.strip_prefix(\"wasi-sqlite://\")\n\
+             \x20       && let Err(error) = laravel_platform::sql_transport::register_spin_sqlite(name)\n\
+             \x20   {\n\
+             \x20       eprintln!(\"couldn't open the SQLite database `{name}`: {error}\");\n\
              \x20   }\n\n\
              \x20   laravel_wasi_topcoat::install_once(web::router);\n\n\
              \x20   Application::configure()\n\
@@ -916,10 +919,13 @@ fn inertia_files(
              use crate::routes;\n\n\
              laravel::db::migrations!(pub fn migrations = \"database/migrations\");\n\n\
              pub fn configure() -> ApplicationBuilder {\n\
-             \x20   // `DATABASE_URL = \"wasi-sqlite://default\"` is the SQLite database of `laravel-wasi-host` and Spin.\n\
+             \x20   // `wasi-sqlite://<name>` is a SQLite database of `laravel-wasi-host` and Spin.\n\
              \x20   #[cfg(all(target_os = \"wasi\", target_env = \"p2\"))]\n\
-             \x20   if std::env::var(\"DATABASE_URL\").is_ok_and(|url| url.starts_with(\"wasi-sqlite://\")) {\n\
-             \x20       let _ = laravel_platform::sql_transport::register_spin_sqlite(\"default\");\n\
+             \x20   if let Ok(url) = std::env::var(\"DATABASE_URL\")\n\
+             \x20       && let Some(name) = url.strip_prefix(\"wasi-sqlite://\")\n\
+             \x20       && let Err(error) = laravel_platform::sql_transport::register_spin_sqlite(name)\n\
+             \x20   {\n\
+             \x20       eprintln!(\"couldn't open the SQLite database `{name}`: {error}\");\n\
              \x20   }\n\n\
              \x20   Application::configure()\n\
              \x20       .with_migrations(migrations())\n\

@@ -250,18 +250,18 @@ def check_served(cmd: list[str], cwd: Path, port: int, check: Callable[[int], No
         stop(proc)
 
 
-def serve_wasi(cli: Path, app: Path, check: Callable[[int], None], migrate: bool) -> None:
-    run([str(cli), "build", "--target", "wasi", "--dev"], cwd=app)
-    if migrate:
-        migrate_command = [str(cli), "migrate", "--component", f"target/wasm32-wasip2/debug/{app.name}.wasm"]
-        run(migrate_command, cwd=app)
-        # One added after that build is in the next.
-        run([str(cli), "make:migration", "create_late_table"], cwd=app)
-        run([str(cli), "build", "--target", "wasi", "--dev"], cwd=app)
-        output = subprocess.run(
-            migrate_command, cwd=app, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        ).stdout
-        assert "create_late_table" in output, output
+def serve_wasi(cli: Path, app: Path, check: Callable[[int], None]) -> None:
+    build = [str(cli), "build", "--target", "wasi", "--dev"]
+    migrate = [str(cli), "migrate", "--component", f"target/wasm32-wasip2/debug/{app.name}.wasm"]
+    run(build, cwd=app)
+    run(migrate, cwd=app)
+    # A migration added after that build is in the next.
+    run([str(cli), "make:migration", "create_late_table"], cwd=app)
+    run(build, cwd=app)
+    output = subprocess.run(
+        migrate, cwd=app, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    ).stdout
+    assert "create_late_table" in output, output
     port = free_port()
     cmd = [str(cli), "serve", "--profile", "dev", "--no-watch", "--listen", f"127.0.0.1:{port}"]
     check_served(cmd, app, port, check)
@@ -331,11 +331,17 @@ def main() -> None:
                 make_everything(cli, app)
                 run(["cargo", "test"], cwd=app)
                 print("ok   an application can use what every generator writes", flush=True)
-            # The other one has no tables yet, and answers without them.
-            migrate = frontend != "topcoat"
-            serve_wasi(cli, app, check, migrate)
+            else:
+                # Its SQLite database can have another name.
+                config = (app / "laravel.toml").read_text(encoding="utf-8")
+                for default in ("[database.default]", "wasi-sqlite://default"):
+                    assert config.count(default) == 1, config
+                    config = config.replace(default, default.replace("default", "shop"))
+                (app / "laravel.toml").write_text(config, encoding="utf-8")
+            serve_wasi(cli, app, check)
             print(f"ok   a new {frontend} application answers on WASI", flush=True)
-            serve_workers(cli, app, check, migrate)
+            # The other one has no tables there, and answers without them.
+            serve_workers(cli, app, check, migrate=frontend != "topcoat")
             print(f"ok   a new {frontend} application answers on Cloudflare Workers", flush=True)
 
 
