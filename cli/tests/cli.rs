@@ -335,10 +335,9 @@ fn new_projects_have_a_worker() {
     );
     let mine = mine.replace(
         "migrations_dir = \"migrations\"",
-        "migrations_dir = \"sql\"",
+        "migrations_dir = \"sql\"\nmigrations_pattern = \"sql/*/migration.sql\"",
     );
     fs::create_dir_all(project.join("workers/sql")).unwrap();
-    fs::write(project.join("workers/sql/0001_mine.sql"), "SELECT 1;\n").unwrap();
     fs::write(project.join("workers/wrangler.toml"), mine).unwrap();
     package::run(&[
         "workers".into(),
@@ -352,11 +351,25 @@ fn new_projects_have_a_worker() {
     assert_eq!(database["database_name"].as_str(), Some("live"));
     assert_eq!(database["database_id"].as_str(), Some("some-id"));
     assert_eq!(database["migrations_table"].as_str(), Some("mine"));
-    assert!(
-        project
-            .join("dist/workers/migrations/0001_mine.sql")
-            .is_file()
+    assert_eq!(
+        database["migrations_dir"].as_str(),
+        Some("../../workers/sql")
     );
+    assert_eq!(
+        database["migrations_pattern"].as_str(),
+        Some("../../workers/sql/*/migration.sql")
+    );
+
+    // One that can't be read isn't taken for a Worker without a database.
+    fs::write(project.join("workers/wrangler.toml"), "[[d1_databases]").unwrap();
+    let refused = package::run(&[
+        "workers".into(),
+        "--force".into(),
+        "--manifest".into(),
+        project.join("laravel.toml").display().to_string(),
+    ])
+    .unwrap_err();
+    assert!(refused.contains("wrangler.toml"), "{refused}");
 
     let _ = fs::remove_dir_all(&parent);
 }

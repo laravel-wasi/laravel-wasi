@@ -308,7 +308,7 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 .is_dir()
                 .then(|| relative_dir(&out_dir, &public))
                 .flatten();
-            let databases = d1_databases(&manifest, &workers_root.join("wrangler.toml"));
+            let databases = d1_databases(&manifest, &workers_root, &out_dir)?;
             for database in databases.iter().filter(|database| database.guessed) {
                 eprintln!(
                     "warning: `wrangler deploy` will use the D1 database `{}`, and create it if there is none. \
@@ -328,15 +328,15 @@ pub fn package_manifest(opts: &PackageOptions) -> Result<Vec<PathBuf>, String> {
                 &content,
                 opts.force,
             )?);
-            if has_workers_d1(&manifest) {
+            if databases
+                .iter()
+                .any(|database| database.migrations_dir.is_none())
+            {
                 let mig_out = out_dir.join("migrations");
                 fs::create_dir_all(&mig_out)
                     .map_err(|e| format!("failed to create `{}`: {e}", mig_out.display()))?;
-                let configured = databases
-                    .iter()
-                    .find_map(|database| database.migrations_dir.as_deref());
                 let mig_candidates = [
-                    workers_root.join(configured.unwrap_or("migrations")),
+                    workers_root.join("migrations"),
                     project_dir.join("database").join("migrations"),
                 ];
                 let mut copied = 0usize;
@@ -704,13 +704,6 @@ fn binding_ident(name: &str) -> String {
     }
 }
 
-fn has_workers_d1(manifest: &Manifest) -> bool {
-    manifest
-        .database
-        .values()
-        .any(|db| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
-}
-
 fn split_variables(manifest: &Manifest) -> (Vec<(String, String)>, Vec<String>) {
     let mut plain = Vec::new();
     let mut secrets = Vec::new();
@@ -813,7 +806,8 @@ pub struct D1Database {
     id: Option<String>,
     /// The other settings of the Worker's own binding, such as `migrations_table` and `jurisdiction`.
     settings: toml::Table,
-    /// Its directory of SQL files, relative to the Worker's crate.
+    /// Its own directory of SQL files, relative to the package. Without one, they are in `migrations`,
+    /// which the package has a copy of.
     migrations_dir: Option<String>,
     /// Neither `laravel.toml` nor the Worker's own configuration says which one it is.
     guessed: bool,
@@ -821,18 +815,27 @@ pub struct D1Database {
 
 /// The D1 databases of `manifest`. One that the Worker's own `wrangler.toml` binds is the same database
 /// here: under another name, a deployment would replace it with a new and empty one.
-fn d1_databases(manifest: &Manifest, wrangler_toml: &Path) -> Vec<D1Database> {
-    let config: toml::Table = fs::read_to_string(wrangler_toml)
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or_default();
+fn d1_databases(
+    manifest: &Manifest,
+    workers_root: &Path,
+    out_dir: &Path,
+) -> Result<Vec<D1Database>, String> {
+    let wrangler_toml = workers_root.join("wrangler.toml");
+    let config: toml::Table = if wrangler_toml.exists() {
+        fs::read_to_string(&wrangler_toml)
+            .map_err(|e| e.to_string())
+            .and_then(|text| text.parse().map_err(|e: toml::de::Error| e.to_string()))
+            .map_err(|e| format!("failed to read `{}`: {e}", wrangler_toml.display()))?
+    } else {
+        toml::Table::new()
+    };
     let bound = config.get("d1_databases").and_then(toml::Value::as_array);
     let configured_id = manifest
         .deploy
         .cloudflare
         .as_ref()
         .and_then(|cloudflare| cloudflare.d1_database_id.clone());
-    manifest
+    let databases = manifest
         .database
         .iter()
         .filter(|(_, db)| matches!(db.driver, DatabaseDriver::D1 | DatabaseDriver::Sqlite))
@@ -854,6 +857,22 @@ fn d1_databases(manifest: &Manifest, wrangler_toml: &Path) -> Vec<D1Database> {
                 settings.remove(key);
             }
             let known = |key: &str| Some(known?.get(key)?.as_str()?.to_owned());
+            let own_dir = known("migrations_dir").unwrap_or_else(|| "migrations".to_owned());
+            let own_dir = own_dir.trim_start_matches("./").trim_end_matches('/');
+            let pattern = known("migrations_pattern");
+            let migrations_dir = (own_dir != "migrations" || pattern.is_some())
+                .then(|| relative_dir(out_dir, &workers_root.join(own_dir)))
+                .flatten();
+            // Wrangler takes a pattern only in that directory.
+            if let (Some(pattern), Some(directory)) = (pattern, &migrations_dir)
+                && let Some(files) = pattern
+                    .trim_start_matches("./")
+                    .strip_prefix(own_dir)
+                    .and_then(|files| files.strip_prefix('/'))
+            {
+                let pattern = format!("{directory}/{files}");
+                settings.insert("migrations_pattern".to_owned(), pattern.into());
+            }
             let known_name = known("database_name");
             let id = configured_id.clone().or_else(|| known("database_id"));
             D1Database {
@@ -863,10 +882,11 @@ fn d1_databases(manifest: &Manifest, wrangler_toml: &Path) -> Vec<D1Database> {
                 binding,
                 id,
                 settings,
-                migrations_dir: known("migrations_dir"),
+                migrations_dir,
             }
         })
-        .collect()
+        .collect();
+    Ok(databases)
 }
 
 /// Renders a Cloudflare Workers `wrangler.toml`.
@@ -954,7 +974,8 @@ pub fn render_wrangler_toml(
         if let Some(id) = &database.id {
             let _ = writeln!(out, "database_id = {}", toml_string(id));
         }
-        let _ = writeln!(out, "migrations_dir = \"migrations\"");
+        let migrations_dir = database.migrations_dir.as_deref().unwrap_or("migrations");
+        let _ = writeln!(out, "migrations_dir = {}", toml_string(migrations_dir));
         for (key, value) in &database.settings {
             let _ = writeln!(out, "{key} = {value}");
         }
@@ -1724,7 +1745,7 @@ route_prefix = "api"
         let manifest = Manifest::from_toml_str(SAMPLE_MANIFEST).unwrap();
         let wrangler = render_wrangler_toml(
             &manifest,
-            &d1_databases(&manifest, Path::new("none")),
+            &d1_databases(&manifest, Path::new("none"), Path::new("dist")).unwrap(),
             Some("../../workers"),
             Some("workers"),
             Some("../../public"),
