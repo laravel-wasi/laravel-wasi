@@ -81,10 +81,12 @@ Workers. Skip what yours has already. Before you start:
   framework's [upgrade guide](https://github.com/laravel-wasi/rust-framework/blob/wasi/docs/upgrade.md#v0-7-0) for `v0.6.0`
   and `v0.7.0`, replace the `laravel` dependencies as in step 3 of
   [Adding the Worker](structure.md#adding-the-worker-to-an-existing-application), and run `cargo update`.
-- **On `wasmtime serve`, Lambda, Cloud Run, Azure Functions, or more than one container?** SQLite doesn't work there. If the
-  application has a database that all instances reach, you need only step 3, the `migrations!` and `with_migrations`
-  lines of step 4, and `CACHE_STORE=database`, set after the tables exist. If it has none, see
-  [PostgreSQL](targets.md#moving-a-new-application-to-postgresql).
+- **On `wasmtime serve`, Lambda, Cloud Run, Azure Functions or in containers?** Use a database that all instances reach, not
+  SQLite: a container starts with an empty file unless `.laravel/` is on a volume. If the application has none, add
+  `[database.default]` and `DATABASE_URL` as for [PostgreSQL](targets.md#moving-a-new-application-to-postgresql). Then do
+  step 3, add the `migrations!` and `with_migrations` lines of step 4, run `laravel-wasi migrate --force` with the
+  deployment's `DATABASE_URL`, and set `CACHE_STORE=database` last.
+- **On `laravel-wasi-server` or Wasmer?** They can't keep the count, as the table above says. Limit logins in front of them.
 
 1. In `Cargo.toml`, add what connects the application to the host's SQLite:
 
@@ -123,7 +125,9 @@ Workers. Skip what yours has already. Before you start:
 
    pub fn configure() -> ApplicationBuilder {
        #[cfg(all(target_os = "wasi", target_env = "p2"))]
-       if let Err(error) = laravel_platform::sql_transport::register_spin_sqlite("default") {
+       if std::env::var("DATABASE_URL").is_ok_and(|url| url == "wasi-sqlite://default")
+           && let Err(error) = laravel_platform::sql_transport::register_spin_sqlite("default")
+       {
            eprintln!("couldn't open the SQLite database: {error}");
        }
 
@@ -136,7 +140,12 @@ Workers. Skip what yours has already. Before you start:
 5. Run `laravel-wasi build && laravel-wasi migrate`. In production, run `laravel-wasi migrate --force` before the new version
    serves logins: they fail until the tables exist.
 
-**With your own `spin.toml`**, which Spin reads instead of `laravel.toml`, add `sqlite_databases = ["default"]` to the
+**On EC2**, the `systemd` unit of `v0.7.0` doesn't let the host write the database, so the host wouldn't start. Before you
+restart it, run `laravel-wasi package ec2 --force`, install the new unit, create the directories that it lists in
+`ReadWritePaths` for the unit's user, and run `systemctl daemon-reload`.
+
+**On Spin**, which has a database of its own, create the tables with `laravel-wasi migrate --force --url <address>` and the
+deployment's `APP_KEY` while it runs. Logins fail until then. With your own `spin.toml`, which Spin reads instead of `laravel.toml`, add `sqlite_databases = ["default"]` to the
 component, and `DATABASE_URL = "wasi-sqlite://default"`, `CACHE_STORE = "database"` and
 `LARAVEL_CLIENT_ADDR_HEADER = "spin-client-addr"` to its `environment`, as in `starter/spin.toml`.
 
